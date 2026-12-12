@@ -5,16 +5,9 @@
   "description": "Fast localhost chat UI for llama.cpp llama-server",
   "main": "server/index.js",
   "scripts": {
-    "start": "node server/index.js",
-    "bench": "node bench/bench.mjs",
-    "bench:ui": "node bench/run-bench-ui-isolated.mjs",
-    "test:utf8": "node test-utf8-roundtrip.mjs",
-    "test:markdown": "node test-markdown.js"
+    "start": "node server/index.js"
   },
   "engines": {
     "node": ">=18"
-  },
-  "devDependencies": {
-    "puppeteer-core": "^24.43.1"
   }
 }

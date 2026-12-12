@@ -22,7 +22,6 @@ function harnessFiles(agentPath) {
     agentPath,
     path.join(dir, 'live.py'),
     path.join(dir, 'mcp.py'),
-    path.join(dir, 'workbench_mcp.py'),
   ];
 }
 

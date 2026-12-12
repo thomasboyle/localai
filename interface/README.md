@@ -19,16 +19,6 @@ powershell -File D:\C++\LocalAI\interface\scripts\install-autostart.ps1
 powershell -File D:\C++\LocalAI\interface\scripts\uninstall-autostart.ps1
 ```
 
-## Bench
-
-```bat
-node bench\bench.mjs
-npm run bench:ui
-```
-
-`bench:ui` uses local `puppeteer-core` + installed Edge **headless** (no focus/cursor). Refuses to run if `cs2.exe` is active.
-
-
 ## Notes
 
 - Zero npm dependencies (Node stdlib only).

@@ -2516,7 +2516,7 @@ class LiveSession:
 # =============================================================================== bridge
 def _harness_paths() -> list[Path]:
     here = Path(__file__).resolve().parent
-    return [here / "live.py", here / "agent.py", here / "mcp.py", here / "workbench_mcp.py"]
+    return [here / "live.py", here / "agent.py", here / "mcp.py"]
 
 
 def _harness_stamp() -> dict[str, int]:

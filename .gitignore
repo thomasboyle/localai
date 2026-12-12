@@ -8,9 +8,8 @@
 *.ckpt
 *.onnx
 
-# Upstream checkouts. Each has its own .git. Local diffs are in /patches.
+# Upstream checkout. Has its own .git. Local diff is in /patches.
 /llama.cpp/
-/ncm/
 
 # Dependencies and build output
 node_modules/
