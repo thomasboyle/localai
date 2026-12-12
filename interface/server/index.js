@@ -1,0 +1,780 @@
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+const crypto = require('crypto');
+
+const { PUBLIC, ensureDirs, DATA } = require('./paths');
+const settingsStore = require('./settings');
+const chats = require('./chats');
+const models = require('./models');
+const llama = require('./llama');
+const presence = require('./presence');
+const { applyThinkingParams } = require('./reasoning');
+const compaction = require('./compaction');
+const { buildDatetimeBlock } = require('./datetime');
+const { AgentBridge } = require('./agentBridge');
+const agentBridge = new AgentBridge();
+
+ensureDirs();
+
+function lastUserText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role !== 'user') continue;
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) {
+      return m.content.map((part) => (part && part.text) || '').filter(Boolean).join('\n');
+    }
+    return String(m.content || '');
+  }
+  return '';
+}
+
+function userMessageCount(messages) {
+  return Array.isArray(messages) ? messages.filter((m) => m && m.role === 'user').length : 0;
+}
+
+function harnessName() {
+  return agentBridge.status.live ? 'live.py' : 'agent.py';
+}
+
+async function ensureAgentBridge(s, { simulate = false } = {}) {
+  if (
+    agentBridge.status.running &&
+    Boolean(agentBridge.status.simulate) === Boolean(simulate) &&
+    agentBridge.status.live &&
+    !agentBridge.stale()
+  ) {
+    return agentBridge.status;
+  }
+  if (agentBridge.status.running) await agentBridge.stop();
+  const workdir = process.env.AI_WORKSPACE || 'D:\\C++\\LocalAI';
+  const port = (llama.state && llama.state.port) || s.llama_port || 8081;
+  const alwaysAllow = Object.entries(s.mcp_always_allow || {})
+    .filter(([, v]) => v)
+    .map(([k]) => k);
+  const agentPath = s.mcp_agent_path || 'D:\\C++\\LocalAI\\mcp\\agent.py';
+  await agentBridge.start({
+    pythonPath: s.mcp_python_path || 'python',
+    agentPath,
+    workdir,
+    url: 'http://127.0.0.1:' + port + '/v1',
+    ctx: s.context_size || 8192,
+    mode: 'ask',
+    alwaysAllow,
+    datetime: buildDatetimeBlock(),
+    simulate,
+    noThink: s.reasoning === 'off',
+    maxTokens: s.max_tokens,
+  });
+  return agentBridge.status;
+}
+
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+/** Ring buffer of proxy overhead samples (ms from upstream chunk to client write) */
+const proxyOverhead = [];
+const PROXY_CAP = 5000;
+
+function recordProxy(ms) {
+  proxyOverhead.push(ms);
+  if (proxyOverhead.length > PROXY_CAP) proxyOverhead.splice(0, proxyOverhead.length - PROXY_CAP);
+}
+
+function readBody(req, limit = 32 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function serveStatic(req, res, urlPath) {
+  let rel = decodeURIComponent(urlPath.split('?')[0]);
+  if (rel === '/' || rel === '') rel = '/index.html';
+  const file = path.normalize(path.join(PUBLIC, rel));
+  if (!file.startsWith(PUBLIC)) {
+    res.writeHead(403);
+    return res.end('forbidden');
+  }
+  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    res.writeHead(404);
+    return res.end('not found');
+  }
+  const ext = path.extname(file);
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  fs.createReadStream(file).pipe(res);
+}
+
+async function handleApi(req, res, url) {
+  const settings = settingsStore.load();
+  const p = url.pathname;
+
+
+  if (req.method === 'GET' && p === '/api/mcp/status') {
+    const tools = (agentBridge.status.tools || []).map((name) => ({
+      name,
+      description: '',
+      risky: agentBridge.isRisky(name),
+      enabled: (settings.mcp_tools_enabled || {})[name] !== false,
+    }));
+    return sendJson(res, 200, {
+      running: agentBridge.status.running,
+      error: agentBridge.status.error,
+      serverPath: agentBridge.status.serverPath || settings.mcp_server_path,
+      agentPath: agentBridge.status.agentPath || settings.mcp_agent_path || 'D:\\C++\\LocalAI\\mcp\\agent.py',
+      simulate: agentBridge.status.simulate,
+      live: Boolean(agentBridge.status.live),
+      harness: harnessName(),
+      tools,
+      settings: {
+        mcp_enabled: settings.mcp_enabled,
+        mcp_server_path: settings.mcp_server_path,
+        mcp_agent_path: settings.mcp_agent_path || 'D:\\C++\\LocalAI\\mcp\\agent.py',
+        mcp_python_path: settings.mcp_python_path,
+        mcp_always_allow: settings.mcp_always_allow || {},
+      },
+    });
+  }
+
+  if (req.method === 'POST' && p === '/api/mcp/start') {
+    try {
+      const s = settingsStore.load();
+      const simulate = Boolean(s.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
+      const st = await ensureAgentBridge(s, { simulate });
+      return sendJson(res, 200, {
+        ok: true,
+        tools: st.tools || agentBridge.status.tools,
+        status: agentBridge.status,
+        live: Boolean(agentBridge.status.live),
+        harness: harnessName(),
+      });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e), status: agentBridge.status });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/mcp/stop') {
+    await agentBridge.stop();
+    return sendJson(res, 200, { ok: true, status: agentBridge.status });
+  }
+
+  if (req.method === 'POST' && p === '/api/mcp/confirm') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const ok = agentBridge.confirm(body.id, {
+      allow: Boolean(body.allow),
+      always: Boolean(body.always),
+      feedback: body.feedback || '',
+    });
+    if (ok && body.always && body.tool) {
+      const s = settingsStore.load();
+      const aa = { ...(s.mcp_always_allow || {}), [body.tool]: true };
+      settingsStore.save({ ...s, mcp_always_allow: aa });
+    }
+    return sendJson(res, 200, { ok });
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/agent/input') {
+    const raw = await readBody(req);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'bad json' }); }
+    const s = settingsStore.load();
+    if (!s.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    if (!agentBridge.status.running) return sendJson(res, 409, { error: 'agent bridge not running' });
+    const alwaysAllow = Object.entries(s.mcp_always_allow || {})
+      .filter(([, v]) => v)
+      .map(([k]) => k);
+    try {
+      agentBridge.feed({
+        text: payload.text || '',
+        datetime: buildDatetimeBlock(),
+        alwaysAllow,
+      });
+      return sendJson(res, 200, { ok: true, live: true });
+    } catch (e) {
+      return sendJson(res, 409, { error: String(e.message || e) });
+    }
+  }
+
+  // Agent chat with tools (SSE) — live.py core via agent.py --bridge --live when MCP is enabled.
+  if (req.method === 'POST' && p === '/api/v1/agent') {
+    const raw = await readBody(req);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8')); } catch { return sendJson(res, 400, { error: 'bad json' }); }
+    const s = settingsStore.load();
+    if (!s.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    const simulate = Boolean(payload.simulate) || Boolean(s.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
+    try {
+      await ensureAgentBridge(s, { simulate });
+    } catch (e) {
+      return sendJson(res, 500, { error: 'agent harness start failed: ' + e.message, status: agentBridge.status });
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+    });
+    const write = (obj) => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch {} };
+    const ac = new AbortController();
+    req.on('close', () => { try { ac.abort(); } catch { /* */ } });
+    try {
+      const messages = payload.messages || [];
+      if (userMessageCount(messages) <= 1) {
+        try { await agentBridge.reset(); } catch { /* */ }
+      }
+      const textMsg = lastUserText(messages);
+      if (!textMsg.trim()) {
+        write({ type: 'error', error: 'no user message' });
+        res.end();
+        return;
+      }
+      const alwaysAllow = Object.entries(s.mcp_always_allow || {})
+        .filter(([, v]) => v)
+        .map(([k]) => k);
+      write({ type: 'harness', name: harnessName(), simulate: agentBridge.status.simulate, live: Boolean(agentBridge.status.live) });
+      const result = await agentBridge.runTurn({
+        text: textMsg,
+        datetime: buildDatetimeBlock(),
+        alwaysAllow,
+        emit: write,
+        signal: ac.signal,
+      });
+      write({ type: 'done', content: (result && result.content) || '', simulate: Boolean(result && result.simulate) });
+    } catch (e) {
+      write({ type: 'error', error: String(e.message || e) });
+    }
+    res.end();
+    return;
+  }
+
+  if (req.method === 'GET' && p === '/api/health') {
+    return sendJson(res, 200, { ok: true, ui: 'localai-interface', llama: llama.status(), presence: presence.snapshot() });
+  }
+
+  if (req.method === 'GET' && p === '/api/presence') {
+    return sendJson(res, 200, presence.snapshot());
+  }
+
+  // Long-lived SSE heartbeat; disconnect => client gone
+  if (req.method === 'GET' && p === '/api/presence/stream') {
+    const id = url.searchParams.get('id') || '';
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const cid = presence.connect(id, res);
+    res.write(`data: ${JSON.stringify({ type: 'hello', id: cid, ...presence.snapshot() })}\n\n`);
+    const iv = setInterval(() => {
+      try {
+        presence.touch(cid);
+        res.write(`data: ${JSON.stringify({ type: 'ping', t: Date.now(), clients: presence.clientCount() })}\n\n`);
+      } catch {
+        clearInterval(iv);
+      }
+    }, 15000);
+    req.on('close', () => {
+      clearInterval(iv);
+      presence.disconnect(cid, 'sse-close');
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && p === '/api/presence/leave') {
+    const raw = (await readBody(req, 64 * 1024)).toString('utf8') || '';
+    let id = '';
+    try {
+      const body = JSON.parse(raw || '{}');
+      id = body.id || '';
+    } catch {
+      // sendBeacon may send text/plain id=...
+      const m = /(?:^|&)id=([^&]+)/.exec(raw);
+      if (m) id = decodeURIComponent(m[1]);
+      else id = raw.trim();
+    }
+    presence.disconnect(id, 'beacon-leave');
+    return sendJson(res, 200, { ok: true, ...presence.snapshot() });
+  }
+
+  if (req.method === 'POST' && p === '/api/presence/cancel-unload') {
+    presence.cancelUnload('api');
+    return sendJson(res, 200, { ok: true, ...presence.snapshot() });
+  }
+
+
+  if (req.method === 'GET' && p === '/api/settings') {
+    return sendJson(res, 200, { ...settings, thinking: settingsStore.THINKING });
+  }
+
+  if (req.method === 'PUT' && p === '/api/settings') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const saved = settingsStore.save(body);
+    return sendJson(res, 200, { ...saved, thinking: settingsStore.THINKING });
+  }
+
+  if (req.method === 'GET' && p === '/api/models') {
+    const folder = url.searchParams.get('folder') || settings.models_folder;
+    const extras = Array.isArray(settings.extra_args) ? settings.extra_args : [];
+    const ctkIdx = extras.findIndex((a) => a === '-ctk' || a === '--cache-type-k');
+    const ctvIdx = extras.findIndex((a) => a === '-ctv' || a === '--cache-type-v');
+    const list = models.scan(folder, {
+      contextSize: settings.context_size || 32768,
+      ctk: ctkIdx >= 0 ? extras[ctkIdx + 1] : 'q8_0',
+      ctv: ctvIdx >= 0 ? extras[ctvIdx + 1] : 'q4_0',
+      vramMib: settings.vram_mib || 8192,
+    });
+    return sendJson(res, 200, { folder, models: list, gpu_layers: settings.gpu_layers });
+  }
+
+  if (req.method === 'GET' && p === '/api/llama/status') {
+    const st = llama.status();
+    const probe = await llama.probe(st.port || settings.llama_port);
+    let vision = false;
+    if (probe.props) {
+      const mods = probe.props.modalities || probe.props.default_generation_settings?.modalities;
+      if (mods && (mods.vision || mods.image)) vision = true;
+    }
+    if (st.mmprojPath) vision = true;
+    return sendJson(res, 200, { ...st, probe, vision, baseUrl: llama.baseUrl() });
+  }
+
+  if (req.method === 'GET' && p === '/api/llama/discover') {
+    const running = await llama.findRunningServers();
+    return sendJson(res, 200, { running });
+  }
+
+  if (req.method === 'POST' && p === '/api/llama/cancel') {
+    const gen = llama.cancelCurrentLoad();
+    return sendJson(res, 200, { cancelled: true, loadGen: gen, status: llama.status() });
+  }
+
+  // SSE progress stream for model select/load (auto-load from picker)
+  if (req.method === 'POST' && (p === '/api/llama/select' || p === '/api/llama/load')) {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const modelPath = body.modelPath;
+    const mmprojPath = body.mmprojPath || null;
+    const s = settingsStore.save({ ...settings, selected_model: modelPath });
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const writeEv = (obj) => {
+      try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { /* */ }
+    };
+
+    let closed = false;
+    req.on('close', () => { closed = true; });
+
+    const unsub = llama.subscribe((ev) => {
+      if (closed) return;
+      writeEv(ev);
+      if (ev.phase === 'ready' || ev.phase === 'error') {
+        // keep stream open briefly so client gets final event; end after
+        setTimeout(() => {
+          try { res.end(); } catch { /* */ }
+        }, 50);
+      }
+    });
+
+    writeEv({ phase: 'queued', message: 'accepted', status: llama.status() });
+
+    llama.selectModel(s, modelPath, mmprojPath)
+      .then((result) => {
+        if (!closed && result && result.cancelled) writeEv({ phase: 'cancelled', ...result });
+      })
+      .catch((e) => {
+        writeEv({ phase: 'error', error: String(e.message || e), message: String(e.message || e) });
+      })
+      .finally(() => {
+        unsub();
+      });
+    return;
+  }
+
+  if (req.method === 'POST' && p === '/api/llama/stop') {
+    await llama.stopOwned();
+    return sendJson(res, 200, { stopped: true, status: llama.status() });
+  }
+
+  if (req.method === 'GET' && p === '/api/chats') {
+    const limitParam = url.searchParams.get('limit');
+    const all = url.searchParams.get('all') === '1' || url.searchParams.get('all') === 'true';
+    const includeEmpty = url.searchParams.get('empty') !== '0';
+    const limit = all ? null : (limitParam != null ? Number(limitParam) : 80);
+    const list = chats.list({ limit, includeEmpty });
+    return sendJson(res, 200, { chats: list, truncated: !all && limit != null });
+  }
+
+  if (req.method === 'POST' && p === '/api/chats') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const chat = chats.create(body.title);
+    return sendJson(res, 200, chat);
+  }
+
+  if (req.method === 'POST' && p === '/api/chats/delete') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const ids = Array.isArray(body.ids) ? body.ids : (body.id ? [body.id] : []);
+    const removed = chats.removeMany ? chats.removeMany(ids) : ids.map((id) => (chats.remove(id), id));
+    return sendJson(res, 200, { removed });
+  }
+
+  if (req.method === 'POST' && p === '/api/chats/ensure') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const saved = chats.ensureDurable(body.chat || body);
+    return sendJson(res, 200, saved);
+  }
+
+  if (req.method === 'POST' && p === '/api/chats/pin') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const saved = chats.setPinned(body.id, body.pinned);
+    return sendJson(res, 200, { id: saved.id, pinned: saved.pinned, title: saved.title });
+  }
+
+  if (req.method === 'GET' && p === '/api/chats/search') {
+    const q = url.searchParams.get('q') || '';
+    const limit = Number(url.searchParams.get('limit') || 100);
+    return sendJson(res, 200, { q, hits: chats.search(q, limit) });
+  }
+
+  const chatMatch = p.match(/^\/api\/chats\/([^/]+)$/);
+  if (chatMatch) {
+    const id = chatMatch[1];
+    if (req.method === 'GET') {
+      const chat = chats.get(id);
+      if (!chat) return sendJson(res, 404, { error: 'not found' });
+      return sendJson(res, 200, chat);
+    }
+    if (req.method === 'DELETE') {
+      chats.remove(id);
+      return sendJson(res, 200, { deleted: true });
+    }
+    if (req.method === 'PUT') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+      body.id = id;
+      const saved = chats.save(body);
+      return sendJson(res, 200, saved);
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/chats/message') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const saved = chats.upsertMessage(body.chatId, body.message);
+    return sendJson(res, 200, saved);
+  }
+
+
+  if (req.method === 'GET' && p === '/api/metrics/proxy') {
+    const samples = proxyOverhead.slice();
+    return sendJson(res, 200, { n: samples.length, samples: samples.slice(-1000) });
+  }
+
+  // Synthetic SSE replay for UI benches (repeatable; no llama-server)
+  if (req.method === 'POST' && p === '/api/bench/seed-chats') {
+    const { DATA: dataDir, IS_REAL_DATA } = require('./paths');
+    if (IS_REAL_DATA && process.env.ALLOW_SEED_REAL !== '1') {
+      return sendJson(res, 403, {
+        error: 'REFUSING to seed the real data/chats store. Set DATA_DIR to an isolated temp path (and a separate UI_PORT).',
+        dataDir,
+      });
+    }
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const n = Math.max(1, Math.min(Number(body.n) || 100, 20000));
+    const prefix = body.prefix || 'Bench chat';
+    let created = 0;
+    for (let i = 0; i < n; i++) {
+      chats.create(`${prefix} ${i}`);
+      created++;
+    }
+    return sendJson(res, 200, { created, total: chats.list().length });
+  }
+
+  if (req.method === 'POST' && p === '/api/bench/synthetic-sse') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    return writeSyntheticSSE(req, res, body);
+  }
+
+  // OpenAI-compatible chat completions proxy with SSE + timings
+  if (req.method === 'POST' && (p === '/api/v1/chat/completions' || p === '/v1/chat/completions')) {
+    return proxyChatCompletions(req, res, settings);
+  }
+
+  return sendJson(res, 404, { error: 'unknown api' });
+}
+
+
+function writeSyntheticSSE(req, res, opts) {
+  const nTokens = Math.max(1, Math.min(Number(opts.nTokens) || 256, 50000));
+  const delayMs = Math.max(0, Number(opts.delayMs) || 0);
+  const token = opts.token != null ? String(opts.token) : 'x';
+  const batch = Math.max(1, Number(opts.batch) || 1);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Accel-Buffering': 'no',
+  });
+  let i = 0;
+  let closed = false;
+  req.on('close', () => { closed = true; });
+  const t0 = Date.now();
+  function tick() {
+    if (closed || res.writableEnded) return;
+    if (i >= nTokens) {
+      const elapsed = Math.max(1, Date.now() - t0);
+      const timings = {
+        prompt_n: 16,
+        predicted_n: nTokens,
+        prompt_ms: 10,
+        predicted_ms: elapsed,
+        prompt_per_second: 1600,
+        predicted_per_second: (nTokens / elapsed) * 1000,
+      };
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], timings })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    let content = '';
+    const end = Math.min(nTokens, i + batch);
+    for (; i < end; i++) content += token;
+    const chunk = { choices: [{ delta: { content } }] };
+    if (i % 64 === 0 || i >= nTokens) {
+      chunk.timings = {
+        predicted_n: i,
+        predicted_per_second: (i / Math.max(1, Date.now() - t0)) * 1000,
+      };
+    }
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    if (delayMs > 0) setTimeout(tick, delayMs);
+    else setImmediate(tick);
+  }
+  tick();
+}
+
+async function proxyChatCompletions(req, res, settings) {
+  const raw = await readBody(req);
+  let payload;
+  try {
+    payload = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return sendJson(res, 400, { error: 'invalid json' });
+  }
+
+  // Thinking level (UI) -> llama.cpp reasoning budget. Absent for non-UI callers.
+  applyThinkingParams(payload, payload.thinking_level);
+  // The UI asks for a compaction notice inline in the stream; other clients never see it
+  const wantsCompactionNotice = payload.compaction_notice === true;
+  delete payload.compaction_notice;
+
+  // Inject generation defaults from settings when omitted
+  if (payload.temperature == null) payload.temperature = settings.temperature;
+  if (payload.top_p == null) payload.top_p = settings.top_p;
+  if (payload.max_tokens == null) payload.max_tokens = settings.max_tokens;
+  payload.stream = payload.stream !== false;
+  // Ask llama-server for timings
+  payload.stream_options = { ...(payload.stream_options || {}), include_usage: true };
+  // llama.cpp specific: timings_per_token when supported
+  if (payload.timings_per_token == null) payload.timings_per_token = true;
+
+  // No system prompt is injected here: agent.py (via /api/v1/agent) owns prompt
+  // construction. This proxy is a plain pass-through for non-agent callers.
+
+  // Inter-turn compaction for non-MCP chat completions when approaching context_size
+  let compactionEvent = null;
+  if (!payload.synthetic && Array.isArray(payload.messages) && payload.messages.length > 3) {
+    const compacted = await compaction.compactHistory(payload.messages, {
+      contextSize: Number(settings.context_size || 8192),
+      hasTools: false,
+    });
+    if (compacted.compacted || compacted.clearedCount > 0) {
+      payload.messages = compacted.messages;
+      if (wantsCompactionNotice) {
+        compactionEvent = {
+          type: 'compaction',
+          phase: compacted.compacted ? 'pre_turn' : 'intra_turn_tool_clear',
+          compacted: Boolean(compacted.compacted),
+          clearedCount: compacted.clearedCount || 0,
+          freedTokens: compacted.freedTokens || 0,
+        };
+      }
+    }
+  }
+
+  // Pass through sampling extras via llama.cpp fields
+  if (payload.top_k == null && settings.top_k != null) payload.top_k = settings.top_k;
+  if (payload.min_p == null && settings.min_p != null) payload.min_p = settings.min_p;
+  if (payload.repeat_penalty == null && settings.repeat_penalty != null) {
+    payload.repeat_penalty = settings.repeat_penalty;
+  }
+  if (payload.presence_penalty == null && settings.presence_penalty != null) {
+    payload.presence_penalty = settings.presence_penalty;
+  }
+
+  // Bench divert: client can request synthetic stream without llama
+  if (payload.synthetic) {
+    return writeSyntheticSSE(req, res, {
+      nTokens: payload.synthetic.nTokens || payload.max_tokens || 256,
+      delayMs: payload.synthetic.delayMs || 0,
+      token: payload.synthetic.token || 'x',
+      batch: payload.synthetic.batch || 1,
+    });
+  }
+
+  const port = llama.state.port || settings.llama_port;
+  const upstreamBody = JSON.stringify(payload);
+
+  const upstreamReq = http.request(
+    {
+      hostname: '127.0.0.1',
+      port,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(upstreamBody),
+        Accept: payload.stream ? 'text/event-stream' : 'application/json',
+      },
+      timeout: 600000,
+    },
+    (up) => {
+      const ct = up.headers['content-type'] || 'application/json';
+      res.writeHead(up.statusCode || 502, {
+        'Content-Type': ct,
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+      });
+
+      // Surface the compaction that happened before generation so the chat can show it
+      if (compactionEvent && payload.stream) {
+        res.write(`data: ${JSON.stringify(compactionEvent)}\n\n`);
+      }
+
+      if (!payload.stream) {
+        const chunks = [];
+        up.on('data', (c) => chunks.push(c));
+        up.on('end', () => res.end(Buffer.concat(chunks)));
+        up.on('error', (e) => {
+          if (!res.headersSent) sendJson(res, 502, { error: String(e) });
+          else res.end();
+        });
+        return;
+      }
+
+      // SSE: measure proxy overhead per chunk
+      up.on('data', (chunk) => {
+        const t0 = process.hrtime.bigint();
+        res.write(chunk);
+        const dt = Number(process.hrtime.bigint() - t0) / 1e6;
+        recordProxy(dt);
+      });
+      up.on('end', () => res.end());
+      up.on('error', () => {
+        try {
+          res.end();
+        } catch {
+          /* */
+        }
+      });
+    }
+  );
+
+  upstreamReq.on('error', (e) => {
+    if (!res.headersSent) sendJson(res, 502, { error: `upstream: ${e.message}`, hint: 'Is llama-server loaded?' });
+  });
+  upstreamReq.write(upstreamBody);
+  upstreamReq.end();
+
+  req.on('close', () => {
+    try {
+      upstreamReq.destroy();
+    } catch {
+      /* */
+    }
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/v1/')) {
+      await handleApi(req, res, url);
+      return;
+    }
+    serveStatic(req, res, url.pathname);
+  } catch (e) {
+    if (!res.headersSent) sendJson(res, 500, { error: String(e.message || e) });
+  }
+});
+
+const bootSettings = settingsStore.load();
+const UI_PORT = Number(process.env.UI_PORT || bootSettings.ui_port || 3847);
+
+
+presence.configure({
+  getSettings: () => settingsStore.load(),
+  unloadServer: async (port) => llama.stopServedPort(port),
+});
+
+try {
+  const tIdx = Date.now();
+  chats.rebuildIndex();
+  console.log('[localai-interface] chat index ready', chats.list({ limit: 1 }).length >= 0 ? Date.now() - tIdx : '', 'ms');
+} catch (e) {
+  console.log('[localai-interface] chat index failed:', e.message);
+}
+
+server.listen(UI_PORT, '127.0.0.1', async () => {
+  console.log(`[localai-interface] http://127.0.0.1:${UI_PORT}/`);
+  fs.writeFileSync(path.join(DATA, 'ui.pid'), String(process.pid));
+  // Try to adopt an already-running llama-server without starting a new one
+  try {
+    const adopted = await llama.adoptIfMatching(bootSettings, bootSettings.selected_model);
+    if (adopted) console.log('[localai-interface] adopted llama-server', adopted);
+    else console.log('[localai-interface] no llama-server adopted; load a model from the UI');
+  } catch (e) {
+    console.log('[localai-interface] adopt skipped:', e.message);
+  }
+});
+
+function shutdown() {
+  console.log('shutting down UI');
+  server.close();
+  // Do not kill adopted llama-server; only owned child
+  llama.stopOwned().finally(() => process.exit(0));
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

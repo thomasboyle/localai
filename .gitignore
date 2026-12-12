@@ -1,0 +1,65 @@
+# Model weights and other large local artifacts
+/models/*
+!/models/.gitkeep
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Upstream checkouts. Each has its own .git. Local diffs are in /patches.
+/llama.cpp/
+/ncm/
+
+# Dependencies and build output
+node_modules/
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+build/
+build-*/
+**/CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Binaries and compiler dumps
+*.exe
+*.dll
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.so
+*.dylib
+*.a
+*.asm
+*.user
+*.suo
+
+# Logs, runtime data, and one-off backups
+*.log
+*.out
+*.err
+*.tmp
+*.pid
+*.exit
+*.bak
+*.bak-*
+interface/data/
+interface/_*.py
+.agent/
+
+# Editor and OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

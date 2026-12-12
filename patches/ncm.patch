@@ -1,0 +1,71 @@
+diff --git a/models/common.py b/models/common.py
+index e1d214a..ad115f4 100644
+--- a/models/common.py
++++ b/models/common.py
+@@ -126,7 +126,20 @@ class SelfAttention(nn.Module):
+         else:
+             # Causal only for multiple tokens with no explicit mask; a cached single token sees all.
+             use_causal = True if attn_mask is None and T > 1 else False
+-            y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0, is_causal=use_causal)
++            # FP16 softmax overflows on this Pascal GPU when the additive mask holds -inf.
++            # Scores are computed in FP32; the projection weights stay in the input dtype.
++            out_dtype = q.dtype
++            if out_dtype != torch.float32:
++                q = q.float()
++                k = k.float()
++                v = v.float()
++                if attn_mask is not None:
++                    attn_mask = attn_mask.float()
++            y = torch.nn.functional.scaled_dot_product_attention(
++                q, k, v, attn_mask=attn_mask,
++                dropout_p=self.dropout if self.training else 0, is_causal=use_causal)
++            if y.dtype != out_dtype:
++                y = y.to(out_dtype)
+         y = y.transpose(1, 2).contiguous().view(B, T, C)
+ 
+         y = self.resid_dropout(self.c_proj(y))
+diff --git a/models/next_concept.py b/models/next_concept.py
+index 25ee56d..db94a49 100644
+--- a/models/next_concept.py
++++ b/models/next_concept.py
+@@ -524,6 +524,7 @@ class NextConceptTransformer(Transformer):
+             "query_level0 generation supports the eager path only"
+ 
+         dev = prefix_tokens.device
++        gen_dtype = self.transformer.wte.weight.dtype
+ 
+         self._cfg = None
+         # CFG: double the batch to [document; null] before the prefix is encoded; cfg_scale=0 builds no null branch.
+@@ -555,7 +556,7 @@ class NextConceptTransformer(Transformer):
+                     z_prefix = _enc.wte(prefix_tokens)[:, :self.prefix_len, :]
+             else:
+                 z_prefix = self.vqvae_local[0].encode_z(prefix_tokens)[:, :self.prefix_len, :]
+-            prefix_emb = self.transformer.wte(z_prefix)
++            prefix_emb = self.transformer.wte(z_prefix.to(gen_dtype))
+         if not self.use_rope:
+             prefix_emb = prefix_emb + self.wpe(self.wp_prefix)
+ 
+@@ -667,7 +668,7 @@ class NextConceptTransformer(Transformer):
+                 if self.use_post_upsample_conv:
+                     x = self._apply_post_upsample_conv_single(x, level_idx + (1 - self._lvl_first))
+ 
+-                x = self.transformer.wte(x) + level_pos_embed[:, level_acum:level_acum + self.levels[level_idx+1], :]
++                x = self.transformer.wte(x.to(gen_dtype)) + level_pos_embed[:, level_acum:level_acum + self.levels[level_idx+1], :]
+ 
+                 L_cur = self.levels[level_idx + 1]
+                 # Heads and RoPE buffers are indexed by absolute level when level 0 occupies slot 0.
+diff --git a/models/quant.py b/models/quant.py
+index 8262ab8..e0806a5 100644
+--- a/models/quant.py
++++ b/models/quant.py
+@@ -299,7 +299,9 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
+             emb.weight.data.normal_()
+             emb.weight.requires_grad_(False)
+         for i, vs in enumerate(self.vqvae_vocab_sizes):
+-            self.register_buffer(f'ema_cluster_size_{i}', torch.zeros(vs))
++            # ema_w is initialized to the codebook, so the matching count is 1.
++            # Starting counts at 0 divides those rows by ~epsilon and blows them up.
++            self.register_buffer(f'ema_cluster_size_{i}', torch.ones(vs))
+             self.register_buffer(f'ema_w_{i}', self.embeddings[i].weight.data.clone())
+             self.register_buffer(f'codebook_hit_{i}', torch.zeros(vs, dtype=torch.long))
+ 

@@ -1,0 +1,402 @@
+﻿'use strict';
+/**
+ * Spawns the user's Python agent harness (agent.py --bridge --live), which owns
+ * mcp.py and the interruptible live core (live.py). Ordinary UI chat
+ * (/api/v1/agent) talks to this process over NDJSON.
+ */
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { randomUUID } = require('crypto');
+
+const RISKY = new Set(['write_file', 'edit_file', 'run_command']);
+
+const INTERNAL = new Set([
+  'bridge_hello', 'ready', 'log', 'status', 'reset_ok',
+  'heartbeat', 'input_ack', 'interrupt_ack', 'state',
+]);
+
+function harnessFiles(agentPath) {
+  const dir = path.dirname(agentPath);
+  return [
+    agentPath,
+    path.join(dir, 'live.py'),
+    path.join(dir, 'mcp.py'),
+    path.join(dir, 'workbench_mcp.py'),
+  ];
+}
+
+function newestMtimeMs(files) {
+  let t = 0;
+  for (const f of files) {
+    try {
+      const m = fs.statSync(f).mtimeMs;
+      if (m > t) t = m;
+    } catch {
+      /* missing sibling is fine */
+    }
+  }
+  return t;
+}
+
+class AgentBridge {
+  constructor() {
+    this.proc = null;
+    this.buf = '';
+    this.handlers = new Set(); // (event) => void  — fan-out for active SSE turns
+    this.status = {
+      running: false,
+      error: null,
+      serverPath: null,
+      agentPath: null,
+      simulate: false,
+      live: false,
+      tools: [],
+    };
+    this._ready = null;
+    this._readyWaiters = [];
+    this._startPromise = null;
+    this._turnBusy = false;
+    this._lastOpts = null;
+    this._loadedAt = 0;
+    this._watcher = null;
+    this._reloadTimer = null;
+    this._reloadWhenIdle = false;
+    this._reloading = false;
+  }
+
+  stale() {
+    if (!this.status.running || !this.status.agentPath || !this._loadedAt) return false;
+    return newestMtimeMs(harnessFiles(this.status.agentPath)) > this._loadedAt;
+  }
+
+  isRisky(name) {
+    return RISKY.has(name);
+  }
+
+  onEvent(fn) {
+    this.handlers.add(fn);
+    return () => this.handlers.delete(fn);
+  }
+
+  _emit(ev) {
+    for (const fn of this.handlers) {
+      try { fn(ev); } catch { /* */ }
+    }
+  }
+
+  _write(obj) {
+    if (!this.proc || !this.proc.stdin.writable) throw new Error('agent bridge not running');
+    this.proc.stdin.write(JSON.stringify(obj) + '\n');
+  }
+
+  async start({
+    pythonPath,
+    agentPath,
+    workdir,
+    url,
+    ctx,
+    mode,
+    alwaysAllow,
+    datetime,
+    simulate,
+    noThink,
+    maxTokens,
+    thinkBudget,
+  }) {
+    if (this._startPromise) return this._startPromise;
+    this._startPromise = this._startInner({
+      pythonPath, agentPath, workdir, url, ctx, mode, alwaysAllow, datetime,
+      simulate, noThink, maxTokens, thinkBudget,
+    }).finally(() => { this._startPromise = null; });
+    return this._startPromise;
+  }
+
+  async _startInner(opts) {
+    this._lastOpts = { ...opts };
+    await this.stop();
+    const py = opts.pythonPath || 'python';
+    const agent = opts.agentPath;
+    if (!agent) throw new Error('agent.py path required');
+    const args = [agent, '--bridge', '--live'];
+    if (opts.simulate) args.push('--simulate');
+    this.status = {
+      running: false,
+      error: null,
+      serverPath: path.join(path.dirname(agent), 'mcp.py'),
+      agentPath: agent,
+      simulate: Boolean(opts.simulate),
+      live: true,
+      tools: [],
+    };
+    this.buf = '';
+    this._ready = null;
+    this._turnBusy = false;
+    this.proc = spawn(py, args, {
+      cwd: path.dirname(agent),
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: '1',
+        AI_WORKSPACE: opts.workdir || process.env.AI_WORKSPACE || path.resolve(path.dirname(agent), '..'),
+      },
+    });
+    this.proc.stdout.setEncoding('utf8');
+    this.proc.stderr.setEncoding('utf8');
+    this.proc.stdout.on('data', (chunk) => this._onStdout(chunk));
+    this.proc.stderr.on('data', (chunk) => {
+      const s = String(chunk);
+      if (s.trim()) console.log('[agent bridge stderr]', s.slice(0, 500));
+    });
+    this.proc.on('exit', (code) => {
+      this.status.running = false;
+      this.status.live = false;
+      this.status.error = `exited ${code}`;
+      this.proc = null;
+      this._turnBusy = false;
+      this._emit({ type: 'error', error: `agent bridge exited ${code}` });
+      for (const w of this._readyWaiters) w.reject(new Error(this.status.error));
+      this._readyWaiters = [];
+    });
+
+    const readyPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('agent bridge ready timeout')), 120000);
+      this._readyWaiters.push({
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+    });
+
+    // Give stdin thread a moment, then init
+    await new Promise((r) => setTimeout(r, 50));
+    const init = {
+      op: 'init',
+      url: opts.url,
+      workdir: opts.workdir,
+      ctx: opts.ctx,
+      mode: opts.mode || 'ask',
+      always_allow: opts.alwaysAllow || [],
+      datetime: opts.datetime || '',
+      no_think: Boolean(opts.noThink),
+    };
+    if (opts.maxTokens) init.max_tokens = opts.maxTokens;
+    if (opts.thinkBudget != null && opts.thinkBudget !== '') init.think_budget = opts.thinkBudget;
+    this._write(init);
+
+    const ready = await readyPromise;
+    this.status.running = true;
+    this.status.error = null;
+    this.status.tools = ready.tools || [];
+    this.status.simulate = Boolean(ready.simulate);
+    this.status.live = ready.live !== false;
+    this._loadedAt = Date.now();
+    this._watch(agent);
+    return ready;
+  }
+
+  _watch(agentPath) {
+    this._unwatch();
+    const dir = path.dirname(agentPath);
+    try {
+      this._watcher = fs.watch(dir, (event, filename) => {
+        if (filename && !String(filename).toLowerCase().endsWith('.py')) return;
+        this._scheduleReload();
+      });
+    } catch {
+      /* watch is a convenience; stale() on the next turn is the guarantee */
+    }
+  }
+
+  _unwatch() {
+    if (this._reloadTimer) {
+      clearTimeout(this._reloadTimer);
+      this._reloadTimer = null;
+    }
+    if (this._watcher) {
+      try { this._watcher.close(); } catch { /* */ }
+      this._watcher = null;
+    }
+  }
+
+  _scheduleReload() {
+    if (this._reloadTimer) clearTimeout(this._reloadTimer);
+    this._reloadTimer = setTimeout(() => {
+      this._reloadTimer = null;
+      this._reloadIfNeeded().catch(() => {});
+    }, 400);
+  }
+
+  async _reloadIfNeeded() {
+    if (this._reloading || this._startPromise) return;
+    if (!this._lastOpts || !this.status.running) return;
+    if (!this.stale()) return;
+    if (this._turnBusy) {
+      this._reloadWhenIdle = true;
+      return;
+    }
+    this._reloading = true;
+    this._reloadWhenIdle = false;
+    try {
+      console.log('[agent bridge] reloading harness (source changed)');
+      await this.start(this._lastOpts);
+    } catch (e) {
+      console.log('[agent bridge] reload failed:', e && e.message ? e.message : e);
+    } finally {
+      this._reloading = false;
+    }
+  }
+
+  _onStdout(chunk) {
+    this.buf += chunk;
+    let nl;
+    while ((nl = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.type === 'ready') {
+        const waiters = this._readyWaiters.splice(0);
+        for (const w of waiters) w.resolve(ev);
+      }
+      this._emit(ev);
+    }
+  }
+
+  async stop() {
+    this._unwatch();
+    this._turnBusy = false;
+    this._loadedAt = 0;
+    if (!this.proc) {
+      this.status.running = false;
+      this.status.live = false;
+      this.status.tools = [];
+      return;
+    }
+    try { this._write({ op: 'shutdown' }); } catch { /* */ }
+    const p = this.proc;
+    this.proc = null;
+    await new Promise((resolve) => {
+      const t = setTimeout(() => {
+        try { p.kill(); } catch { /* */ }
+        resolve();
+      }, 2000);
+      p.on('exit', () => { clearTimeout(t); resolve(); });
+    });
+    this.status.running = false;
+    this.status.live = false;
+    this.status.tools = [];
+  }
+
+  confirm(id, { allow, always, feedback }) {
+    if (!this.proc) return false;
+    try {
+      this._write({ op: 'confirm', id, allow: Boolean(allow), always: Boolean(always), feedback: feedback || '' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  interrupt() {
+    if (!this.proc) return false;
+    try {
+      this._write({ op: 'interrupt' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Barge-in while a turn is already streaming. Does not wait for done —
+   * the active runTurn still owns the SSE.
+   */
+  feed({ text, datetime, alwaysAllow, id }) {
+    if (!this.status.running) throw new Error('agent bridge not running');
+    if (!this._turnBusy) throw new Error('no active turn');
+    const trimmed = String(text || '').trim();
+    if (!trimmed) throw new Error('empty input');
+    this._write({
+      op: 'input',
+      id: id || randomUUID(),
+      text: trimmed,
+      datetime: datetime || '',
+      always_allow: alwaysAllow || [],
+    });
+    return true;
+  }
+
+  async reset() {
+    if (!this.status.running) return;
+    this._write({ op: 'reset' });
+  }
+
+  /**
+   * Run one user turn. emit(ev) receives harness SSE-shaped events.
+   * No silent fallback — failures throw.
+   */
+  async runTurn({ text, datetime, alwaysAllow, emit, signal }) {
+    if (!this.status.running) throw new Error('agent bridge not running');
+    const turnId = randomUUID();
+    let done = null;
+    let error = null;
+    let interrupted = false;
+    let abortAt = 0;
+    const onEv = (ev) => {
+      if (INTERNAL.has(ev.type)) return;
+      if (ev.turn_id && ev.turn_id !== turnId && (ev.type === 'done' || ev.type === 'error')) {
+        // ignore other turns
+        if (ev.type === 'done' || (ev.type === 'error' && ev.turn_id)) return;
+      }
+      if (ev.type === 'done' && (!ev.turn_id || ev.turn_id === turnId)) {
+        done = ev;
+      }
+      if (ev.type === 'error' && ev.turn_id === turnId) {
+        error = ev.error || 'agent error';
+      }
+      if (typeof emit === 'function') emit(ev);
+    };
+    const off = this.onEvent(onEv);
+    const abort = () => {
+      if (interrupted) return;
+      interrupted = true;
+      abortAt = Date.now();
+      this.interrupt();
+    };
+    if (signal) {
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    }
+    this._turnBusy = true;
+    try {
+      this._write({
+        op: 'turn',
+        id: turnId,
+        text,
+        datetime: datetime || '',
+        always_allow: alwaysAllow || [],
+      });
+      while (!done && !error) {
+        if (!this.proc) throw new Error('agent bridge exited during turn');
+        if (interrupted && Date.now() - abortAt > 15000) {
+          throw new Error('aborted');
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (error) throw new Error(error);
+      return done;
+    } finally {
+      this._turnBusy = false;
+      off();
+      if (signal) signal.removeEventListener('abort', abort);
+      if (this._reloadWhenIdle) {
+        this._reloadWhenIdle = false;
+        this._reloadIfNeeded().catch(() => {});
+      }
+    }
+  }
+}
+
+module.exports = { AgentBridge, RISKY };

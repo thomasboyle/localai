@@ -1,0 +1,2691 @@
+"""Live core for the local agent harness: always listening, interruptible, tools always on.
+
+Why this exists
+---------------
+agent.py is turn-based: run_turn() blocks until the model is finished, and anything the user
+sends meanwhile is rejected ("turn already in progress"). While the model thinks it is deaf.
+
+This core never stops listening:
+  * Input is accepted at ANY moment (feed()).
+  * Typing while the model generates BARGES IN: the generation is cancelled at once (the HTTP
+    stream is closed, so llama.cpp stops decoding), the partial reply is kept, and the model
+    continues with the new message in view.
+  * Typing while a tool runs is queued and injected before the next model call. Effectful tools
+    are never killed half-way by a plain message; only an explicit interrupt() does that.
+  * interrupt() ("stop") ends the burst of work immediately.
+  * observe() lets background watchers (clipboard, active file...) drop context notes in.
+
+Design rules
+------------
+  * One event loop, one worker task. No thread per turn, no blocking calls on the loop.
+  * Tools are ALWAYS available. (The old chat/act/web router stripped the tools from turns it
+    mis-classified, which is what made agentic prompts stall.)
+  * Reuses agent.py: Config, Workspace, ToolBox, Permissions, validate_args, coerce_args,
+    compile_view, ThinkSplitter, StreamResult, build_session_context. Same UI event names.
+  * Findings ledger + near-duplicate search guard: one-line digests stay in the prompt after
+    compile_view clears raw results; reworded greps and search-only spirals are blocked.
+
+Run:   python live.py --bridge            (same NDJSON protocol as agent.py --bridge, plus
+                                           ops `input`, `interrupt`, `observe`)
+       python agent.py --bridge --live    (same thing)
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+
+def _load_agent():
+    """agent.py strips its own folder from sys.path (so mcp.py cannot shadow the mcp package),
+    which means `import agent` fails from here. Load it by path, once."""
+    if "agent" in sys.modules:
+        return sys.modules["agent"]
+    path = Path(__file__).resolve().parent / "agent.py"
+    spec = importlib.util.spec_from_file_location("agent", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["agent"] = mod  # dataclasses need the module registered before exec
+    spec.loader.exec_module(mod)
+    return mod
+
+
+A = _load_agent()
+
+
+def _load_lever(name: str):
+    """Request-agnostic levers ported from the box simulator (errfeed, checklist). No project preload."""
+    key = "_lever_" + name
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent / "levers" / f"lever_{name}.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+try:
+    ERRFEED = _load_lever("errfeed")
+except Exception:  # never break the harness over a lever
+    ERRFEED = None
+PRELOAD = None  # project pre-attach removed (t112u): the model finds files with its own tool calls
+try:
+    CHECKLIST = _load_lever("checklist")
+except Exception:
+    CHECKLIST = None
+
+_PROJECT_MARKERS = frozenset({
+    "package.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "cargo.toml", "go.mod",
+    "pom.xml", "build.gradle", "build.gradle.kts", "cmakelists.txt", "makefile", "meson.build",
+    "composer.json", "gemfile", "deno.json", "tsconfig.json",
+})
+_PROJECT_SUFFIXES = (".csproj", ".fsproj", ".vbproj", ".vcxproj", ".sln")
+# Generated / build-output folders: hidden from search-like command output (never from build errors).
+_GENERATED_SEG = re.compile(r"(?i)(^|[\\/])(obj|bin|node_modules|__pycache__|\.git|dist|target|\.vs)([\\/]|$)")
+_GENERATED_FILE = re.compile(r"(?i)\.(g|g\.i|designer|assemblyinfo)\.cs\b|\.pyc\b|\.min\.js\b")
+CMD_LINE_CAP = 120
+CMD_CHAR_CAP = 6000
+_EXIT_RE = re.compile(r"\n?\[exit code (-?\d+)\]\s*$")
+_VERIFY_CMD = re.compile(
+    r"(?i)\b(build|test|tests|pytest|unittest|tsc|lint|check|compile|cargo|make|cmake|mvn|gradle|"
+    r"msbuild|jest|vitest|mocha|go\s+vet|ruff|mypy|eslint)\b"
+)
+
+# pc3o: re-send in-turn reasoning? Off = history grows only by calls/results (no compaction thrash).
+KEEP_REASONING = os.environ.get("LIVE_KEEP_REASONING", "0") == "1"
+
+LIVE_PROMPT = """You are a hands-on agent working next to the user, in real time, on their own computer.
+Answer in British English. Lead with the result. Be brief: the user can interrupt you at any moment and will.
+
+How to work:
+- You have tools for files/code (glob, grep, read_file, edit_file, write_file, run_command), the live machine (system_info, list_dir) and the public web (web_search, web_fetch). Use them. Never claim something exists, was created or was changed unless a tool result shows it.
+- If the user's message has fewer than 4 words and no clear action verb (fix, add, explain, change, build, and similar), do not call workspace tools. Ask a single clarifying question first.
+- If the user asks you to DO something, call the tool in the same reply. Writing "let me create it" without a tool call does nothing.
+- Several independent calls can go in one reply.
+- Think briefly. Long deliberation wastes the user's time and they may change direction before you finish.
+- Messages marked [user, while you were working] arrived mid-task. They override your current direction: acknowledge in one short line, adapt, carry on.
+- Notes marked [observed] are things you noticed on the user's machine. Only mention them if relevant.
+- If a result is empty or an error, change approach once; if that fails, say what is unknown.
+- Stop as soon as the request is satisfied. Before you finish, every file the change needs must be edited: companion files that share the edited file's name, and any project or manifest settings the feature depends on. Do not grep to verify.
+- Fastest finish: put all independent edits in ONE reply, then the project's build or test command as the LAST call of that same reply, and write your short summary for the user before the calls. If the build or test passes and the change is complete, that summary is your final answer.
+- If a build or test fails, the error lines come first in the result. Fix the cause they point at (often an earlier line in the same file), then run it again.
+- Spend steps like money: every step is a full model round trip. Nothing about the workspace is pre-loaded: list it once to find the project. If a folder name matches the request, work inside that folder: list it, then read_file every file you need in ONE reply. Otherwise grep a distinctive word from the user's request, then read_file the hit. Do not search the same area again.
+- Run commands from the project's folder (cd into it in the same command).
+- Writing is the slowest part. Write compact code that does what was asked, without extras. To replace most of a file use write_file; use edit_file for small changes.
+- Folders such as llama.cpp, node_modules, build-* and *.bak-* are hidden from search results on purpose. Name one in the path only if the task is about it.
+- Do not repeat a search you already made; read a file it cited.
+"""
+
+# Search noise hidden from glob/grep results unless the call itself names the folder.
+DEFAULT_IGNORE = ("node_modules", ".git", "__pycache__", ".venv", "llama.cpp", ".agent", "dist")
+RESULT_LINE_CAP = 80
+SEARCH_TOOLS = frozenset({"grep", "glob", "list_dir"})
+READ_TOOLS = frozenset({"read_file", "edit_file", "write_file"})
+WORKSPACE_TOOLS = frozenset({
+    "grep", "glob", "list_dir", "read_file", "edit_file", "write_file", "run_command",
+})
+# Full budget on the first step of a request; step down after consecutive tool-error turns.
+_RETRY_THINK_BUDGETS = (512, 256)
+EMPTY_SEARCH_CAP = 3
+_ORIENT_GLOBS = frozenset({"**/*", "*", "**", ".", "", "**/*.*"})
+_CONTINUE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:continue|keep going|go on|carry on|resume)\.?\s*$", re.I
+)
+_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
+_EXPLORE_CMD = re.compile(
+    r"(?is)^\s*(?:(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?|bash|sh)\s+(?:/[cC]|-(?:Command|c))\s+[\"']?)?\s*"
+    r"(?:dir\b|ls\b|tree\b|rg\b|grep\b|egrep\b|findstr\b|find\b|where\b|locate\b|Get-ChildItem|\bgci\b|"
+    r"Select-String|\bsls\b|Get-Content\s+[^|]*[*?]|\bcat\b\s+[^|]*[*?]|type\b\s+[^|]*[*?])"
+)
+_STOPWORDS = frozenset(
+    "a an the to it in of for and or if on as at by be is are was were "
+    "when what which this that these those with from into onto than then "
+    "please fix help me my we you they them their your our can could should "
+    "would will just also very more most some any all not but twice again "
+    "want need make sure able into onto over under about have has had "
+    "does did doing done being been cannot dont "
+    "image images file files text data code page view item items list "
+    "name type error input output content window event message messages "
+    "document button form value index array object string number class "
+    "style chat chats user users "
+    "application applications measure measurement build building "
+    "update updates updated create created implement implemented "
+    "change changes modify develop developed request".split()
+)
+
+# Tool-call text fallback (Granite / TwIL write <tool_call>{...}</tool_call> if the server
+# does not parse it into structured tool_calls).
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+_NARRATED_RE = re.compile(
+    r"(?i)(\blet me\b(?! know)|\bi'?ll\b|\bi will\b|\bi'?m going to\b|\bnow,? (?:let me|i)\b|"
+    r"\bi(?:'ve| have) (?:created|made|downloaded|installed|run|written|moved|deleted|updated|set up)\b)"
+)
+
+
+def _tokens(s: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall((s or "").lower()))
+
+
+def _keyword_forms(w: str) -> list[str]:
+    forms = [w]
+    if w.endswith("ing") and len(w) > 6:
+        forms += [w[:-3], w[:-3] + "e"]
+    elif w.endswith("es") and len(w) > 5:
+        forms += [w[:-2], w[:-1]]
+    elif w.endswith("ed") and len(w) > 5:
+        forms += [w[:-2] + "e", w[:-2]]
+    elif w.endswith("s") and not w.endswith("ss") and len(w) > 4:
+        forms.append(w[:-1])
+    return [f for f in forms if len(f) >= 5]
+
+
+def keywords_from_request(text: str) -> str:
+    """Longest distinctive request words, with light stemming (pasted -> paste)."""
+    words = _TOKEN_RE.findall((text or "").lower())
+    seen: set[str] = set()
+    cand: list[str] = []
+    for w in words:
+        if len(w) < 5 or w in _STOPWORDS:
+            continue
+        for f in _keyword_forms(w):
+            if f not in seen:
+                seen.add(f)
+                cand.append(f)
+    # "winui3" should also match SmallWinUI / Microsoft.UI identifiers
+    for w in list(cand):
+        stem = re.sub(r"\d+$", "", w)
+        if stem != w and len(stem) >= 4 and stem not in seen:
+            seen.add(stem)
+            cand.append(stem)
+    cand.sort(key=lambda w: (-len(w), w))
+    return "|".join(cand[:6])
+
+
+_ACTION_VERBS = frozenset(
+    "fix add explain change update create build remove delete implement write edit "
+    "show list find search read run make rename move refactor debug install open "
+    "check test revert undo improve replace enable disable describe summarise "
+    "summarize compare review why how what where when who which tell".split()
+)
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#.-]*")
+
+
+def is_low_signal(text: str) -> bool:
+    """True when the message is too short to justify a workspace search."""
+    words = _WORD_RE.findall(text or "")
+    if len(words) >= 4 or not words:
+        return False
+    return not any(w.lower() in _ACTION_VERBS for w in words)
+
+
+def step_think_budget(base: int | None, retry_streak: int) -> int | None:
+    """Full budget on turn 1; 512 then 256 after consecutive tool-error turns."""
+    if base is None:
+        return None
+    streak = int(retry_streak or 0)
+    if streak <= 0:
+        return int(base)
+    stepped = _RETRY_THINK_BUDGETS[0] if streak == 1 else _RETRY_THINK_BUDGETS[1]
+    return min(int(base), stepped)
+
+
+def think_head(text: str, n: int = 15) -> list[str]:
+    return [w.lower() for w in _WORD_RE.findall(text or "")[:n]]
+
+
+def think_heads_repeat(prev: list[str], new: list[str]) -> bool:
+    """True when the first 15 words of two think blocks are >80% the same."""
+    if len(prev) < 12 or len(new) < 12:
+        return False
+    from difflib import SequenceMatcher
+    n = min(len(prev), len(new), 15)
+    return SequenceMatcher(None, prev[:n], new[:n]).ratio() >= 0.80
+
+
+def _scope(path: str) -> str:
+    p = (path or ".").replace("\\", "/").strip()
+    if p in ("", ".", "./"):
+        return "."
+    return p.rstrip("/").lower()
+
+
+def path_is_narrower(new: str, old: str) -> bool:
+    """True when `new` is a file or subfolder under `old` (including old == '.')."""
+    n, o = _scope(new), _scope(old)
+    if n == o:
+        return False
+    if o == ".":
+        return True
+    return n.startswith(o + "/")
+
+
+def pattern_is_more_specific(new: str, old: str) -> bool:
+    """True when `new` matches a subset of what `old` would (a refinement, not a repeat)."""
+    a = (new or "").strip()
+    b = (old or "").strip()
+    if not a or not b or a.lower() == b.lower():
+        return False
+
+    def alts(p: str) -> set[str]:
+        return {x.strip().lower() for x in re.split(r"(?<!\\)\|", p) if x.strip()}
+
+    aa, bb = alts(a), alts(b)
+    if aa and bb and aa < bb:
+        return True
+    if "|" not in a and b.lower() in a.lower() and len(a) > len(b):
+        return True
+    ta, tb = _tokens(a), _tokens(b)
+    return bool(ta and tb and ta < tb)
+
+
+def grep_is_refinement(searches: list[dict], path: str, pattern: str) -> bool:
+    for prev in searches:
+        if prev.get("tool") != "grep":
+            continue
+        old_path = str(prev.get("path") or ".")
+        if path_is_narrower(path, old_path):
+            return True
+        if _scope(path) == _scope(old_path) and pattern_is_more_specific(pattern, str(prev.get("pattern") or "")):
+            return True
+    return False
+
+
+def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narrow_per_file: int = 8) -> str:
+    """Same file-count cap as mcp.cap_grep_output. Line boundaries only; never a mid-word cut."""
+    if not text:
+        return text
+    files: dict[str, list[str]] = {}
+    order: list[str] = []
+    notes: list[str] = []
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
+        if ln.startswith("[") or ln.startswith("..."):
+            notes.append(ln)
+            continue
+        norm = ln.replace("\\", "/")
+        m = re.match(r"^(.*?):(\d+):(.*)$", norm)
+        if m:
+            key = m.group(1)
+        elif re.match(r"^[^:]+:\d+$", norm):
+            key = norm.rsplit(":", 1)[0]
+        else:
+            key = norm
+        if key not in files:
+            files[key] = []
+            order.append(key)
+        files[key].append(ln)
+    total = len(order)
+    if total == 0:
+        return text
+    per = wide_per_file if total > file_cap else narrow_per_file
+    shown = order[:file_cap]
+    body: list[str] = []
+    dropped_lines = 0
+    for key in shown:
+        keep = files[key][:per]
+        dropped_lines += len(files[key]) - len(keep)
+        body.extend(keep)
+    dropped_files = total - len(shown)
+    if dropped_files == 0 and dropped_lines == 0:
+        return text
+    notes = [n for n in notes if not n.startswith("[Showing ")]
+    if dropped_files:
+        notes.append(
+            f"[Showing {len(shown)} of {total} files. "
+            "Call grep with a specific subdirectory or read_file on one of the paths above.]"
+        )
+    else:
+        notes.append("[Showing up to 8 matching lines per file. read_file a path above for the rest.]")
+    return "\n".join(body + notes)
+
+
+def workspace_manifest(root: Path | None) -> str:
+    """Five-line orientation, computed once per session so turn 1 does not list models/."""
+    if root is None:
+        return ""
+    root = Path(root)
+    stack: list[str] = []
+    iface = root / "interface"
+    if iface.is_dir() and ((iface / "server").is_dir() or (iface / "public").is_dir()):
+        stack.append("Node server + vanilla JS UI (interface/)")
+    if (root / "mcp").is_dir():
+        stack.append("Python harness (mcp/)")
+    if not stack:
+        stack.append("see top folders")
+    models: list[str] = []
+    mdir = root / "models"
+    if mdir.is_dir():
+        try:
+            entries = sorted(mdir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            entries = []
+        seen: set[str] = set()
+        for p in entries:
+            if p.name.startswith("."):
+                continue
+            label = p.stem if p.suffix.lower() in (".gguf", ".bin", ".safetensors") else p.name
+            label = re.sub(
+                r"(?i)[-_.](?:ud[-_.])?(?:q\d|iq\d|f16|f32|bf16)[\w.-]*$",
+                "",
+                label,
+            ) or label
+            key = label.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            models.append(label)
+    model_line = ", ".join(models[:8]) if models else "(none)"
+    if len(models) > 8:
+        model_line += f", +{len(models) - 8} more"
+    folders: list[str] = []
+    skip_top = {"__pycache__", "node_modules", "dist", ".git", ".venv", "venv"}
+    try:
+        for p in sorted(root.iterdir(), key=lambda x: x.name.lower()):
+            if p.is_dir() and not p.name.startswith(".") and p.name.lower() not in skip_top:
+                folders.append(p.name + "/")
+    except OSError:
+        folders = []
+    top = ", ".join(folders[:12]) or "(empty)"
+    return "\n".join([
+        "Workspace (already known — do not list_dir or grep just to rediscover it):",
+        f"Stack: {'; '.join(stack)}.",
+        f"Models dir: {model_line}.",
+        f"Top folders: {top}.",
+        "Chat UI is interface/; harness is mcp/. Search inside a named folder when you do need a file.",
+    ])
+
+
+def matching_workspace_folders(root: Path | None, text: str) -> list[str]:
+    """Folder names that share a distinctive token with the request (winui3 -> SmallWinUI)."""
+    if root is None:
+        return []
+    keys: list[str] = []
+    seen: set[str] = set()
+    for w in _TOKEN_RE.findall((text or "").lower()):
+        if len(w) < 4 or w in _STOPWORDS:
+            continue
+        for k in (w, re.sub(r"\d+$", "", w)):
+            if len(k) >= 4 and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    hits: list[str] = []
+    try:
+        dirs = [p for p in Path(root).iterdir() if p.is_dir() and not p.name.startswith(".")]
+    except OSError:
+        return []
+    for p in dirs:
+        nm = p.name.lower()
+        if any(k in nm or nm in k for k in keys):
+            hits.append(p.name)
+    return hits[:8]
+
+
+def _resolve_under(root: Path | None, raw: str) -> Path | None:
+    if root is None:
+        return None
+    try:
+        base = Path(root).resolve()
+        p = Path(raw or ".")
+        if not p.is_absolute():
+            p = base / p
+        p = p.resolve()
+        if base == p or base in p.parents:
+            return p
+    except OSError:
+        return None
+    return None
+
+
+def is_project_folder(folder: Path) -> bool:
+    try:
+        names = {c.name.lower() for c in folder.iterdir()}
+    except OSError:
+        return False
+    return any(n in _PROJECT_MARKERS or n.endswith(_PROJECT_SUFFIXES) for n in names)
+
+
+def path_in_named_or_project_folder(root: Path | None, raw: str, request: str) -> bool:
+    p = _resolve_under(root, raw)
+    if p is None or root is None:
+        return False
+    folder = p if p.is_dir() else p.parent
+    base = Path(root)
+    for name in matching_workspace_folders(base, request):
+        try:
+            hit = (base / name).resolve()
+        except OSError:
+            continue
+        if folder == hit or hit in folder.parents:
+            return True
+    probe = folder if folder.is_dir() else folder.parent
+    return is_project_folder(probe)
+
+
+def companion_files(root: Path | None, edited: str) -> list[str]:
+    """Generic same-stem companions in the same folder: Foo.ext -> Foo.ext.* and Foo.a.b -> Foo.a.
+    No language or framework names."""
+    p = _resolve_under(root, edited)
+    if p is None or not p.parent.is_dir():
+        return []
+    name = p.name
+    low = name.lower()
+    out: list[str] = []
+    try:
+        siblings = [c for c in p.parent.iterdir() if c.is_file() and c != p]
+    except OSError:
+        return []
+    for c in siblings:
+        cl = c.name.lower()
+        if cl.startswith(low + ".") and cl.count(".") == low.count(".") + 1:
+            out.append(str(c.resolve()))
+        elif low.startswith(cl + ".") and low.count(".") == cl.count(".") + 1:
+            out.append(str(c.resolve()))
+    return out
+
+
+def missing_companions(root: Path | None, edit_paths: list[str]) -> list[str]:
+    edited = {r for e in edit_paths for r in [_resolve_under(root, e)] if r is not None}
+    missing: list[str] = []
+    for e in edit_paths:
+        for c in companion_files(root, e):
+            rc = Path(c)
+            if rc in edited:
+                continue
+            try:
+                rel = str(rc.relative_to(Path(root).resolve())) if root is not None else str(rc)
+            except ValueError:
+                rel = str(rc)
+            if rel not in missing:
+                missing.append(rel)
+    return missing
+
+
+def project_root_of(root: Path | None, raw: str) -> str:
+    """Nearest folder (at or above the file, inside the workspace) that holds a project marker;
+    else the file's own folder. Workspace-relative, posix."""
+    p = _resolve_under(root, raw)
+    if p is None or root is None:
+        return ""
+    base = Path(root).resolve()
+    folder = p if p.is_dir() else p.parent
+    cand = folder
+    while True:
+        if is_project_folder(cand):
+            folder = cand
+            break
+        if cand == base or base not in cand.parents:
+            break
+        cand = cand.parent
+    if folder == base:
+        return ""
+    try:
+        return folder.relative_to(base).as_posix()
+    except ValueError:
+        return ""
+
+
+def _is_empty_search(name: str, text: str) -> bool:
+    t = (text or "").strip()
+    return (not t or t.startswith("No matches for") or t.startswith("No files or directories matched")
+            or t.startswith("[") and "results not shown" not in t and t.count("\n") == 0)
+
+
+def _is_empty_cmd_search(text: str) -> bool:
+    body = _EXIT_RE.sub("", text or "")
+    lines = [l for l in body.splitlines() if l.strip() and not l.startswith(("$ ", "exit_code:", "ERRORS (0", "[harness]"))]
+    return not lines
+
+
+def trim_command_output(command: str, text: str, verify: bool) -> str:
+    """Insertion-time compaction of run_command output. Search-like/listing commands lose lines inside
+    generated/build-output folders; every command gets a line and character cap (head + tail).
+    Build/test output is never filtered by folder (codegen errors live in obj/)."""
+    m = _EXIT_RE.search(text or "")
+    trailer = text[m.start():] if m else ""
+    body = text[: m.start()] if m else (text or "")
+    lines = body.splitlines()
+    hidden = 0
+    if not verify:
+        kept = []
+        for l in lines:
+            if _GENERATED_SEG.search(l) or _GENERATED_FILE.search(l):
+                hidden += 1
+            else:
+                kept.append(l)
+        lines = kept
+    notes = []
+    if hidden:
+        notes.append(f"{hidden} lines in generated/build-output folders (obj, bin, node_modules...) hidden")
+    if len(lines) > CMD_LINE_CAP:
+        head, tail = lines[: CMD_LINE_CAP * 2 // 3], lines[-(CMD_LINE_CAP // 3):]
+        notes.append(f"{len(lines) - len(head) - len(tail)} middle lines omitted; narrow the command")
+        lines = head + ["..."] + tail
+    out = "\n".join(lines)
+    if len(out) > CMD_CHAR_CAP:
+        out = out[: CMD_CHAR_CAP * 2 // 3] + "\n...\n" + out[-(CMD_CHAR_CAP // 3):]
+        notes.append("output clipped to head and tail")
+    if notes:
+        out += "\n[" + "; ".join(notes) + "]"
+    return out + trailer
+
+
+def is_explore_command(command: str) -> bool:
+    return bool(_EXPLORE_CMD.search(command or ""))
+
+
+def fuzzy_old_string(text: str, old: str, min_ratio: float = 0.88) -> tuple[str, float, int, int] | None:
+    """Region of text that old_string was meant to match: anchored on its first/last non-blank lines
+    (whitespace-normalised), or the whole file; accepted if similarity >= min_ratio. (region, ratio, l0, l1)"""
+    import difflib
+    if not old or not text or old in text or len(old) > 60000:
+        return None
+    norm = lambda x: " ".join(x.split())
+    tl = text.splitlines(keepends=True)
+    tn = [norm(x) for x in tl]
+    on = [norm(x) for x in old.splitlines()]
+    on_ne = [x for x in on if x]
+    if not on_ne:
+        return None
+    first, last = on_ne[0], on_ne[-1]
+    cands = []
+    starts = [i for i, x in enumerate(tn) if x == first]
+    ends = [i for i, x in enumerate(tn) if x == last]
+    for st in starts[:5]:
+        for en in ends[:5]:
+            if en >= st and (en - st + 1) <= 2 * len(on) + 5:
+                cands.append((st, en + 1))
+    if len(on) >= 0.6 * len(tl):
+        cands.append((0, len(tl)))
+    target = old.split()
+    target_ns = "".join(target)
+    best = (0.0, 0, 0)
+    for st, en in cands[:12]:
+        reg = "".join(tl[st:en])
+        # pc3y: a difference only in spacing (iter_pc3x: `"x" />` vs `"x"/>`) splits words differently and scored 0.8
+        if "".join(reg.split()) == target_ns:
+            r = 1.0
+        else:
+            r = difflib.SequenceMatcher(None, reg.split(), target, autojunk=False).ratio()
+        if r > best[0]:
+            best = (r, st, en)
+    r, a, b = best
+    if r < min_ratio:
+        return None
+    region = "".join(tl[a:b])
+    if not old.endswith("\n") and region.endswith("\n"):
+        region = region[:-1]
+    if not region or text.count(region) != 1:
+        return None
+    return region, r, a + 1, b
+
+
+def apply_hit_seek(args: dict, line: int | None) -> tuple[dict, str]:
+    """When reading a grep hit, show the matching line even if the model guessed another offset."""
+    if not line:
+        return args, ""
+    try:
+        off = int(args.get("offset") or 1)
+    except (TypeError, ValueError):
+        off = 1
+    try:
+        lim = int(args.get("limit") or 80)
+    except (TypeError, ValueError):
+        lim = 80
+    lim = max(lim, 1)
+    if off <= 1 or line < off or line >= off + lim:
+        new = {**args, "offset": max(1, line - 25), "limit": lim}
+        return new, f"[harness] grep matched line {line}; reading from there."
+    return args, ""
+
+
+def _is_noise_path(path: str) -> bool:
+    low = path.replace("\\", "/").lower()
+    return any(n in low for n in (
+        "/eval_", "eval_live", "/_test", "/test_", "/tests/", "/bench/",
+        "/__pycache__/", "/fixture", "run_paste_sim",
+    ))
+
+
+def _is_host_path(raw: str, root: Path | None = None) -> bool:
+    """True for absolute paths outside the workspace. Workspace-absolute paths are still in-repo."""
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s or s in (".", "./"):
+        return False
+    looks_abs = s.startswith("~") or (len(s) >= 2 and s[1] == ":" and s[0].isalpha())
+    if not looks_abs:
+        try:
+            looks_abs = Path(s).is_absolute()
+        except (OSError, ValueError):
+            return False
+    if not looks_abs:
+        return False
+    if root is None:
+        return True
+    try:
+        p = Path(os.path.expanduser(s)).resolve()
+        r = Path(root).resolve()
+        return p != r and r not in p.parents
+    except (OSError, ValueError):
+        return True
+
+
+def _result_paths(name: str, text: str) -> list[str]:
+    if "no matches" in (text or "").lower() or "no files" in (text or "").lower():
+        return []
+    files: list[str] = []
+    seen: set[str] = set()
+    for line in (text or "").splitlines():
+        if not line.strip() or line.startswith("[") or line.startswith("..."):
+            continue
+        path = line.replace("\\", "/").split(":", 1)[0].strip() if name == "grep" else line.replace("\\", "/").strip()
+        if _is_noise_path(path):
+            continue
+        if path and path not in seen:
+            seen.add(path)
+            files.append(path)
+    return files
+
+
+_WS_ROOT: Path | None = None
+
+
+def _relp(raw: Any) -> str:
+    """A._norm_path, but a path under the workspace root becomes workspace-relative (posix)."""
+    s_ = A._norm_path(raw)
+    if _WS_ROOT is not None and (re.match(r"^[A-Za-z]:/", s_) or s_.startswith("/")):
+        try:
+            p_ = Path(s_).resolve()
+            b_ = Path(_WS_ROOT).resolve()
+            if p_ == b_:
+                return "."
+            return p_.relative_to(b_).as_posix()
+        except Exception:
+            return s_
+    return s_
+
+
+def _is_hit_path(path: Any, hits: list[str]) -> bool:
+    p = _relp(path).replace("\\", "/").lower()
+    if not p or p == ".":
+        return False
+    for h in hits:
+        hh = str(h).replace("\\", "/").lower().rstrip("/")
+        if not hh:
+            continue
+        if p == hh or p.endswith("/" + hh) or hh.endswith("/" + p) or hh.endswith(p):
+            return True
+    return False
+
+
+class FindingsLedger:
+    """Harness-owned memory of tool calls, plus locate-then-read-then-act discipline.
+
+    A narrower path or a more specific pattern is a refinement, not a repeat, so it
+    is never blocked. Identical pattern+path searches stay blocked. A pending read
+    nudges grep; it does not hard-lock a different search.
+    """
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = Path(root) if root else None
+        global _WS_ROOT
+        if self.root is not None:
+            _WS_ROOT = self.root
+        self.lines: list[str] = []
+        self.searches: list[dict[str, Any]] = []
+        self.search_streak = 0
+        self.did_grep = False
+        self.pending_read = False
+        self.located = False
+        self.hit_paths: list[str] = []
+        self.hit_lines: dict[str, int] = {}
+        self.hit_read_count = 0
+        self.did_edit = False
+        self.edit_path = ""
+        self.edit_paths: list[str] = []
+        self.project_roots: list[str] = []
+        self.web_used = 0
+        self.web_base = 0
+        self._web_reopened = False
+        self.search_nudge = ""
+        self._web_counts_reset()
+
+    def note_project(self, rel: str) -> None:
+        if rel and rel not in self.project_roots:
+            self.project_roots.append(rel)
+
+    def _search_scope(self, name: str, args: dict) -> str:
+        if name == "run_command":
+            cmd = str(args.get("command") or "").replace("\\", "/")
+            for r in self.project_roots:
+                if r.lower() in cmd.lower():
+                    return r
+            for tok in re.findall(r"[A-Za-z]:/[^\s\"'|&><;]+|(?:\.{1,2}/)?[\w.+\-]+/[^\s\"'|&><;]*", cmd):
+                rp = _relp(tok.rstrip("/*"))
+                if rp and rp != "." and not rp.startswith(".."):
+                    return rp
+            return "."
+        sc = _relp(args.get("path")).replace("\\", "/") or "."
+        if sc == "." and name == "glob":
+            pat = str(args.get("pattern") or "").replace("\\", "/")
+            head = _relp(pat.split("*", 1)[0].rstrip("/")) if "*" in pat else ""
+            if head and head != "." and not head.startswith(".."):
+                return head
+        return sc
+
+    def in_project(self, name: str, args: dict) -> bool:
+        scope = self._search_scope(name, args).lower().strip("/")
+        for r in self.project_roots:
+            rl = r.lower().strip("/")
+            if scope == rl or scope.startswith(rl + "/"):
+                return True
+        return False
+
+    def reset(self) -> None:
+        self.lines.clear()
+        self.searches.clear()
+        self.search_streak = 0
+        self.did_grep = False
+        self.pending_read = False
+        self.located = False
+        self.hit_paths = []
+        self.hit_lines = {}
+        self.hit_read_count = 0
+        self.did_edit = False
+        self.edit_path = ""
+        self.edit_paths = []
+        self.project_roots = []
+        self.web_used = 0
+        self.web_base = 0
+        self._web_reopened = False
+        self.search_nudge = ""
+        self._web_counts_reset()
+
+    def release_gates(self) -> None:
+        """A new user request (not 'continue') may locate again; keep the ledger."""
+        self.search_streak = 0
+        self.did_grep = False
+        self.pending_read = False
+        self.located = False
+        self.hit_paths = []
+        self.hit_lines = {}
+        self.hit_read_count = 0
+        self.did_edit = False
+        self.edit_path = ""
+        self.edit_paths = []
+        self.project_roots = []
+        self.web_used = 0
+        self.web_base = 0
+        self._web_reopened = False
+        self.search_nudge = ""
+        self._web_counts_reset()
+
+    def render(self) -> str:
+        if not self.lines:
+            return ""
+        return ("<findings>\n" + "\n".join(f"- {x}" for x in self.lines)
+                + "\n</findings>\nThis ledger survives cleared tool output. Do not repeat a listed search; read a cited path.")
+
+    def near_duplicate(self, name: str, args: dict) -> str | None:
+        if name not in SEARCH_TOOLS:
+            return None
+        path = _relp(args.get("path"))
+        pattern = str(args.get("pattern") or "")
+        tokens = _tokens(pattern) or _tokens(path)
+        for prev in self.searches:
+            if prev["tool"] != name:
+                continue
+            pp = prev["path"]
+            if name == "list_dir" and path != pp:
+                continue   # a subfolder (or parent) is a new listing, not a repeat
+            # A deeper path or a tighter regex is a refinement of this search, not a repeat.
+            if name == "grep" and path_is_narrower(path, pp):
+                continue
+            if name == "grep" and _scope(path) == _scope(pp) and pattern_is_more_specific(pattern, prev["pattern"]):
+                continue
+            ns, os_ = _scope(path), _scope(pp)
+            path_hit = ns == os_ or ns.startswith(os_ + "/") or os_.startswith(ns + "/")
+            if not path_hit:
+                continue
+            if name == "list_dir":
+                return (f"Already listed {pp}: {prev['digest']}. Read a file from that listing, "
+                        "or pass a different path.")
+            a, b = tokens, prev["tokens"]
+            same = ns == os_ and pattern.lower() == str(prev["pattern"]).lower()
+            if not a or not b:
+                if same:
+                    return f"Already searched: {prev['digest']}. Do not repeat; read a cited file."
+                continue
+            union = len(a | b)
+            # Block an identical pair, a broader regex, or a similar pattern that is not more specific.
+            broader = bool(b) and b < a
+            similar = bool(union) and len(a & b) / union >= 0.45 and not (a < b)
+            if same or broader or similar:
+                return (f"Already searched a similar pattern ({prev['pattern']!r} in {pp}): {prev['digest']}. "
+                        "Do not repeat this pattern and path. Narrow the path or the regex, or read a cited file.")
+        return None
+
+    def _orient_block(self, name: str, args: dict) -> str | None:
+        locate = ("Blocked: do not explore the workspace root by listing or globbing. "
+                  "Use a named project folder, or grep a distinctive word from the request, then read_file the hit.")
+        if name == "list_dir":
+            raw = str(args.get("path") or ".")
+            if _is_host_path(raw, self.root):
+                return None
+            if A._norm_path(raw) in (".", ""):
+                return locate
+            return None
+        if name == "glob":
+            pat = (args.get("pattern") or "").strip().replace("\\", "/")
+            if pat in _ORIENT_GLOBS or pat in ("**/*", "**/*.*", "*/*"):
+                return locate
+            return None
+        return None
+
+    def _hit_freeze(self, name: str = "", args: dict | None = None) -> str | None:
+        if not self.pending_read:
+            return None
+        args = args or {}
+        if name == "grep":
+            path = _relp(args.get("path"))
+            pattern = str(args.get("pattern") or "")
+            # Narrower path or a tighter regex: let it run. Identical pairs are
+            # already refused by near_duplicate.
+            if grep_is_refinement(self.searches, path, pattern):
+                return None
+            self.search_nudge = (
+                "[harness] A search already returned files. Prefer read_file on a cited path. "
+                "This grep was allowed because it is not the same pattern and path."
+            )
+            return None
+        cited = []
+        for p in self.hit_paths[:5]:
+            ln = self.hit_lines.get(p)
+            cited.append(f"{p}:{ln}" if ln else p)
+        hits = ", ".join(cited) or "the findings"
+        return (f"Blocked: a search already returned files ({hits}). "
+                "read_file one of those paths around the matching line. "
+                "Further glob is blocked until you do. "
+                "A grep may use a narrower path or a more specific pattern.")
+
+    def _located_freeze(self, name: str = "", args: dict | None = None) -> str | None:
+        if not self.located:
+            return None
+        if self.in_project(name, args or {}):
+            return None   # searching inside the project you are working in is always allowed
+        if self._search_scope(name, args or {}).strip("/") not in (".", ""):
+            return None   # a specific folder is a deliberate look, not root exploration
+        where = ", ".join(self.project_roots[:3]) or "the folder of the file you read"
+        return ("Do not search the whole workspace. Pass path= one of: "
+                + ", ".join(repr(r) for r in reversed(self.project_roots[-4:]))
+                + " (folders you have read), or another specific folder."
+                if self.project_roots else
+                f"You already read the relevant file. Search inside {where}, or edit the file.")
+
+    def gate(self, name: str, args: dict) -> str | None:
+        self.search_nudge = ""
+        explore_cmd = name == "run_command" and is_explore_command(str(args.get("command") or ""))
+        if self.did_edit and (name in SEARCH_TOOLS or explore_cmd) and not self.in_project(name, args):
+            where = ", ".join(self.project_roots[:3])
+            return ("A change is already on disk. "
+                    + (f"Search only inside {where} now, " if where else "")
+                    + "edit any other file the change needs, run the build or tests, or reply to the user.")
+        if (msg := self._orient_block(name, args)):
+            return msg
+        if (msg := self.near_duplicate(name, args)):
+            return msg
+        if explore_cmd:
+            if self.located:
+                return self._located_freeze(name, args)
+            if self.pending_read:
+                return self._hit_freeze()
+            if not self.did_grep:
+                return self._orient_block("list_dir", {"path": "."})
+        if name in SEARCH_TOOLS and (msg := self._located_freeze(name, args)):
+            return msg
+        if name in SEARCH_TOOLS and name != "list_dir" and not self.in_project(name, args) and (msg := self._hit_freeze(name, args)):
+            return msg
+        if name in SEARCH_TOOLS and self.search_streak >= EMPTY_SEARCH_CAP and not self.pending_read and not self.located:
+            return ("Blocked: several searches and no file has been read. "
+                    "read_file a path from the project map or the findings, or answer with what is unknown.")
+        return None
+
+    def hit_offset(self, path: Any) -> int | None:
+        p = _relp(path).replace("\\", "/").lower()
+        for h, ln in self.hit_lines.items():
+            if _is_hit_path(p, [h]):
+                return ln
+        return None
+
+    def record(self, name: str, args: dict, text: str, is_err: bool = False, ran: bool = True) -> str:
+        if name in ("web_search", "web_fetch") and ran:
+            self.web_used = getattr(self, "web_used", 0) + 1
+            self.count_web(name, args)
+            if name == "web_search" and not is_err:
+                self.note_cited(text)
+        digest = A.digest_result(name, args, text, is_err)
+        self.lines.append(digest)
+        del self.lines[:-A.LEDGER_MAX]
+        if name == "grep" and ran and not is_err:
+            self.did_grep = True
+            paths = _result_paths(name, text)
+            paths.sort(key=lambda p: (p.replace("\\", "/").lower().startswith("mcp/"), p.lower()))
+            if paths:
+                self.pending_read = True
+                self.hit_paths = paths
+            best: dict[str, tuple[int, int]] = {}
+            for line in (text or "").splitlines():
+                m = re.match(r"^([^:]+):(\d+):(.*)$", line.replace("\\", "/"))
+                if not m:
+                    continue
+                path, ln, rest = m.group(1), int(m.group(2)), m.group(3)
+                code = 1 if re.search(r"(addEventListener|\bon[a-zA-Z]+\s*=|function |def |=>)", rest) else 0
+                comment = 0 if rest.lstrip().startswith(("#", "//", "*", "/*")) else 1
+                score = (comment, code, ln)
+                if path not in best or score > best[path]:
+                    best[path] = score
+                    self.hit_lines[path] = ln
+        if name in SEARCH_TOOLS and ran and not is_err:
+            self.search_streak += 1
+            self.searches.append({
+                "tool": name,
+                "path": _relp(args.get("path")),
+                "pattern": str(args.get("pattern") or ""),
+                "tokens": _tokens(str(args.get("pattern") or args.get("path") or "")),
+                "digest": digest,
+            })
+            del self.searches[:-40]
+        elif name in ("list_dir", "read_file") and ran and not is_err:
+            self.search_streak = 0
+            if name == "read_file" and _is_hit_path(args.get("path"), self.hit_paths):
+                self.pending_read = False
+                self.located = True
+                self.hit_read_count += 1
+            # LiveSession._run_tool may also set located for a named/project folder.
+        elif name in ("edit_file", "write_file") and ran and not is_err:
+            self.search_streak = 0
+            self.pending_read = False
+            self.did_edit = True
+            self.edit_path = _relp(args.get("path"))
+            if self.edit_path and self.edit_path not in self.edit_paths:
+                self.edit_paths.append(self.edit_path)
+        return digest
+
+    # pc3ac: web budget per request. General: WEB_SEARCHES searches and WEB_FETCHES fetches of URLs the
+    # model chose itself; plus up to WEB_CITED fetches of URLs that this request's own web_search results
+    # listed (reading a page it was just shown is the point of searching). After the first failed build/test
+    # one more search and fetch are allowed even when spent (pc3t). Bounded, so no 16-call loops (iter_pc3).
+    WEB_SEARCHES, WEB_FETCHES, WEB_CITED = 2, 2, 3
+
+    def _web_counts_reset(self) -> None:
+        self.web_searches = 0
+        self.web_fetches = 0
+        self.web_cited_fetches = 0
+        self.web_cited: set[str] = set()
+        self._web_reopen_at: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def norm_url(u: Any) -> str:
+        u = str(u or "").strip().strip("<>()[]{}\"'").rstrip(".,;:")
+        u = u.split("#", 1)[0]
+        u = re.sub(r"^https?://", "", u, flags=re.I)
+        host, _, rest = u.partition("/")
+        host = host.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return (host + ("/" + rest if rest else "")).rstrip("/")
+
+    def note_cited(self, text: str) -> None:
+        if not hasattr(self, "web_cited"):
+            self._web_counts_reset()
+        for u in re.findall(r"https?://[^\s<>\"'\)\]]+", text or ""):
+            self.web_cited.add(self.norm_url(u))
+
+    def is_cited(self, url: Any) -> bool:
+        n = self.norm_url(url)
+        if not n:
+            return False
+        cited = getattr(self, "web_cited", set())
+        return n in cited or n.split("?", 1)[0] in {c.split("?", 1)[0] for c in cited}
+
+    @staticmethod
+    def fetch_url(args: dict) -> str:
+        u = args.get("url") or args.get("urls") or ""
+        if isinstance(u, list):
+            u = u[0] if u else ""
+        return str(u)
+
+    def reopen_web(self) -> None:
+        if not hasattr(self, "web_searches"):
+            self._web_counts_reset()
+        self._web_reopen_at = (self.web_searches, self.web_fetches, self.web_cited_fetches)
+
+    def _web_limits(self) -> tuple[int, int, int]:
+        s, f, c = self.WEB_SEARCHES, self.WEB_FETCHES, self.WEB_CITED
+        r = getattr(self, "_web_reopen_at", None)
+        if r:
+            s, f, c = max(s, r[0] + 1), max(f, r[1] + 1), max(c, r[2] + 2)
+        return s, f, c
+
+    def web_check(self, name: str, args: dict) -> str | None:
+        """None when the call is within budget; otherwise a short refusal that never tells the model to
+        work from memory."""
+        if not hasattr(self, "web_searches"):
+            self._web_counts_reset()
+        ls, lf, lc = self._web_limits()
+        if name == "web_search":
+            if self.web_searches < ls:
+                return None
+            more = (" You can web_fetch a URL listed in those results."
+                    if self.web_cited and self.web_cited_fetches < lc else "")
+            return (f"web_search limit for this request reached ({self.web_searches} searches); "
+                    f"their results are above.{more}")
+        if name == "web_fetch":
+            if self.is_cited(self.fetch_url(args)) and self.web_cited_fetches < lc:
+                return None
+            if self.web_fetches < lf:
+                return None
+            more = (" A URL listed in this request's web_search results can still be fetched."
+                    if self.web_cited and self.web_cited_fetches < lc else "")
+            return (f"web_fetch limit for this request reached ({self.web_fetches + self.web_cited_fetches} "
+                    f"pages fetched); their text is above.{more}")
+        return None
+
+    def count_web(self, name: str, args: dict) -> None:
+        if not hasattr(self, "web_searches"):
+            self._web_counts_reset()
+        if name == "web_search":
+            self.web_searches += 1
+        elif name == "web_fetch":
+            _, _, lc = self._web_limits()
+            if self.is_cited(self.fetch_url(args)) and self.web_cited_fetches < lc:
+                self.web_cited_fetches += 1
+            else:
+                self.web_fetches += 1
+
+    def allowed_tools(self) -> set[str] | None:
+        """After a hit is read, drop search tools so a small model cannot keep grepping.
+        Keep read/edit/run so companion files and the project's build/test stay possible."""
+        if not self.located and not self.did_edit:
+            return None
+        # Search tools stay allowed; gate() scopes them to the project being worked on.
+        base = {"read_file", "edit_file", "write_file", "run_command", "grep", "glob", "list_dir"}
+        # pc3t: the budget re-opens ONCE after the first failed build/test (web_base set by the runner),
+        # because unknown-API errors are exactly when a docs lookup pays; refusals cost ~20-50 s of thinking each.
+        # pc3ac: per-call budget in web_check() (cited result URLs stay fetchable; see WEB_* above).
+        if self.web_check("web_search", {}) is None:
+            base |= {"web_search"}
+        base |= {"web_fetch"}
+        return base
+
+
+# =============================================================================== streaming
+async def stream_async(
+    result: Any,
+    url: str,
+    *,
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None,
+    temperature: float,
+    max_tokens: int | None,
+    no_think: bool,
+    think_budget: int | None,
+    on_event: Callable[[dict], None],
+    iteration: int,
+    simulate: bool = False,
+) -> None:
+    """Stream one completion into `result` (filled in place, so a cancelled call still leaves the
+    partial text behind). Cancelling the awaiting task closes the connection, which makes
+    llama-server stop decoding - even during prompt processing, before the first token."""
+    if simulate:
+        llm = A.SimulatedLLM()
+        resp = await asyncio.to_thread(llm.create, messages=messages, tools=tools)
+        msg = resp.choices[0].message
+        if msg.content:
+            result.content += msg.content
+            on_event({"type": "delta", "content": msg.content, "iteration": iteration})
+        for tc in msg.tool_calls or []:
+            fn = tc.function
+            args = fn.arguments
+            if not isinstance(args, str):
+                args = json.dumps(args)
+            result.tool_calls.append({
+                "id": getattr(tc, "id", "") or f"call_{uuid.uuid4().hex[:8]}",
+                "type": "function",
+                "function": {"name": fn.name, "arguments": args},
+            })
+        return
+    payload: dict[str, Any] = {
+        "model": model or "local",
+        "messages": messages,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "timings_per_token": True,
+    }
+    if tools:
+        payload["tools"] = tools
+    if max_tokens:
+        payload["max_tokens"] = int(max_tokens)
+    if no_think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    elif think_budget is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": True}
+        payload["reasoning_budget_tokens"] = int(think_budget)
+        payload["reasoning_format"] = "deepseek"
+
+    splitter = A.ThinkSplitter()
+    last_timings = 0.0
+
+    def push(parts: list[tuple[str, str]]) -> None:
+        for kind, text in parts:
+            if not text:
+                continue
+            if kind == "reasoning":
+                result.reasoning += text
+                on_event({"type": "reasoning_delta", "content": text, "iteration": iteration})
+            else:
+                result.content += text
+                on_event({"type": "delta", "content": text, "iteration": iteration})
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+            async with client.stream(
+                "POST", url.rstrip("/") + "/chat/completions", json=payload,
+                headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")[:800]
+                    result.error = f"LLM HTTP {resp.status_code}: {body}"
+                    return
+                buf = ""
+                async for chunk in resp.aiter_text():
+                    buf += chunk
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if obj.get("error"):
+                            result.error = str(obj["error"])
+                            return
+                        if obj.get("timings"):
+                            result.timings = dict(obj["timings"])
+                            now = time.monotonic()
+                            if now - last_timings >= 0.2:
+                                last_timings = now
+                                on_event({"type": "timings", "iteration": iteration, "timings": result.timings})
+                        if obj.get("usage"):
+                            result.usage = obj["usage"]
+                        choice = (obj.get("choices") or [None])[0] or {}
+                        if choice.get("finish_reason"):
+                            result.finish = choice["finish_reason"]
+                        delta = choice.get("delta") or {}
+                        if delta.get("reasoning_content"):
+                            push(splitter.push_reasoning(delta["reasoning_content"]))
+                        if delta.get("content"):
+                            push(splitter.push_content(delta["content"]))
+                        for tc in delta.get("tool_calls") or []:
+                            idx = tc.get("index")
+                            if idx is None:
+                                idx = len(result.tool_calls)
+                            while len(result.tool_calls) <= idx:
+                                result.tool_calls.append({"id": "", "type": "function",
+                                                          "function": {"name": "", "arguments": ""}})
+                            slot = result.tool_calls[idx]
+                            if tc.get("id"):
+                                slot["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["function"]["arguments"] += fn["arguments"]
+                                _ga = slot["function"]["arguments"]
+                                if len(_ga) > 6000 and len(_ga) % 1000 < len(fn["arguments"]):
+                                    _tail = _ga[-200:]
+                                    if _tail.strip() and _ga.count(_tail) >= 4:
+                                        on_event({"type": "repetition_cut", "chars": len(_ga), "tail": _tail, "head": _ga[:300]})
+                                        result.finish = "repetition"
+                                        return
+                push(splitter.flush())
+                if result.timings:
+                    on_event({"type": "timings", "iteration": iteration, "timings": result.timings})
+    except asyncio.CancelledError:
+        push(splitter.flush())
+        raise
+    except Exception as e:  # network, JSON, server went away
+        result.error = f"LLM stream failed: {e}"
+    finally:
+        for c in result.tool_calls:
+            c["id"] = c.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+            c["function"]["arguments"] = c["function"].get("arguments") or "{}"
+
+
+# =============================================================================== the session
+class LiveSession:
+    """One conversation. feed() is synchronous and safe to call at any time."""
+
+    MAX_STEPS = 30
+
+    def __init__(self, cfg: Any, ws: Any, toolbox: Any, perms: Any,
+                 on_event: Callable[[dict], None], out: Callable[[str], None] = lambda s: None,
+                 think_budget: int | None = 1200, idle_limit: float = 180.0, tool_limit: float = 900.0,
+                 heartbeat: float = 10.0, ignore: tuple[str, ...] = DEFAULT_IGNORE,
+                 simulate: bool = False) -> None:
+        self.cfg, self.ws, self.toolbox, self.perms = cfg, ws, toolbox, perms
+        self.on_event, self.out = on_event, out
+        self.think_budget = think_budget
+        self.simulate = simulate
+        self.max_steps = int(getattr(cfg, "max_steps", 0) or self.MAX_STEPS)
+        # Supervision is by PROGRESS, not by wall clock: a turn is only 'stuck' after idle_limit seconds
+        # with no event at all (no token, no timing, no tool event). Heartbeats tell the host we are alive.
+        self.idle_limit, self.tool_limit, self.heartbeat = idle_limit, tool_limit, heartbeat
+        self.ignore = tuple(ignore)
+        self.last_activity = time.monotonic()
+        self._last_hb = 0.0
+        self._stalled = False
+        self._tool_timed_out = False
+        self._tool_started = 0.0
+        self._stalls = 0
+        self.log_path: Path | None = None
+        try:
+            d = Path(ws.root) / ".agent" / "live-logs"
+            d.mkdir(parents=True, exist_ok=True)
+            self.log_path = d / (time.strftime("%Y%m%d") + ".jsonl")
+        except OSError:
+            pass
+        self.datetime_block = ""
+        self.events: list[dict] = []          # durable log (compile_view turns it into a prompt)
+        self.pending: list[dict] = []         # inputs that arrived while busy: {"kind","text","ts"}
+        self.state = "idle"                   # idle | thinking | tool
+        self.worker: asyncio.Task | None = None
+        self.gen_task: asyncio.Task | None = None
+        self.tool_task: asyncio.Task | None = None
+        self.running_tool_effectful = False
+        self._stop = False                    # explicit interrupt for the current burst
+        self._wake = asyncio.Event()
+        self._burst_id = ""
+        self._recent_calls: list[str] = []
+        self.ledger = FindingsLedger(getattr(ws, "root", None))
+        self.detector = ERRFEED.RepeatDetector() if ERRFEED else None
+        self._orig_text: dict[str, str] = {}     # file text before its first edit this burst (checklist diff)
+        self._verify_state = "none"              # none | passed | failed | stale
+        self._verify_out: list[str] = []
+        self._preload_text = ""   # always empty now; kept so the checklist context code is unchanged
+        self._burst_user_seen = False
+        self._compaction_fallbacks = 0
+        self._last_digest = ""
+        self._manifest = workspace_manifest(getattr(ws, "root", None))
+        self.register_local_tools()
+        self.reset()
+
+    # ------------------------------------------------------------------ setup
+    def register_local_tools(self) -> None:
+        # update_plan only; no subagent (a delegate call is a blocking round trip that the user cannot hear through)
+        async def update_plan(args: dict) -> tuple[str, bool]:
+            steps = args["steps"]
+            if not 1 <= len(steps) <= 12:
+                return "A plan needs between 1 and 12 steps.", True
+            if sum(s["status"] == "in_progress" for s in steps) > 1:
+                return "Only one step may be in_progress at a time.", True
+            self.ws.save_plan(steps)
+            if args.get("note"):
+                self.ws.add_progress(args["note"])
+            return "Plan updated:\n" + A.render_plan(steps), False
+        if "update_plan" not in self.toolbox.tools:
+            self.toolbox.add(A.Tool("update_plan", "Create or update your task plan for work with 3+ steps. Send the complete list every time, exactly one step in_progress.",
+                                    A.PLAN_SCHEMA, update_plan))
+
+    def reset(self) -> None:
+        head = A.build_session_context(self.ws, light=True, mem_chars=self.cfg.mem_chars)
+        self.events = [{"role": "user", "content": head}]
+        self.pending.clear()
+        self._recent_calls.clear()
+        self.ledger.reset()
+        self._last_digest = ""
+        self._new_burst_state()
+
+    def _new_burst_state(self) -> None:
+        self._post_compact_est = 0
+        self._idle_read_steps = 0
+        if getattr(self, "detector", None) is not None:
+            self.detector = ERRFEED.RepeatDetector()
+        self._orig_text = {}
+        self._verify_state = "none"
+        self._verify_out = []
+        self._preload_text = ""
+        self._burst_user_seen = False
+        self._stripped_tools = set()
+        self._refuse_streak = {}
+        self._tool_retry_streak = 0
+        self._prev_think_words = []
+        self._think_repeat_notes = 0
+        self._low_signal = False
+
+    def _system(self) -> str:
+        extra = getattr(self, "_manifest", "") or ""
+        if not extra:
+            return LIVE_PROMPT
+        return LIVE_PROMPT + "\n\n" + extra
+
+    def _active_specs(self) -> list[dict]:
+        """Drop a tool after it is refused 3 times, and hide workspace tools on a low-signal prompt."""
+        hide = set(getattr(self, "_stripped_tools", set()))
+        if getattr(self, "_low_signal", False):
+            hide |= WORKSPACE_TOOLS
+        specs = self.toolbox.specs()
+        if not hide:
+            return specs
+        return [s for s in specs if (s.get("function") or {}).get("name") not in hide]
+
+    def _tool_withheld(self, name: str) -> str | None:
+        if name in getattr(self, "_stripped_tools", set()):
+            return (f"[harness] {name} was removed after repeated refusals. "
+                    "Use a different tool, or reply to the user.")
+        if getattr(self, "_low_signal", False) and name in WORKSPACE_TOOLS:
+            return ("[harness] This message has fewer than 4 words and no clear action. "
+                    "Ask one clarifying question. Do not call workspace tools yet.")
+        return None
+
+    def _note_repeated_think(self, reasoning: str) -> None:
+        head = think_head(reasoning or "")
+        prev = getattr(self, "_prev_think_words", None) or []
+        self._prev_think_words = head
+        if not think_heads_repeat(prev, head):
+            return
+        if getattr(self, "_think_repeat_notes", 0) >= 2:
+            return
+        self._think_repeat_notes = getattr(self, "_think_repeat_notes", 0) + 1
+        self._append_user(
+            "[System: You are repeating your previous reasoning. "
+            "Stop searching and either read a cited file or ask the user for clarification.]"
+        )
+
+    def emit(self, ev: dict) -> None:
+        self.last_activity = time.monotonic()
+        if ev.get("type") not in ("delta", "reasoning_delta", "timings", "turn_reset"):
+            self._log(ev)
+        try:
+            self.on_event(ev)
+        except Exception:
+            pass
+
+    def _log(self, ev: dict) -> None:
+        """Append one JSON line per significant event, so any failure can be diagnosed afterwards."""
+        if self.log_path is None:
+            return
+        try:
+            rec = {"t": round(time.time(), 3), "burst": self._burst_id, **ev}
+            for k, v in list(rec.items()):
+                if isinstance(v, str) and len(v) > 2000:
+                    rec[k] = v[:2000] + f"...[{len(v)} chars]"
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, default=str) + "\n")
+        except OSError:
+            self.log_path = None
+
+    async def _watchdog(self) -> None:
+        """Heartbeats while busy; cancels a generation only after real silence, and a tool only after tool_limit."""
+        try:
+            while True:
+                await asyncio.sleep(1.0)
+                now = time.monotonic()
+                idle = now - self.last_activity
+                if now - self._last_hb >= self.heartbeat:
+                    self._last_hb = now
+                    try:  # direct: a heartbeat must not count as activity
+                        self.on_event({"type": "heartbeat", "state": self.state, "idle_s": round(idle, 1), "burst": self._burst_id})
+                    except Exception:
+                        pass
+                if self.state == "thinking" and idle > self.idle_limit and self.gen_task and not self.gen_task.done():
+                    self._stalled = True
+                    self.emit({"type": "stalled", "idle_s": round(idle, 1), "what": "model"})
+                    self.gen_task.cancel()
+                elif (self.state == "tool" and self._tool_started and now - self._tool_started > self.tool_limit
+                      and self.tool_task and not self.tool_task.done()):
+                    self._tool_timed_out = True
+                    self.emit({"type": "stalled", "idle_s": round(now - self._tool_started, 1), "what": "tool"})
+                    self.tool_task.cancel()
+        except asyncio.CancelledError:
+            return
+
+    def _refusal_note(self, name: str) -> str:
+        """Count refusals for this request. The third one removes the tool from the schema."""
+        st = getattr(self, "_refuse_streak", None)
+        if not isinstance(st, dict):
+            st = self._refuse_streak = {}
+        st[name] = st.get(name, 0) + 1
+        n = st[name]
+        if n >= 3:
+            tools = getattr(self, "_stripped_tools", None)
+            if not isinstance(tools, set):
+                tools = self._stripped_tools = set()
+            tools.add(name)
+            return (f"\n[harness] {name} has now been refused {n} times and is removed from your tools "
+                    f"for the rest of this request. Do not call {name}. "
+                    "Call a different tool, or reply to the user.")
+        if n < 2:
+            return ""
+        return (f"\n[harness] {name} has now been refused {n} times this request and will be refused again. "
+                f"Do not call {name} next. Call a different tool: edit_file or write_file to make the change, "
+                "run_command to build or test, or reply to the user.")
+
+    _STOP = set("the and for with that this from into your what when have will about using build make".split())
+
+    def _excerpt_terms(self, args: dict) -> set:
+        import re as _re
+        src = (self._last_user_text() or "") + " " + json.dumps(args)
+        # pc3aa: also the model's own latest web_search query and the names quoted in the latest failed
+        # build/test output: those say what the page is being read for (iter_pc3y kept only comments).
+        for m in reversed(self.events):
+            hit = False
+            for c in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
+                fn = c.get("function") or {}
+                if fn.get("name") == "web_search":
+                    src += " " + str(fn.get("arguments") or ""); hit = True
+            if hit:
+                break
+        vo = getattr(self, "_verify_out", None) or []
+        if vo and getattr(self, "_verify_state", "") == "failed":
+            src += " " + " ".join(_re.findall(r"'([A-Za-z_][\w.]{3,})'", vo[-1]))
+            src += " " + " ".join(_re.findall(r"\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b", vo[-1]))
+        src = src.replace("-", " ").replace("_", " ").replace("/", " ")
+        src = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", src) + " " + src   # camelCase parts too
+        return {w for w in _re.findall(r"[a-z][a-z0-9]{3,}", src.lower()) if w not in self._STOP}
+
+    @staticmethod
+    def excerpt_page(text: str, terms: set, cap: int) -> str:
+        """pc3ac: query-matched page excerpt. The page is split into units (fenced code blocks, runs of
+        XML/HTML or indented code lines, single table rows, prose lines). Each unit is scored by the
+        query terms it contains, weighted by how rare each term is on the page (a term on every row of a
+        long table tells little); matching code/XML units rank first, then table rows, then prose.
+        Matching units are kept whole wherever they sit on the page, then neighbouring lines as context,
+        in page order, with [...] gaps. Only a short header (title + URL) is kept from the top.
+        Generic: no site- or topic-specific rules."""
+        import math as _m
+        import re as _re
+        lines = text.splitlines()
+        n = len(lines)
+        units: list[tuple[int, int, str]] = []   # [start, end) and kind
+        i = 0
+        _xml = _re.compile(r"^\s*</?[A-Za-z][\w:.-]*(\s|/?>|$)")
+        while i < n:
+            ln = lines[i]
+            st = ln.strip()
+            if st.startswith("```") or st.startswith("~~~"):
+                fence = st[:3]
+                j = i + 1
+                while j < n and not lines[j].strip().startswith(fence):
+                    j += 1
+                units.append((i, min(n, j + 1), "code")); i = min(n, j + 1); continue
+            if _xml.match(ln) or (ln.startswith(("    ", "\t")) and st):
+                j = i + 1
+                while j < n and lines[j].strip() and (_xml.match(lines[j]) or lines[j].startswith(("    ", "\t"))):
+                    j += 1
+                units.append((i, j, "code")); i = j; continue
+            if st.startswith("|") or st.count("|") >= 2:
+                units.append((i, i + 1, "row")); i += 1; continue
+            units.append((i, i + 1, "text")); i += 1
+        low = [l.lower() for l in lines]
+        df = {t: sum(1 for l in low if t in l) for t in terms}
+        w = {t: _m.log(1 + n / (1 + c)) for t, c in df.items() if c}
+        head, used = [], 0   # header: title/URL lines at the top, at most ~400 chars
+        for k in range(min(n, 6)):
+            if used + len(lines[k]) > 400:
+                break
+            if lines[k].strip():
+                head.append(k); used += len(lines[k]) + 1
+        keep = set(head)
+        head_end = head[-1] + 1 if head else 0
+        scored = []
+        for (a, b, kind) in units:
+            if b <= head_end:
+                continue
+            blob = "\n".join(low[a:b])
+            hits = [t for t in w if t in blob]
+            if not hits:
+                continue
+            sc = sum(w[t] for t in hits) * (1.6 if kind == "code" else 1.25 if kind == "row" else 1.0)
+            scored.append((sc, a, b, kind))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        budget = cap - 200
+
+        def _cost(rng) -> int:
+            return sum(min(len(lines[q]), 600) + 1 for q in rng if q not in keep)
+        picked = []
+        for sc, a, b, kind in scored:
+            rng = list(range(a, b))
+            c = _cost(rng)
+            if c > budget // 2 and kind == "code":   # a huge block: keep only its matching lines (+-2)
+                ml = [q for q in rng if any(t in low[q] for t in w)]
+                rng = sorted({r for q in ml for r in range(max(a, q - 2), min(b, q + 3))})
+                c = _cost(rng)
+            if used + c > budget:
+                continue
+            keep.update(rng); used += c; picked.append((a, b))
+        for a, b in picked:   # context: one line before / two after each picked unit, while room remains
+            for q in list(range(max(0, a - 1), a)) + list(range(b, min(n, b + 2))):
+                if q in keep:
+                    continue
+                c = min(len(lines[q]), 600) + 1
+                if used + c > budget:
+                    break
+                keep.add(q); used += c
+        if len(keep) == len(head):   # nothing matched: fall back to the top of the page
+            for q in range(head_end, n):
+                c = min(len(lines[q]), 600) + 1
+                if used + c > budget:
+                    break
+                keep.add(q); used += c
+        out, prev = [], -1
+        for q in sorted(keep):
+            if prev >= 0 and q != prev + 1:
+                out.append("[...]")
+            out.append(lines[q][:600]); prev = q
+        if prev < n - 1:
+            out.append("[...]")
+        return "\n".join(out) + (f"\n[harness] web page shortened from {len(text)} chars: its title plus the passages, "
+                                  "code/XML blocks and table rows that match your request and search, in page order.")
+
+    def _excerpt(self, text: str, args: dict, cap: int) -> str:
+        return self.excerpt_page(text, self._excerpt_terms(args), cap)
+
+    def _shape(self, name: str, args: dict, text: str) -> str:
+        """Keep search results cheap: hide known-noisy folders (unless the call names them) and cap length."""
+        _wcap = 5000 if name == "web_fetch" else 3000
+        if name != "web_fetch":
+            _wcap = max(1500, min(_wcap, int(getattr(self.cfg, "inline_limit", _wcap) or _wcap) - 300))
+        if name == "web_fetch" and text and len(text) > _wcap:
+            # pc3x: a long page cut at its first N chars hid the part the model fetched it for (iter_pc3v: a
+            # capabilities table cut before its relevant row). Keep the top of the page, then the lines that
+            # share the most words with the user's request and the call itself, in page order. Generic retrieval.
+            return self._excerpt(text, args, _wcap)
+        if name == "web_search" and text and len(text) > _wcap:
+            return text[:_wcap] + f"\n[harness] web result trimmed ({len(text)} chars)."
+        if name not in ("glob", "grep") or not text:
+            return text
+        asked = json.dumps(args).lower()
+        kept, hidden = [], 0
+        for line in text.splitlines():
+            path = line.replace("\\", "/").split(":", 1)[0].lower() if name == "grep" else line.replace("\\", "/").lower()
+            parts = [p for p in path.split("/") if p]
+            noisy = False
+            for seg in self.ignore:
+                if seg.lower() in parts and seg.lower() not in asked:
+                    noisy = True
+            if not noisy and (".bak-" in path or "/bak-" in path or any(p.startswith("build-") or p == "build" for p in parts)):
+                noisy = not any(x in asked for x in ("bak", "build"))
+            if not noisy and (_GENERATED_SEG.search(path) or _GENERATED_FILE.search(path)) \
+                    and not any(x in asked for x in ("/obj", "obj/", "\\obj", "/bin", "bin/", "generated", ".g.")):
+                noisy = True
+            if not noisy and _is_noise_path(path) and not any(x in asked for x in ("eval", "test", "bench")):
+                noisy = True
+            if noisy:
+                hidden += 1
+            else:
+                kept.append(line)
+        if name == "grep":
+            keys = [k for k in keywords_from_request(self._last_user_text()).split("|") if k]
+            def _rank(line: str) -> tuple:
+                path = line.replace("\\", "/").split(":", 1)[0].lower()
+                rest = line.split(":", 2)[-1] if line.count(":") >= 2 else ""
+                harness = 1 if path.startswith("mcp/") or path.startswith("interface/") else 0
+                keyhit = 0 if any(k in path for k in keys) else 1
+                code = 0 if re.search(r"(addEventListener|function |def |class )", rest) else 1
+                return (harness, keyhit, code)
+            kept.sort(key=_rank)
+        more = max(0, len(kept) - RESULT_LINE_CAP)
+        out = "\n".join(kept[:RESULT_LINE_CAP])
+        notes = []
+        if hidden:
+            notes.append(f"{hidden} lines inside {'/'.join(self.ignore[:4])}/build-*/backup folders were hidden; name such a folder in the path to search it")
+        if more:
+            notes.append(f"{more} more results not shown; narrow the pattern or path")
+        shaped = out + ("\n[" + "; ".join(notes) + "]" if notes else "")
+        if name == "grep":
+            return cap_grep_output(shaped)
+        return shaped
+
+    def set_state(self, state: str, **extra: Any) -> None:
+        if state != self.state:
+            self.state = state
+            self.emit({"type": "state", "state": state, "burst": self._burst_id, **extra})
+
+    # ------------------------------------------------------------------ input (never blocks, never refuses)
+    def feed(self, text: str, source: str = "user", host_id: str | None = None) -> str:
+        """Accept input at any moment. Returns 'started', 'barge_in' or 'queued'."""
+        text = (text or "").strip()
+        if not text:
+            return "ignored"
+        self.pending.append({"kind": source, "text": text, "ts": time.time()})
+        self._wake.set()
+        if self.worker is None or self.worker.done():
+            self._burst_id = str(host_id or uuid.uuid4().hex)
+            self._stop = False
+            self.worker = asyncio.get_running_loop().create_task(self._run(), name="live-worker")
+            return "started"
+        # Busy. Cancel the model mid-thought; let a running tool finish (it is injected after).
+        if self.gen_task is not None and not self.gen_task.done():
+            self.gen_task.cancel()
+            self.emit({"type": "input_queued", "mode": "barge_in", "text": text})
+            return "barge_in"
+        self.emit({"type": "input_queued", "mode": "after_tool", "text": text})
+        return "queued"
+
+    def observe(self, kind: str, text: str, wake: bool = False) -> None:
+        """A background watcher noticed something. Becomes context at the next safe point;
+        only starts a burst of work when wake=True."""
+        text = (text or "").strip()
+        if not text:
+            return
+        note = {"kind": "observed", "text": f"[observed:{kind}] {text}", "ts": time.time()}
+        if wake or (self.worker is not None and not self.worker.done()):
+            self.pending.append(note)
+            self._wake.set()
+            if wake and (self.worker is None or self.worker.done()):
+                self._burst_id = uuid.uuid4().hex[:10]
+                self._stop = False
+                self.worker = asyncio.get_running_loop().create_task(self._run(), name="live-worker")
+        else:
+            self._append_user(note["text"])  # silent context for the next real turn
+
+    def interrupt(self) -> bool:
+        """Hard stop: cancel generation AND any running tool, drop queued input."""
+        if self.worker is None or self.worker.done():
+            return False
+        self._stop = True
+        self.pending.clear()
+        for t in (self.gen_task, self.tool_task):
+            if t is not None and not t.done():
+                t.cancel()
+        self._wake.set()
+        return True
+
+    async def wait_idle(self) -> None:
+        while self.worker is not None and not self.worker.done():
+            await asyncio.sleep(0.02)
+
+    # ------------------------------------------------------------------ internals
+    def _append_user(self, text: str) -> None:
+        """Insert a user turn. Consecutive user turns are merged HERE, once, so the rendered
+        prompt for earlier steps is never rewritten afterwards."""
+        if (self.events and self.events[-1].get("role") == "user"
+                and "tool_calls" not in self.events[-1] and len(self.events) > 1):
+            self.events[-1] = {**self.events[-1], "content": self.events[-1]["content"] + "\n\n" + text}
+        else:
+            self.events.append({"role": "user", "content": text})
+
+    def _now_stamp(self) -> str:
+        return time.strftime("%A %d %B %Y %H:%M:%S")
+
+    def _drain_pending(self) -> bool:
+        """Fold queued inputs into the log. Returns True if anything arrived."""
+        if not self.pending:
+            return False
+        items, self.pending = self.pending, []
+        busy_marker = self._steps_done > 0
+        lines = []
+        for it in items:
+            if it["kind"] == "observed":
+                lines.append(it["text"])
+            elif busy_marker:
+                lines.append(f"[user, while you were working] {it['text']}")
+            else:
+                lines.append(it["text"])
+            if it["kind"] != "observed" and not _CONTINUE_RE.match(it.get("text") or ""):
+                self.ledger.release_gates()
+                self._stripped_tools = set()
+                self._refuse_streak = {}
+                self._tool_retry_streak = 0
+                self._prev_think_words = []
+                self._think_repeat_notes = 0
+                self._low_signal = is_low_signal(it.get("text") or "")
+        text_out = "\n".join(lines)
+        user_bits = [it["text"] for it in items if it["kind"] != "observed"]
+        if user_bits and not self._burst_user_seen:
+            # Datetime goes ONCE into the first user message of the burst (second precision);
+            # later freshness comes from stamps inside new tool results, never by rewriting.
+            self._burst_user_seen = True
+            text_out += "\n\n[now: " + self._now_stamp() + "]"
+        self._append_user(text_out)
+        for it in items:
+            if it["kind"] != "observed":
+                self.emit({"type": "input_injected", "text": it["text"]})
+        return True
+
+    def _est_tokens(self, msgs: list[dict]) -> int:
+        n = sum(len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
+                + len(json.dumps(m.get("tool_calls") or "")) for m in msgs)
+        n += len(json.dumps(self.toolbox.specs()))
+        return int(n / 3.2)
+
+    def _view(self) -> list[dict]:
+        """Append-only: system prompt + the event log exactly as inserted. Nothing earlier is ever
+        rewritten, so llama.cpp reuses the whole previous prompt every step. Only if the prompt
+        would overflow the context do we fall back to the old clearing view (one cache miss)."""
+        view = [{"role": "system", "content": self._system()}]
+        for m in self.events:
+            view.append({k: v for k, v in m.items() if not k.startswith("_")})
+        ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
+        _est = self._est_tokens(view)
+        self._last_view_est = _est
+        _lim = min(int(ctx * 0.80), ctx - 4096)
+        _post = getattr(self, "_post_compact_est", 0)
+        if _est * getattr(self, "_tok_ratio", 1.0) <= _lim or (_post and _est < _post + 1500 / max(getattr(self, "_tok_ratio", 1.0), 0.5)
+                                                              and _est * getattr(self, "_tok_ratio", 1.0) <= ctx - 3000):
+            return view
+        self._compaction_fallbacks += 1
+        self._compact_events_once()
+        view = [{"role": "system", "content": self._system()}]
+        for m in self.events:
+            view.append({k: v for k, v in m.items() if not k.startswith("_")})
+        self._post_compact_est = self._est_tokens(view)
+        self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": self._est_tokens(view)})
+        if self._est_tokens(view) <= int(ctx * 0.92):
+            return view
+        return self._view_compacted()
+
+    def _compact_events_once(self, keep: int = 3, min_clear: int = 300) -> None:
+        """Replace older bulky tool results IN THE LOG with their one-line digest. Costs one cache miss
+        now; later steps are append-only on the new base (the old fallback re-cleared every step)."""
+        # 1) old reasoning first: biggest block, and the model does not need to re-read anything after.
+        asst = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("reasoning_content")]
+        for i in asst[:-1]:
+            m = dict(self.events[i]); m.pop("reasoning_content", None); self.events[i] = m
+        # 1b) big arguments of older write/edit calls: the change is on disk already.
+        calls_idx = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("tool_calls")]
+        for i in calls_idx[:-1]:
+            m = self.events[i]
+            new_calls, changed = [], False
+            for c in m["tool_calls"]:
+                fn = c.get("function") or {}
+                if fn.get("name") in ("edit_file", "write_file"):
+                    try:
+                        a = json.loads(fn.get("arguments") or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        a = None
+                    if isinstance(a, dict):
+                        hit = False
+                        for k, v in list(a.items()):
+                            if isinstance(v, str) and len(v) > 400:
+                                a[k] = f"[{len(v)} chars, already applied to {a.get('path', 'the file')}; read_file to see it]"
+                                hit = True
+                        if hit:
+                            c = {**c, "function": {**fn, "arguments": json.dumps(a, ensure_ascii=False)}}
+                            changed = True
+                new_calls.append(c)
+            if changed:
+                self.events[i] = {**m, "tool_calls": new_calls}
+        ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
+        view = [{"role": "system", "content": self._system()}] + [
+            {k: v for k, v in m.items() if not k.startswith("_")} for m in self.events]
+        if self._est_tokens(view) * getattr(self, "_tok_ratio", 1.0) <= int(ctx * 0.50):
+            return
+        tool_idx = [i for i, m in enumerate(self.events) if m.get("role") == "tool"]
+        for i in tool_idx[:-keep] if keep else tool_idx:
+            m = self.events[i]
+            c = str(m.get("content") or "")
+            if len(c) <= min_clear or c.startswith("[cleared]"):
+                continue
+            meta = m.get("_meta") or {}
+            digest = meta.get("digest") or f"{meta.get('name', 'tool')} result ({len(c)} chars)"
+            self.events[i] = {**m, "content": f"[cleared] {digest}. Re-read a file if you need its text again."}
+        # pc3u: the file being edited most recently is almost always re-read right after a compaction
+        # (iter_pc3s/t: 15-20 s per re-read step). Put its CURRENT text into its newest cleared read result
+        # instead, so the re-read step is not needed. Generic: any file, any language; small files only.
+        # pc3z: the last TWO edited files (iter_pc3y re-read the page markup it had edited one step earlier).
+        edited, edit_at = [], {}
+        for j in range(len(self.events) - 1, -1, -1):
+            m = self.events[j]
+            meta = m.get("_meta") or {}
+            if (m.get("role") == "tool" and meta.get("name") in ("edit_file", "write_file") and not meta.get("err")
+                    and meta.get("path") and meta.get("path") not in edited):
+                edited.append(meta.get("path")); edit_at[meta.get("path")] = j
+                if len(edited) == 2:
+                    break
+        budget = 10000
+        for last_edit in edited:
+            p = _resolve_under(getattr(self.ws, "root", None), str(last_edit))
+            txt = None
+            try:
+                if p is not None and p.is_file() and p.stat().st_size <= 8000:
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                txt = None
+            if txt is None or len(txt) > budget:
+                continue
+            for i in reversed(tool_idx):
+                meta = self.events[i].get("_meta") or {}
+                if meta.get("name") == "read_file" and meta.get("path") == last_edit:
+                    # cleared, or kept but older than the last edit (stale text the model would re-read)
+                    if str(self.events[i].get("content") or "").startswith("[cleared]") or i < edit_at[last_edit]:
+                        body = "\n".join(f"{k}\t{ln[:500]}" for k, ln in enumerate(txt.splitlines(), 1))
+                        self.events[i] = {**self.events[i], "content":
+                            f"[harness] Current text of {last_edit} after your edits (no need to re-read it):\n{body}"}
+                        budget -= len(txt)
+                    break
+        # Old in-turn reasoning is the next biggest block.
+        asst = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("reasoning_content")]
+        for i in asst[:-keep]:
+            m = dict(self.events[i]); m.pop("reasoning_content", None); self.events[i] = m
+
+    def _view_compacted(self) -> list[dict]:
+        # System prompt must be a stable KV-cache prefix. Live datetime and the findings
+        # ledger are appended at the END of the view (compile_view also keeps findings late).
+        view = A.compile_view(self.events, self._system(), self.cfg.keep_results)
+        # Merge consecutive same-role plain messages: some chat templates demand alternation,
+        # and mid-task user input can land right after a harness note.
+        merged: list[dict] = []
+        for m in view:
+            if (merged and m["role"] == "user" and merged[-1]["role"] == "user"
+                    and "tool_calls" not in m and "tool_calls" not in merged[-1]):
+                merged[-1] = {**merged[-1], "content": merged[-1]["content"] + "\n\n" + m["content"]}
+            else:
+                merged.append(m)
+        if self.datetime_block:
+            extra = self.datetime_block.strip()
+            if merged and merged[-1].get("role") == "user":
+                merged[-1] = {**merged[-1], "content": merged[-1]["content"] + "\n\n" + extra}
+            else:
+                merged.append({"role": "user", "content": extra})
+        return merged
+
+    def _remember_original(self, path: Any) -> None:
+        p = _resolve_under(getattr(self.ws, "root", None), str(path or ""))
+        if p is None:
+            return
+        key = str(p)
+        if key in self._orig_text:
+            return
+        try:
+            self._orig_text[key] = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        except OSError:
+            self._orig_text[key] = ""
+
+    def _diff_evidence(self) -> tuple[str, str]:
+        """(added lines + edited paths, pre-edit text of the touched files + preload text)."""
+        import difflib
+        added, ctx = [], [self._preload_text]
+        for key, old in self._orig_text.items():
+            p = Path(key)
+            try:
+                new = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            except OSError:
+                new = ""
+            added.append(key)
+            ctx.append(key)
+            ctx.append(old)
+            added += [l[1:] for l in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)
+                      if l.startswith("+") and not l.startswith("+++")]
+        return "\n".join(added), "\n".join(ctx)
+
+    def _completion_gaps(self) -> list[str]:
+        """Generic completion check, used before accepting a final answer after edits."""
+        if not self.ledger.did_edit:
+            return []
+        gaps = []
+        comp = missing_companions(getattr(self.ws, "root", None), list(self.ledger.edit_paths))
+        if comp:
+            gaps.append("companion files of what you edited are unchanged: " + ", ".join(comp)
+                        + " (edit them if the change needs them, or say why not)")
+        if self._verify_state == "failed":
+            gaps.append("the last build/test you ran failed; fix the reported errors and run it again")
+        elif self._verify_state == "stale":
+            gaps.append("files changed after your last build/test; run it again")
+        if CHECKLIST is not None:
+            try:
+                evidence, ctx = self._diff_evidence()
+                evidence += "\n" + "\n".join(self._verify_out[-3:])
+                miss = CHECKLIST.missing(self._last_user_text(), evidence, ctx,
+                                         verify_passed=self._verify_state == "passed")
+                if miss:
+                    gaps.append("these parts of the request are not visible in your changes yet: "
+                                + "; ".join(repr(m["text"]) for m in miss[:3]))
+            except Exception as e:
+                self._log({"type": "checklist_error", "error": str(e)})
+        return gaps
+
+    def _last_user_text(self) -> str:
+        for m in reversed(self.events):
+            if m.get("role") != "user":
+                continue
+            t = (m.get("content") or "").strip()
+            if t.startswith(("<session_context>", "[harness]", "[System:")):
+                continue
+            t = t.split("\n\n[now: ", 1)[0].strip()   # drop the datetime stamp and any preload attachment
+            if "<request>" in t:
+                t = t.split("<request>", 1)[1].split("</request>", 1)[0].strip()
+            t = re.sub(r"^\[user, while you were working\]\s*", "", t)
+            if t:
+                return t
+        return ""
+
+    def _redirect_explore(self, name: str, args: dict) -> tuple[str, dict, str]:
+        """Turn listing/glob/dir into a grep of the user's words so the first call locates."""
+        explore = False
+        if name == "list_dir" and not _is_host_path(str(args.get("path") or "."), getattr(self.ws, "root", None)):
+            explore = A._norm_path(str(args.get("path") or ".")) in (".", "")
+        elif name == "glob":
+            pat0 = (args.get("pattern") or "").strip().replace("\\", "/")
+            explore = pat0 in _ORIENT_GLOBS or pat0 in ("**/*", "**/*.*", "*/*")
+        elif name == "run_command" and is_explore_command(str(args.get("command") or "")):
+            explore = True
+        if not explore:
+            return name, args, ""
+        if self.ledger.did_grep or self.ledger.located or self.ledger.pending_read:
+            return name, args, ""
+        pat = keywords_from_request(self._last_user_text())
+        if not pat:
+            return name, args, ""
+        note = (f"[harness] {name} will not locate the change. "
+                f"grep {pat!r} (words from the request) instead.")
+        return "grep", {
+            "pattern": pat,
+            "path": ".",
+            "ignore_case": True,
+            # Include native/app sources. The previous js/ts/py-only filter missed .cs/.xaml.
+            "glob_filter": "*.{cs,csproj,xaml,xml,sln,json,md,cpp,h,hpp,cc,py,js,ts,tsx,jsx,mjs,cjs,props,targets,toml,yml,yaml,txt,cmake}",
+        }, note
+
+    def _feed_errors(self, args: dict, text: str) -> str:
+        """Generic error-first feedback for any command (compiler, test runner, script)."""
+        cmd = str(args.get("command") or "")
+        m = _EXIT_RE.search(text or "")
+        if not m:
+            return text
+        code = int(m.group(1))
+        body = (text or "")[: m.start()]
+        is_verify = bool(_VERIFY_CMD.search(cmd)) and not is_explore_command(cmd)
+        if is_verify:
+            self._verify_state = "passed" if code == 0 else "failed"
+            if code != 0 and not getattr(self.ledger, "_web_reopened", False):
+                self.ledger._web_reopened = True
+                self.ledger.web_base = getattr(self.ledger, "web_used", 0)
+                self.ledger.reopen_web()
+        elif code != 0:
+            return text   # a search/listing that found nothing is not an error report
+        if ERRFEED is None:
+            return text
+        try:
+            root = str(getattr(self.ws, "root", "") or "")
+            if code == 0:
+                if self.detector is not None:
+                    self.detector.prev_keys = set()
+                    self.detector.edited_since = False
+                # pc3s: keep the HEAD too (iter_pc3r: `type file.csproj` showed only its tail, 6 retries)
+                out = text if len(text) <= 6000 else text[:4000] + "\n[...]\n" + text[-2000:]
+            else:
+                out = ERRFEED.format_tool_result(cmd, body, code, workspace=root, cwd=root, detector=self.detector)
+        except Exception as e:
+            self._log({"type": "errfeed_error", "error": str(e)})
+            out = text
+        if is_verify:
+            self._verify_out.append(out[:1500])
+        return out
+
+    @staticmethod
+    def _text_tool_calls(content: str) -> tuple[list[dict], str]:
+        calls = []
+        for m in _TOOL_CALL_TAG_RE.finditer(content or ""):
+            try:
+                obj = json.loads(m.group(1))
+                name = obj.get("name") or (obj.get("function") or {}).get("name")
+                args = obj.get("arguments", obj.get("parameters", {}))
+                if name:
+                    calls.append({"id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
+                                  "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}})
+            except json.JSONDecodeError:
+                continue
+        return calls, _TOOL_CALL_TAG_RE.sub("", content or "").strip()
+
+    async def _run_tool(self, name: str, raw: str, call_id: str) -> tuple[str, bool]:
+        tool = self.toolbox.tools.get(name)
+        if tool is None:
+            return f"Unknown tool '{name}'. Available: {', '.join(sorted(self.toolbox.tools))}.", True
+        try:
+            args = json.loads(raw) if (raw or "").strip() else {}
+            if not isinstance(args, dict):
+                raise ValueError
+        except (json.JSONDecodeError, ValueError):
+            return f"Arguments for {name} must be one JSON object. Expected: {A.param_summary(tool.schema)}.", True
+        args = A.coerce_args(tool.schema, args)
+        if (held := self._tool_withheld(name)):
+            self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "pending",
+                       "risky": not bool(getattr(tool, "read_only", False))})
+            self._last_digest = self.ledger.record(name, args, held, True, ran=False)
+            self.emit({"type": "tool_result", "id": call_id, "name": name, "content": held, "status": "error", "ms": 0})
+            return held, True
+        exec_name, exec_args, note = self._redirect_explore(name, args)
+        if exec_name == "grep" and not self.ledger.did_grep:
+            req = keywords_from_request(self._last_user_text())
+            user_pat = str(exec_args.get("pattern") or "")
+            missing = [k for k in req.split("|") if k and k.lower() not in user_pat.lower()]
+            if missing:
+                merged = "|".join([user_pat] + missing) if user_pat else req
+                exec_args = {**exec_args, "pattern": merged, "ignore_case": True}
+                extra = f"[harness] grep pattern expanded from the request: {merged!r}."
+                note = extra if not note else note + "\n" + extra
+        if exec_name != name:
+            tool = self.toolbox.tools.get(exec_name)
+            if tool is None:
+                exec_name, exec_args, note = name, args, ""
+                tool = self.toolbox.tools.get(name)
+            else:
+                exec_args = A.coerce_args(tool.schema, exec_args)
+        name, args = exec_name, exec_args
+        if name == "grep":
+            args = A.coerce_args(tool.schema, args)
+        if (name in ("grep", "glob") and self.ledger.located and self.ledger.project_roots
+                and self.ledger._search_scope(name, args).strip("/") in (".", "")):
+            _root = self.ledger.project_roots[-1]
+            args = {**args, "path": _root}
+            _n = f"[harness] searched {_root} (the project you are working in), not the whole workspace."
+            note = _n if not note else note + "\n" + _n
+        if name == "read_file":
+            _hl = self.ledger.hit_offset(args.get("path"))
+            try:
+                _rp = _resolve_under(self.ledger.root, str(args.get("path") or ""))
+                if _hl and _rp is not None and _rp.is_file() and _rp.stat().st_size < 24000:
+                    _hl = None   # small file: read it whole, a mid-file start only hides context
+            except Exception:
+                pass
+            args, extra = apply_hit_seek(args, _hl)
+            if extra:
+                args = A.coerce_args(tool.schema, args)
+                note = extra if not note else note + "\n" + extra
+        risky = not bool(getattr(tool, "read_only", False))
+        allowed = self.ledger.allowed_tools()
+        _wmsg = self.ledger.web_check(name, args) if (allowed is not None and name in ("web_search", "web_fetch")) else None
+        if _wmsg or (allowed is not None and name not in allowed and name != "update_plan"):
+            if _wmsg:
+                msg = _wmsg   # pc3ac: brief budget refusal; never 'work from what you know'
+            else:
+                msg = (f"{name} is not needed for this change. "
+                       "Use read_file, grep, edit_file, write_file or run_command inside the project, or reply to the user.")
+            msg += self._refusal_note(name)
+            self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "pending", "risky": risky})
+            self._last_digest = self.ledger.record(name, args, msg, True, ran=False)
+            self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
+            return msg, True
+        if name in ("edit_file", "write_file"):
+            self._remember_original(args.get("path"))
+        self._rewrite_note = ""
+        if name == "write_file" and isinstance(args.get("content"), str):
+            try:
+                _wp = _resolve_under(self.ledger.root, str(args.get("path") or ""))
+                if _wp is not None and _wp.is_file():
+                    import difflib as _dl
+                    _old = _wp.read_text(encoding="utf-8", errors="replace").split()
+                    _new = args["content"].split()
+                    if len(_old) > 150 and _dl.SequenceMatcher(None, _old, _new, autojunk=False).ratio() >= 0.8:
+                        self._rewrite_note = ("\n[harness] That rewrite kept most of the file the same. To fix errors, "
+                                              "edit_file only the lines named: rewriting the whole file costs a minute or more.")
+            except Exception:
+                pass
+        if name == "edit_file" and isinstance(args.get("old_string"), str):
+            try:
+                _fp = _resolve_under(self.ledger.root, str(args.get("path") or ""))
+                if _fp is not None and _fp.is_file() and _fp.stat().st_size < 200_000:
+                    _txt = _fp.read_text(encoding="utf-8", errors="replace")
+                    _fz = fuzzy_old_string(_txt, args["old_string"])
+                    if _fz:
+                        args = {**args, "old_string": _fz[0]}
+                        _n = (f"[harness] old_string was not exact; it matched lines {_fz[2]}-{_fz[3]} "
+                              f"({_fz[1]:.0%} similar), so the edit was applied there.")
+                        note = _n if not note else note + "\n" + _n
+            except Exception:
+                pass
+        self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "pending", "risky": risky})
+        if (err := A.validate_args(name, tool.schema, args)):
+            self.emit({"type": "tool_result", "id": call_id, "name": name, "content": err, "status": "error", "ms": 0})
+            return err, True
+        sig = name + json.dumps(args, sort_keys=True, default=str)
+        if self._recent_calls[-3:].count(sig) >= 2:
+            msg = ("Blocked: you already made this exact call twice and got the same result. "
+                   "Change approach, or answer with what you have and say what is unknown.")
+            msg += self._refusal_note(name)
+            self._last_digest = self.ledger.record(name, args, msg, True, ran=False)
+            self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
+            return msg, True
+        if (hold := self.ledger.gate(name, args)):
+            hold += self._refusal_note(name)
+            self._last_digest = self.ledger.record(name, args, hold, True, ran=False)
+            self.emit({"type": "tool_result", "id": call_id, "name": name, "content": hold, "status": "error", "ms": 0})
+            return hold, True
+        self._recent_calls.append(sig)
+        nudge = getattr(self.ledger, "search_nudge", "") or ""
+        self.ledger.search_nudge = ""
+        t0 = time.time()
+        ok, why = await asyncio.to_thread(self.perms.check, tool, args)  # may wait for the UI; never blocks the loop
+        if not ok:
+            self._last_digest = self.ledger.record(name, args, why, True, ran=False)
+            self.emit({"type": "tool_result", "id": call_id, "name": name, "content": why, "status": "denied", "ms": 0})
+            return why, False
+        self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "running", "risky": risky})
+        self.running_tool_effectful = risky
+        self._tool_started = time.monotonic()
+        self._tool_timed_out = False
+        self.tool_task = asyncio.ensure_future(tool.run(args))
+        try:
+            text, is_err = await self.tool_task
+        except asyncio.CancelledError:
+            if self._stop:  # explicit interrupt: abandon the tool
+                text, is_err = "Interrupted by the user before this finished.", True
+            elif self._tool_timed_out:
+                text, is_err = f"This tool ran longer than {int(self.tool_limit)}s and was abandoned. Try a narrower or faster command.", True
+            else:
+                raise
+        except Exception as e:
+            text, is_err = f"Tool crashed: {e}", True
+        finally:
+            self.tool_task = None
+            self._tool_started = 0.0
+            self.running_tool_effectful = False
+        if name == "web_search" and not is_err:
+            self.ledger.note_cited(text)
+        text = self._shape(name, args, text)
+        if name == "run_command":
+            cmd = str(args.get("command") or "")
+            text = trim_command_output(cmd, text, verify=bool(_VERIFY_CMD.search(cmd)) and not is_explore_command(cmd))
+            text = self._feed_errors(args, text)
+        if note:
+            text = note + "\n" + text
+        if nudge:
+            text = nudge + "\n" + text
+        if len(text) > self.cfg.inline_limit and not (name == "web_fetch" and len(text) <= 6400):
+            handle = self.ws.spill(name, text)
+            if name == "grep":
+                cut = text.rfind("\n", 0, self.cfg.inline_limit)
+                head = text[:cut] if cut > 0 else text[: self.cfg.inline_limit]
+                text = head + (
+                    f"\n[truncated at a line boundary; full output saved at {handle}. "
+                    "Call grep with a specific subdirectory or read_file on one of the paths above.]"
+                )
+            else:
+                text = text[: self.cfg.inline_limit] + f"\n[truncated; full output saved at {handle}]"
+        self._last_digest = self.ledger.record(name, args, text, is_err)
+        root = getattr(self.ws, "root", None)
+        request = self._last_user_text()
+        if name == "read_file" and not is_err:
+            raw_path = str(args.get("path") or ".")
+            if path_in_named_or_project_folder(root, raw_path, request):
+                self.ledger.located = True
+                self.ledger.pending_read = False
+                self.ledger.note_project(project_root_of(root, raw_path))
+        if name in ("edit_file", "write_file") and not is_err:
+            self.ledger.note_project(project_root_of(root, str(args.get("path") or "")))
+        if name in ("grep", "glob") and not is_err and _is_empty_search(name, text):
+            where = str(args.get("path") or ".")
+            text = (text + f"\n[harness] Nothing matching exists yet under {where}. If the request needs it, "
+                    "create it now (write_file/edit_file) instead of searching again.")
+        if name == "run_command" and is_explore_command(str(args.get("command") or "")) and _is_empty_cmd_search(text):
+            text = (text + "\n[harness] The search found nothing: it does not exist yet. "
+                    "If the request needs it, create it now instead of searching again.")
+        if name in ("edit_file", "write_file") and not is_err:
+            if self.detector is not None:
+                self.detector.note_edit()
+            if self._verify_state in ("passed", "failed"):
+                self._verify_state = "stale"
+        ms = int((time.time() - t0) * 1000)
+        self.emit({"type": "tool_result", "id": call_id, "name": name, "content": text,
+                   "status": ("error" if is_err else "ok"), "ms": ms})
+        return text, is_err
+
+    async def _run(self) -> None:
+        """One burst of work: runs until the model has nothing left to do and nothing is queued."""
+        self._steps_done = 0
+        self._narration_nudged = False
+        self._gap_retry = 0
+        if not self._stop:
+            self._new_burst_state()
+        acted = False
+        final_text = ""
+        t_start = time.monotonic()
+        self._stalls = 0
+        self.last_activity = time.monotonic()
+        watchdog = asyncio.get_running_loop().create_task(self._watchdog())
+        self.set_state("thinking")
+        self.emit({"type": "model_start", "iteration": 1, "turn_id": self._burst_id})
+        try:
+            while True:
+                self._drain_pending()
+                if self._stop:
+                    final_text = final_text or "Stopped."
+                    break
+                if self._steps_done >= self.max_steps:
+                    final_text = final_text or "Step limit reached; tell me whether to continue."
+                    break
+                result = A.StreamResult()
+                self.set_state("thinking")
+                self._steps_done += 1
+                # Tool list stays stable until a lockout or a low-signal prompt removes tools.
+                tool_specs = self._active_specs()
+                think_budget = step_think_budget(self.think_budget, getattr(self, "_tool_retry_streak", 0))
+                self.gen_task = asyncio.ensure_future(stream_async(
+                    result, self.cfg.url, model=self.cfg.model, messages=self._view(),
+                    tools=tool_specs or None, temperature=self.cfg.temperature,
+                    max_tokens=self.cfg.max_tokens,
+                    no_think=self.cfg.no_think,
+                    think_budget=think_budget, on_event=self.emit, iteration=self._steps_done,
+                    simulate=self.simulate))
+                try:
+                    await self.gen_task
+                except asyncio.CancelledError:
+                    if self._stalled and not self._stop:
+                        # The model went silent. Retry once, then hand control back with state intact.
+                        self._stalled = False
+                        self._stalls += 1
+                        self.gen_task = None
+                        if self._stalls < 2:
+                            continue
+                        final_text = (f"The model produced no output for {int(self.idle_limit)}s, twice. Nothing is lost: "
+                                      "everything done so far is kept. Say 'continue' to resume, or rephrase.")
+                        break
+                    # Either barge-in (new input) or an explicit stop. Keep what was said so far.
+                    partial = A.strip_think(result.content)
+                    if partial:
+                        self.events.append({"role": "assistant", "content": partial + " [interrupted]"})
+                    self.emit({"type": "interrupted", "partial": partial, "stop": self._stop})
+                    self.gen_task = None
+                    if self._stop:
+                        final_text = "Stopped."
+                        break
+                    self._steps_done = max(self._steps_done, 1)
+                    continue  # the new input is folded in at the top of the loop
+                finally:
+                    self.gen_task = None
+                tm = result.timings or {}
+                try:
+                    _real = int(tm.get("prompt_n") or 0) + int(tm.get("cache_n") or 0)
+                    _le = int(getattr(self, "_last_view_est", 0) or 0)
+                    if _real > 500 and _le > 500:
+                        self._tok_ratio = min(2.0, max(0.5, _real / _le))
+                except Exception:
+                    pass
+                self.emit({"type": "step_stats", "n": self._steps_done, "content_chars": len(result.content),
+                           "reasoning_chars": len(result.reasoning), "finish": result.finish,
+                           "think_budget": think_budget,
+                           "calls": [c["function"]["name"] for c in result.tool_calls],
+                           "prompt_n": tm.get("prompt_n"), "cache_n": tm.get("cache_n"),
+                           "prompt_ms": tm.get("prompt_ms"), "predicted_n": tm.get("predicted_n"),
+                           "predicted_ms": tm.get("predicted_ms"), "tok_s": tm.get("predicted_per_second"),
+                           "usage": result.usage if isinstance(getattr(result, "usage", None), dict) else None})
+                if result.error:
+                    self.emit({"type": "error", "error": result.error, "turn_id": self._burst_id})
+                    final_text = f"[model error] {result.error}"
+                    break
+
+                content = A.strip_think(result.content)
+                calls = [c for c in result.tool_calls if c["function"]["name"]]
+                if not calls:
+                    calls, content = self._text_tool_calls(content)
+                assistant: dict[str, Any] = {"role": "assistant", "content": content}
+                if (result.reasoning or "").strip():
+                    # In-turn reasoning stays in history (the chat template renders it after the
+                    # last user turn), so the next step's prompt matches the cached tokens and the plan survives.
+                    if KEEP_REASONING:
+                        assistant["reasoning_content"] = result.reasoning
+                    else:
+                        assistant["_reasoning"] = result.reasoning   # telemetry only; not re-sent
+                if calls:
+                    self._bad_calls = set()
+                    for c in calls:
+                        a = c["function"].get("arguments")
+                        if isinstance(a, str):
+                            try:
+                                json.loads(a or "{}")
+                            except (json.JSONDecodeError, TypeError):
+                                c["function"]["arguments"] = "{}"
+                                self._bad_calls.add(c["id"])
+                    assistant["tool_calls"] = calls
+                    self.emit({"type": "turn_reset"})
+                self.events.append(assistant)
+
+                if not calls:
+                    if self.pending:      # something arrived as the model finished: answer that too
+                        continue
+                    if not content.strip():
+                        if getattr(self, "_empty_retry", 0) < 2:
+                            self._empty_retry = getattr(self, "_empty_retry", 0) + 1
+                            gaps = self._completion_gaps()
+                            if gaps:
+                                hint = "[harness] Empty reply. Not finished: " + "; ".join(gaps) + "."
+                            elif self.ledger.did_edit:
+                                hint = "[harness] The change is on disk. Reply to the user in one short paragraph."
+                            else:
+                                hint = "[harness] Empty reply. Call a tool or answer briefly."
+                            self._append_user(hint)
+                            continue
+                        final_text = "(The model returned an empty reply. Try again or rephrase.)"
+                        break
+                    self._empty_retry = 0
+                    if (not acted and not self._narration_nudged and _NARRATED_RE.search(content)
+                            and "?" not in content[-200:]):
+                        self._narration_nudged = True
+                        self._append_user("[harness] You described an action but called no tool, so nothing happened. Call the tool now, or say plainly that you cannot.")
+                        continue
+                    gaps = self._completion_gaps()
+                    self._log({"type": "completion_check", "where": "final", "gaps": gaps, "retry": self._gap_retry})
+                    if gaps and self._gap_retry < 1:
+                        self._gap_retry += 1
+                        self._append_user("[harness] Not finished yet: " + "; ".join(gaps) + ".")
+                        continue
+                    final_text = content
+                    break
+
+                ran_locate = False
+                step_ok = False
+                step_err = False
+                for c in calls:
+                    if self._stop:
+                        break
+                    name = c["function"]["name"]
+                    raw_args = c["function"]["arguments"]
+                    explore = name in ("grep", "glob", "list_dir")
+                    if name == "run_command":
+                        try:
+                            cmd = json.loads(raw_args if isinstance(raw_args, str) else json.dumps(raw_args)).get("command") or ""
+                        except (json.JSONDecodeError, TypeError, AttributeError):
+                            cmd = ""
+                        explore = is_explore_command(str(cmd))
+                    if explore and ran_locate:
+                        text = ("[harness] Skipped extra search in this reply. "
+                                "read_file a cited path from the first result.")
+                        step_err = True
+                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
+                                            "_meta": {"name": name, "digest": "skipped extra search"}})
+                        continue
+                    if c["id"] in getattr(self, "_bad_calls", set()):
+                        text = (f"[harness] Your {name} call was cut off (finish={result.finish}) before its arguments "
+                                "were complete, so nothing was run or written. Write less per call: keep the code "
+                                "compact, or write the core of the file first and add the rest with edit_file.")
+                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
+                                            "_meta": {"name": name, "digest": "cut-off call"}})
+                        self.emit({"type": "tool_result", "id": c["id"], "name": name, "content": text, "status": "error", "ms": 0})
+                        step_err = True
+                        continue
+                    self.set_state("tool", tool=name)
+                    text, is_err = await self._run_tool(name, raw_args, c["id"])
+                    if is_err:
+                        step_err = True
+                    else:
+                        step_ok = True
+                    if name == "write_file" and not is_err and getattr(self, "_rewrite_note", ""):
+                        text = str(text) + self._rewrite_note
+                    if name == "edit_file" and not is_err:
+                        try:
+                            _a = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                            _o = str(_a.get("old_string") or "")
+                            _nw = str(_a.get("new_string") or "")
+                            _fp = _resolve_under(self.ledger.root, str(_a.get("path") or ""))
+                            if (len(_o) > 1500 and _fp is not None and _fp.is_file()
+                                    and len(_nw) >= 0.7 * len(_fp.read_text(encoding="utf-8", errors="replace"))):
+                                text = (str(text) + "\n[harness] That edit re-sent the whole file as old_string. To replace a "
+                                        "whole file use write_file (half the writing time); to fix errors, edit only the lines named.")
+                        except Exception:
+                            pass
+                    if explore:
+                        ran_locate = True
+                    if not is_err and name in A.EFFECTFUL_TOOLS:
+                        acted = True
+                    _pth = None
+                    if name in ("read_file", "edit_file", "write_file"):
+                        try:
+                            _a = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
+                            _pth = _a.get("path") if isinstance(_a, dict) else None
+                        except (json.JSONDecodeError, TypeError):
+                            _pth = None
+                    self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
+                                        "_meta": {"name": name, "digest": self._last_digest, "path": _pth, "err": bool(is_err)}})
+                # Tool results for skipped calls must still exist, or the next request is malformed.
+                answered = {m.get("tool_call_id") for m in self.events if m["role"] == "tool"}
+                for c in calls:
+                    if c["id"] not in answered:
+                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": "Not run: the user interrupted.",
+                                            "_meta": {"name": c["function"]["name"]}})
+                # Freshness without rewriting: stamp the time inside the newest tool result only.
+                if self.events and self.events[-1].get("role") == "tool":
+                    last = self.events[-1]
+                    nudge = ""
+                    if self.ledger.located and not self.ledger.did_edit:
+                        self._idle_read_steps = getattr(self, "_idle_read_steps", 0) + 1
+                        k = self._idle_read_steps
+                        if k == 5 or (k > 5 and (k - 5) % 4 == 0):
+                            nudge = ("\n[harness] You have read the project. Make the change now: put every file edit "
+                                     "(write_file/edit_file) in ONE reply, then run the project's build as the last call.")
+                    self.events[-1] = {**last, "content": str(last.get("content") or "") + nudge + "\n[now: " + self._now_stamp() + "]"}
+                if step_ok:
+                    self._tool_retry_streak = 0
+                elif step_err:
+                    self._tool_retry_streak = getattr(self, "_tool_retry_streak", 0) + 1
+                # Inline final: the model's OWN text in a reply that edited files and ended with a
+                # passing build/test is the answer, once the generic completion check passes.
+                names = [c["function"]["name"] for c in calls]
+                if (not self._stop and not self.pending and len(content.strip()) >= 40
+                        and any(n in ("edit_file", "write_file") for n in names)
+                        and names and names[-1] == "run_command" and self._verify_state == "passed"):
+                    gaps = self._completion_gaps()
+                    self._log({"type": "completion_check", "where": "inline", "gaps": gaps})
+                    if not gaps:
+                        final_text = content
+                        self.emit({"type": "inline_final", "step": self._steps_done})
+                        break
+                self._note_repeated_think(getattr(result, "reasoning", "") or "")
+        except asyncio.CancelledError:
+            final_text = final_text or "Stopped."
+        except Exception as e:  # never leave the UI waiting
+            self.emit({"type": "error", "error": f"live core crashed: {e}", "turn_id": self._burst_id})
+            final_text = f"[internal error] {e}"
+        finally:
+            watchdog.cancel()
+            self.set_state("idle")
+            self.emit({"type": "done", "turn_id": self._burst_id, "content": final_text,
+                       "simulate": self.simulate,
+                       "stats": {"steps": self._steps_done, "seconds": round(time.monotonic() - t_start, 1), "stalls": self._stalls}})
+            # Input that landed in the final instant starts the next burst instead of being lost.
+            if self.pending and not self._stop:
+                loop = asyncio.get_running_loop()
+                loop.call_soon(self._restart_if_pending)
+
+    def _restart_if_pending(self) -> None:
+        if self.pending and (self.worker is None or self.worker.done() or self.worker is asyncio.current_task()):
+            self._burst_id = uuid.uuid4().hex[:10]
+            self.worker = asyncio.get_running_loop().create_task(self._run(), name="live-worker")
+
+
+# =============================================================================== bridge
+def _harness_paths() -> list[Path]:
+    here = Path(__file__).resolve().parent
+    return [here / "live.py", here / "agent.py", here / "mcp.py", here / "workbench_mcp.py"]
+
+
+def _harness_stamp() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for p in _harness_paths():
+        try:
+            out[str(p)] = p.stat().st_mtime_ns
+        except OSError:
+            pass
+    return out
+
+
+async def _watch_harness_sources(live: LiveSession, cmd_queue: asyncio.Queue, emit: Callable[[dict], None]) -> None:
+    """Exit when live.py/agent.py/mcp.py change, so the host respawns with the new code."""
+    stamp = _harness_stamp()
+    try:
+        while True:
+            await asyncio.sleep(1.0)
+            now = _harness_stamp()
+            if now == stamp:
+                continue
+            stamp = now
+            while live.state != "idle":
+                await asyncio.sleep(0.2)
+            emit({"type": "log", "message": "harness source changed; reloading"})
+            cmd_queue.put_nowait({"op": "shutdown"})
+            return
+    except asyncio.CancelledError:
+        return
+
+
+async def live_bridge_main(simulate: bool = False) -> None:
+    """Same NDJSON protocol as agent.py's bridge, but the command loop NEVER blocks on a turn."""
+    import threading
+    emit = A._bridge_emit
+    pending_confirm: dict[str, threading.Event] = {}
+    confirm_result: dict[str, tuple[str, str]] = {}
+    cmd_queue: asyncio.Queue[dict] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def ask_ui(name: str, args: dict) -> tuple[str, str]:
+        cid = f"confirm_{uuid.uuid4().hex[:10]}"
+        emit({"type": "tool_confirm", "id": cid, "name": name, "args": args})
+        ev = threading.Event()
+        pending_confirm[cid] = ev
+        ok = ev.wait(timeout=300)
+        pending_confirm.pop(cid, None)
+        return confirm_result.pop(cid, ("n", "")) if ok else ("n", "confirmation timeout")
+
+    def stdin_thread() -> None:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                emit({"type": "error", "error": "bad json from host"})
+                continue
+            if msg.get("op") == "confirm":
+                cid = msg.get("id")
+                if cid in pending_confirm:
+                    choice = "a" if msg.get("always") else ("y" if msg.get("allow") else "n")
+                    confirm_result[cid] = (choice, msg.get("feedback") or "")
+                    pending_confirm[cid].set()
+                continue
+            loop.call_soon_threadsafe(cmd_queue.put_nowait, msg)
+
+    threading.Thread(target=stdin_thread, daemon=True).start()
+    emit({"type": "bridge_hello", "simulate": simulate, "pid": os.getpid(), "live": True})
+
+    init = None
+    while init is None:
+        msg = await cmd_queue.get()
+        if msg.get("op") == "shutdown":
+            return
+        if msg.get("op") == "init":
+            init = msg
+        else:
+            emit({"type": "error", "error": "send op=init first"})
+
+    workdir = Path(init.get("workdir") or os.environ.get("AI_WORKSPACE") or (Path.home() / "ai-workspace"))
+    cfg = A.Config(
+        url=init.get("url") or "http://127.0.0.1:8081/v1",
+        model=init.get("model") or "local",
+        ctx=int(init.get("ctx") or 8192),
+        mode=init.get("mode") or "ask",
+        no_think=bool(init.get("no_think")),
+        workdir=workdir,
+        max_steps=int(init.get("max_steps") or 40),
+        max_tokens=(int(init["max_tokens"]) if init.get("max_tokens") not in (None, "") else None),
+        subagent=False,
+        light_context=True,
+    )
+    ws = A.Workspace(cfg.workdir)
+    params = A.StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(A.__file__).parent / "mcp.py")],
+        env={**os.environ, "AI_WORKSPACE": str(ws.root), "AGENT_READ_CHARS": str(cfg.inline_limit * 2),
+             "AGENT_FETCH_RAW": "40000"},   # pc3ac: whole page to the excerpt, not its first 6000 chars
+    )
+    async with A.stdio_client(params) as (read, write):
+        async with A.ClientSession(read, write) as session:
+            await session.initialize()
+            toolbox = A.ToolBox()
+            await toolbox.load_mcp(session)
+            perms = A.Permissions(cfg.mode, ask=ask_ui)
+            perms.always |= set(init.get("always_allow") or [])
+            tb = init.get("think_budget")
+            live = LiveSession(cfg, ws, toolbox, perms, on_event=emit,
+                               out=lambda s: emit({"type": "log", "message": s}),
+                               think_budget=(int(tb) if tb not in (None, "") else 1200),
+                               idle_limit=float(init.get("idle_limit") or 180),
+                               tool_limit=float(init.get("tool_limit") or 900),
+                               simulate=simulate)
+            if init.get("datetime"):
+                live.datetime_block = str(init["datetime"])
+            emit({"type": "ready", "tools": sorted(toolbox.tools), "mode": cfg.mode, "workdir": str(ws.root),
+                  "url": cfg.url, "simulate": simulate, "live": True})
+            reload_task = asyncio.create_task(_watch_harness_sources(live, cmd_queue, emit), name="harness-reload")
+
+            def deny_all_confirms() -> None:
+                for cid, ev in list(pending_confirm.items()):
+                    confirm_result[cid] = ("n", "interrupted by the user")
+                    ev.set()
+
+            while True:
+                msg = await cmd_queue.get()
+                op = msg.get("op")
+                if op == "shutdown":
+                    live.interrupt()
+                    break
+                if op in ("turn", "input"):
+                    if msg.get("datetime"):
+                        live.datetime_block = str(msg["datetime"])
+                    if msg.get("always_allow"):
+                        perms.always |= set(msg["always_allow"])
+                    how = live.feed(msg.get("text") or "", host_id=msg.get("id"))
+                    if how == "ignored":
+                        emit({"type": "error", "error": "empty input", "turn_id": msg.get("id")})
+                    else:
+                        emit({"type": "input_ack", "id": msg.get("id"), "how": how})
+                elif op == "interrupt":
+                    deny_all_confirms()
+                    emit({"type": "interrupt_ack", "was_busy": live.interrupt()})
+                elif op == "observe":
+                    live.observe(str(msg.get("kind") or "event"), str(msg.get("text") or ""), bool(msg.get("wake")))
+                elif op == "reset":
+                    live.interrupt()
+                    await live.wait_idle()
+                    live.reset()
+                    emit({"type": "reset_ok"})
+                elif op == "status":
+                    emit({"type": "status", "tools": sorted(toolbox.tools), "busy": live.state != "idle",
+                          "state": live.state, "queued": len(live.pending), "live": True})
+                else:
+                    emit({"type": "error", "error": f"unknown op {op!r}"})
+            reload_task.cancel()
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Live (interruptible) local-model agent harness")
+    p.add_argument("--bridge", action="store_true", help="NDJSON bridge for the LocalAI interface")
+    p.add_argument("--simulate", action="store_true")
+    a = p.parse_args()
+    if not a.bridge:
+        p.error("only --bridge mode exists for the live core")
+    asyncio.run(live_bridge_main(simulate=a.simulate))
+
+
+if __name__ == "__main__":
+    main()

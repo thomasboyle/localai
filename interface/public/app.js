@@ -1,0 +1,2647 @@
+'use strict';
+
+const state = {
+  chats: [],
+  activeId: null,
+  messages: [],
+  settings: null,
+  models: [],
+  streaming: false,
+  streamAsst: null,
+  abort: null,
+  attachments: [],
+  metrics: null,
+  vision: false,
+  modelReady: false,
+  loadAbort: null,
+  loadToken: 0,
+  presenceEs: null,
+  presenceId: null,
+  showAllRecents: false,
+  searchOpen: false,
+  pinnedOpen: true,
+  draftChat: null,
+  selectMode: false,
+  selectedChatIds: new Set(),
+  lastSelectedChatId: null,
+  recentsOpen: true,
+  chatListVirtual: null,
+  perf: {
+    frames: [],
+    tokenToPaint: [],
+    lastHeap: 0,
+    captureFrames: false,
+    longFrames16: 0,
+    longFrames33: 0,
+    markSeq: 0,
+  },
+  benchMode: null, // { synthetic: { nTokens, delayMs, token, batch } } | null
+  thinkingLevel: 'medium',
+  thinkingOpen: new Set(), // thinking segment ids the user expanded
+};
+
+const $ = (id) => document.getElementById(id);
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  return data;
+}
+
+function uid() {
+  return crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(16) + Math.random().toString(16).slice(2));
+}
+
+/** Copies text, falling back to a hidden textarea where the async API is unavailable. */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) throw new Error('copy failed');
+  }
+}
+
+const THINKING_FALLBACK = { levels: { low: 512, medium: 1024, high: 2048, ultra: -1 }, default_level: 'medium' };
+const THINKING_LEVEL_KEY = 'localai_thinking_level';
+const THINKING_LEVEL_ORDER = ['low', 'medium', 'high', 'ultra'];
+
+/** Streaming think/content router (see public/think-split.js). */
+function makeThinkRouter() {
+  const Splitter = (typeof ThinkSplit !== 'undefined' && ThinkSplit.ThinkSplitter) || null;
+  return Splitter ? new Splitter() : null;
+}
+
+function routeThinkParts(splitter, reasoningDelta, contentDelta) {
+  if (!splitter) {
+    const out = [];
+    if (reasoningDelta) out.push({ kind: 'reasoning', text: reasoningDelta });
+    if (contentDelta) out.push({ kind: 'text', text: contentDelta });
+    return out;
+  }
+  const out = [];
+  if (reasoningDelta) out.push(...splitter.pushReasoning(reasoningDelta));
+  if (contentDelta) out.push(...splitter.pushContent(contentDelta));
+  return out;
+}
+
+function thinkingConfig() {
+  const cfg = state.settings && state.settings.thinking;
+  return cfg && cfg.levels ? cfg : THINKING_FALLBACK;
+}
+
+function formatDuration(ms) {
+  if (ms == null) return '';
+  const s = ms / 1000;
+  return (s < 10 ? s.toFixed(1) : String(Math.round(s))) + 's';
+}
+
+/** One-line gist of a thinking trace for the collapsed row. */
+function thinkingSnippet(text) {
+  const line = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[\s>*#-]+/, '').trim())
+    .find((l) => l.length > 0);
+  if (!line) return '';
+  return line.length > 96 ? line.slice(0, 96).trimEnd() + '…' : line;
+}
+
+/**
+ * Chronological render units of one assistant turn: each thinking trace, each text
+ * block and each tool call keeps its own place in the order it happened.
+ */
+function messageSegments(item) {
+  if (Array.isArray(item.segments) && item.segments.length) return item.segments;
+  // Older stored messages have flat `reasoning` / `content` / `tools` fields; keep the
+  // order they were rendered in before the timeline existed.
+  const segs = [];
+  if (item.reasoning) {
+    segs.push({ id: `${item.id}:thinking`, kind: 'thinking', text: item.reasoning, ms: item.reasoningMs ?? null });
+  }
+  if (item.content) segs.push({ id: `${item.id}:text`, kind: 'text', text: item.content });
+  for (const t of item.tools || []) {
+    segs.push({ ...t, id: t.id || `${item.id}:tool-${segs.length}`, kind: 'tool' });
+  }
+  return segs;
+}
+
+function lastSegment(item) {
+  return item.segments && item.segments.length ? item.segments[item.segments.length - 1] : null;
+}
+
+/** Index of the newest text segment belonging to the answer (after the last tool round). */
+function answerTextIndex(item) {
+  const segs = item.segments || [];
+  const from = typeof item.answerFrom === 'number' ? item.answerFrom : 0;
+  for (let i = segs.length - 1; i >= from; i--) {
+    if (segs[i].kind === 'text') return i;
+  }
+  return -1;
+}
+
+function ensureSegments(item) {
+  if (!Array.isArray(item.segments)) item.segments = [];
+  return item.segments;
+}
+
+/** Marks a segment dirty so the reconciler only rewrites nodes that actually changed. */
+function touchSegment(item, seg) {
+  item._segRev = (item._segRev || 0) + 1;
+  seg.rev = item._segRev;
+  return seg;
+}
+
+/** Extend the live thinking trace, or open a new dropdown when the last one finished. */
+function appendThinking(item, delta, iteration) {
+  const last = lastSegment(item);
+  const sameIteration = !(last && last.iteration != null && iteration != null && last.iteration !== iteration);
+  let seg = last && last.kind === 'thinking' && last.live && sameIteration ? last : null;
+  if (!seg) {
+    seg = {
+      id: uid(),
+      kind: 'thinking',
+      text: '',
+      ms: null,
+      live: true,
+      startedAt: performance.now(),
+      iteration: iteration ?? null,
+    };
+    ensureSegments(item).push(seg);
+  }
+  seg.text += delta;
+  return touchSegment(item, seg);
+}
+
+/** Thinking trace already recorded for this tool-loop iteration, if any. */
+function thinkingSegmentFor(item, iteration) {
+  if (iteration == null) return null;
+  const segs = item.segments || [];
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (segs[i].kind === 'thinking' && segs[i].iteration === iteration) return segs[i];
+  }
+  return null;
+}
+
+/** Freeze the live thinking trace: the action it planned has started. */
+function endThinking(item) {
+  const last = lastSegment(item);
+  if (last && last.kind === 'thinking' && last.live) {
+    last.live = false;
+    last.ms = Math.max(0, performance.now() - (last.startedAt ?? performance.now()));
+    touchSegment(item, last);
+  }
+}
+
+function appendText(item, delta) {
+  endThinking(item);
+  const last = lastSegment(item);
+  let seg = last && last.kind === 'text' ? last : null;
+  if (!seg) {
+    seg = { id: uid(), kind: 'text', text: '' };
+    ensureSegments(item).push(seg);
+  }
+  seg.text += delta;
+  item.content = answerText(item);
+  return touchSegment(item, seg);
+}
+
+/**
+ * Replaces the text streamed in the current answer with the cleaned copy. Used when the
+ * harness finds a tool call the model wrote as prose: the markup was already on screen,
+ * and the call it described is now a real tool block.
+ */
+function replaceStreamedText(item, text) {
+  const segs = ensureSegments(item);
+  const from = typeof item.answerFrom === 'number' ? item.answerFrom : 0;
+  let dropped = false;
+  for (let i = segs.length - 1; i >= from; i--) {
+    if (segs[i].kind !== 'text') continue;
+    segs.splice(i, 1);
+    dropped = true;
+  }
+  if (dropped) item._segRev = (item._segRev || 0) + 1;
+  item.content = answerText(item);
+  if (text) appendText(item, text);
+  return item;
+}
+
+/**
+ * What `content` means: the text the model answered with. In a tool loop the preamble
+ * before each tool call is dropped, so only text after the last `turn_reset` counts.
+ */
+function answerText(item) {
+  const segs = item.segments || [];
+  const from = typeof item.answerFrom === 'number' ? item.answerFrom : 0;
+  return segs
+    .slice(from)
+    .filter((s) => s.kind === 'text')
+    .map((s) => s.text || '')
+    .join('');
+}
+
+function upsertToolSegment(item, ev) {
+  const segs = ensureSegments(item);
+  let seg = segs.find((s) => s.kind === 'tool' && s.id === ev.id);
+  if (!seg) {
+    seg = { id: ev.id, kind: 'tool' };
+    segs.push(seg);
+  }
+  Object.assign(seg, ev, { kind: 'tool' });
+  return touchSegment(item, seg);
+}
+
+function appendCompaction(item, ev) {
+  const seg = {
+    id: uid(),
+    kind: 'compaction',
+    phase: ev.phase || '',
+    compacted: Boolean(ev.compacted),
+    clearedCount: Number(ev.clearedCount) || 0,
+    freedTokens: Number(ev.freedTokens) || 0,
+  };
+  ensureSegments(item).push(touchSegment(item, seg));
+  return seg;
+}
+
+function buildThinkingNode(seg) {
+  const box = document.createElement('details');
+  box.className = 'thinking';
+  const summary = document.createElement('summary');
+  const dots = document.createElement('span');
+  dots.className = 'thinking-dots';
+  dots.innerHTML = '<i></i><i></i><i></i>';
+  const label = document.createElement('span');
+  label.className = 'thinking-label';
+  const caret = document.createElement('span');
+  caret.className = 'thinking-caret';
+  summary.append(dots, label, caret);
+  const panel = document.createElement('div');
+  panel.className = 'thinking-body';
+  const meta = document.createElement('div');
+  meta.className = 'thinking-meta';
+  const textEl = document.createElement('div');
+  textEl.className = 'thinking-text';
+  panel.append(meta, textEl);
+  box.append(summary, panel);
+  box.open = state.thinkingOpen.has(seg.id);
+  box.addEventListener('toggle', () => {
+    if (box.open) state.thinkingOpen.add(seg.id);
+    else state.thinkingOpen.delete(seg.id);
+    // Expanded height changes; let the virtual list re-measure
+    vlist._scheduleRender();
+  });
+  return box;
+}
+
+function updateThinkingNode(box, seg) {
+  const live = seg.live === true;
+  box.dataset.streaming = live ? 'true' : 'false';
+  const labelEl = box.querySelector('.thinking-label');
+  const label = thinkingSnippet(seg.text) || 'Thinking…';
+  if (labelEl.textContent !== label) labelEl.textContent = label;
+  const metaEl = box.querySelector('.thinking-meta');
+  const dur = formatDuration(seg.ms);
+  const meta = `${live ? 'Thinking' : 'Thought'}${dur ? ' for ' + dur : ''}`;
+  if (metaEl.textContent !== meta) metaEl.textContent = meta;
+  Markdown.render(box.querySelector('.thinking-text'), seg.text || '');
+}
+
+function buildToolNode() {
+  const det = document.createElement('details');
+  det.className = 'tool-block';
+  const sum = document.createElement('summary');
+  const pre = document.createElement('pre');
+  const conf = document.createElement('div');
+  conf.className = 'tool-confirm';
+  det.append(sum, pre, conf);
+  return det;
+}
+
+function updateToolNode(det, seg) {
+  det.dataset.id = seg.id || '';
+  det.open = seg.status === 'pending' || seg.status === 'running' || seg.type === 'tool_confirm';
+  const sum = det.querySelector('summary');
+  const label = (seg.name || 'tool') + ' · ' + (seg.status || (seg.type === 'tool_confirm' ? 'needs confirmation' : '')) + (seg.ms != null ? ' · ' + seg.ms + 'ms' : '');
+  if (sum.textContent !== label) sum.textContent = label;
+  const pre = det.querySelector('pre');
+  const parts = [];
+  if (seg.args) parts.push(JSON.stringify(seg.args, null, 2));
+  if (seg.content) parts.push(String(seg.content));
+  if (seg.error) parts.push('ERROR: ' + seg.error);
+  const body = parts.join(' · ');
+  if (pre.textContent !== body) pre.textContent = body;
+}
+
+const COMPACTION_LABEL = {
+  pre_turn: 'Context compacted, earlier turns summarized',
+  intra_turn_tool_clear: 'Older tool results cleared',
+  overflow_recovery: 'Context overflow, transcript compacted',
+};
+
+function compactionText(seg) {
+  const base = COMPACTION_LABEL[seg.phase] || 'Context compacted';
+  const bits = [];
+  if (seg.clearedCount) bits.push(`${seg.clearedCount} tool result${seg.clearedCount === 1 ? '' : 's'}`);
+  if (seg.freedTokens) bits.push(`${seg.freedTokens.toLocaleString()} tokens freed`);
+  return bits.length ? `${base} · ${bits.join(' · ')}` : base;
+}
+
+function buildCompactionNode() {
+  const note = document.createElement('div');
+  note.className = 'compaction-note';
+  const tag = document.createElement('span');
+  tag.className = 'compaction-tag';
+  tag.textContent = 'Compaction';
+  const text = document.createElement('span');
+  text.className = 'compaction-text';
+  note.append(tag, text);
+  return note;
+}
+
+function updateCompactionNode(note, seg) {
+  const text = note.querySelector('.compaction-text');
+  const label = compactionText(seg);
+  if (text.textContent !== label) text.textContent = label;
+}
+
+function updateSegmentNode(node, seg) {
+  if (seg.kind === 'thinking') return updateThinkingNode(node, seg);
+  if (seg.kind === 'tool') return updateToolNode(node, seg);
+  if (seg.kind === 'compaction') return updateCompactionNode(node, seg);
+  return Markdown.render(node, seg.text || '');
+}
+
+function buildSegmentNode(seg) {
+  let node;
+  if (seg.kind === 'thinking') node = buildThinkingNode(seg);
+  else if (seg.kind === 'tool') node = buildToolNode();
+  else if (seg.kind === 'compaction') node = buildCompactionNode();
+  else {
+    node = document.createElement('div');
+    node.className = 'body';
+  }
+  node.dataset.seg = seg.id;
+  node.dataset.kind = seg.kind;
+  return node;
+}
+
+/** Reconciles the timeline in place; only nodes whose segment changed are rewritten. */
+function renderTimeline(host, item) {
+  const segs = messageSegments(item);
+  const nodes = host._segNodes || (host._segNodes = []);
+  let i = 0;
+  for (; i < segs.length; i++) {
+    if (!nodes[i] || nodes[i].dataset.seg !== segs[i].id) break;
+  }
+  if (i < nodes.length) {
+    for (let j = i; j < nodes.length; j++) nodes[j].remove();
+    nodes.length = i;
+  }
+  for (; i < segs.length; i++) {
+    const node = buildSegmentNode(segs[i]);
+    nodes.push(node);
+    host.appendChild(node);
+  }
+  for (let j = 0; j < segs.length; j++) {
+    const seg = segs[j];
+    const node = nodes[j];
+    if (seg.rev != null && node._segRev === seg.rev) continue;
+    updateSegmentNode(node, seg);
+    node._segRev = seg.rev;
+  }
+}
+
+function renderMessage(item, existing) {
+  const el = existing || document.createElement('div');
+  el.className = `msg ${item.role}`;
+  el.dataset.id = item.id;
+  let timeline = el.querySelector('.timeline');
+  let role = el.querySelector('.role');
+  let atts = el.querySelector('.atts');
+  if (!role) {
+    role = document.createElement('div');
+    role.className = 'role';
+    el.insertBefore(role, el.firstChild);
+  }
+  if (!timeline) {
+    timeline = document.createElement('div');
+    timeline.className = 'timeline';
+    el.insertBefore(timeline, atts);
+  }
+  role.textContent = item.role;
+  renderTimeline(timeline, item);
+
+  if (item.attachments && item.attachments.length) {
+    if (!atts) {
+      atts = document.createElement('div');
+      atts.className = 'atts';
+      el.appendChild(atts);
+    }
+    // Rebuild only if count differs (attachments don't stream)
+    if (atts.childElementCount !== item.attachments.length) {
+      atts.replaceChildren();
+      for (const a of item.attachments) {
+        if (a.type === 'image' && a.dataUrl) {
+          const img = document.createElement('img');
+          img.src = a.dataUrl;
+          img.alt = a.name || 'image';
+          atts.appendChild(img);
+        } else {
+          const chip = document.createElement('div');
+          chip.className = 'att-file';
+          chip.textContent = a.name || 'file';
+          atts.appendChild(chip);
+        }
+      }
+    }
+  } else if (atts) {
+    atts.remove();
+  }
+  return el;
+}
+
+const vlist = new VirtualList($('messages'), {
+  estimateHeight: 88,
+  overscan: 10,
+  renderItem: renderMessage,
+  getKey: (m) => m.id,
+});
+
+function setMetrics(m) {
+  state.metrics = m;
+  const el = $('metrics');
+  if (!m) { el.textContent = ''; return; }
+  const parts = [];
+  if (m.prompt_n != null) parts.push(`prompt ${m.prompt_n}`);
+  if (m.predicted_n != null) parts.push(`out ${m.predicted_n}`);
+  if (m.prompt_per_second != null) parts.push(`prefill ${Number(m.prompt_per_second).toFixed(1)} t/s`);
+  if (m.predicted_per_second != null) parts.push(`decode ${Number(m.predicted_per_second).toFixed(1)} t/s`);
+  if (m.ttft_ms != null) parts.push(`TTFT ${Math.round(m.ttft_ms)} ms`);
+  if (m.answer_ms != null) parts.push(`answer @${Math.round(m.answer_ms)} ms`);
+  if (Array.isArray(m.toolTimings) && m.toolTimings.length) {
+    const total = m.toolTimings.reduce((s, t) => s + (t.ms || 0), 0);
+    parts.push(`tools ${m.toolTimings.length} · ${total}ms`);
+    for (const t of m.toolTimings.slice(0, 6)) parts.push(`${t.name} ${t.ms}ms`);
+  }
+  el.textContent = parts.join(' · ');
+}
+
+function updatePerfHud() {
+  const f = state.perf.frames;
+  const t = state.perf.tokenToPaint;
+  const med = (arr) => {
+    if (!arr.length) return null;
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const heap = performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(1) + 'MB' : 'n/a';
+  state.perf.lastHeap = performance.memory ? performance.memory.usedJSHeapSize : 0;
+  $('perf-hud').textContent = `frame med ${med(f)?.toFixed?.(1) ?? '—'}ms · tok · paint med ${med(t)?.toFixed?.(1) ?? '—'}ms · heap ${heap} · msgs ${state.messages.length}`;
+}
+
+let lastFrame = performance.now();
+function frameLoop(now) {
+  const dt = now - lastFrame;
+  lastFrame = now;
+  if (state.streaming || state.perf.captureFrames) {
+    state.perf.frames.push(dt);
+    if (dt > 18) state.perf.longFrames16++; // >~16.7ms with float slack vs 60Hz
+    if (dt > 33) state.perf.longFrames33++;
+    if (state.perf.frames.length > 8000) state.perf.frames.splice(0, state.perf.frames.length - 8000);
+  }
+  if (state.streaming || state.perf.captureFrames || state.messages.length > 1000) updatePerfHud();
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+
+function afterPaint(cb) {
+  // Double-rAF approximates post-paint; prefer requestPostAnimationFrame when present.
+  const rPAF = window.requestPostAnimationFrame;
+  if (typeof rPAF === 'function') {
+    rPAF(cb);
+    return;
+  }
+  requestAnimationFrame(() => requestAnimationFrame(cb));
+}
+
+function waitForPaints() {
+  // Single post-flush frame; double-afterPaint previously inflated end-to-end waits only.
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function recordTokenToPaint(arrivalMarkName) {
+  const seq = ++state.perf.markSeq;
+  const paintMark = `tok-paint-${seq}`;
+  afterPaint(() => {
+    try {
+      performance.mark(paintMark);
+      performance.measure(`tok-to-paint-${seq}`, arrivalMarkName, paintMark);
+      const entries = performance.getEntriesByName(`tok-to-paint-${seq}`);
+      const last = entries[entries.length - 1];
+      if (last) {
+        state.perf.tokenToPaint.push(last.duration);
+        if (state.perf.tokenToPaint.length > 8000) {
+          state.perf.tokenToPaint.splice(0, state.perf.tokenToPaint.length - 8000);
+        }
+      }
+      performance.clearMarks(arrivalMarkName);
+      performance.clearMarks(paintMark);
+      performance.clearMeasures(`tok-to-paint-${seq}`);
+    } catch (_) { /* */ }
+  });
+}
+
+function perfSnapshot() {
+  const heap = performance.memory
+    ? {
+        usedJSHeapSize: performance.memory.usedJSHeapSize,
+        totalJSHeapSize: performance.memory.totalJSHeapSize,
+        jsHeapSizeLimit: performance.memory.jsHeapSizeLimit,
+      }
+    : null;
+  return {
+    frames: state.perf.frames.slice(),
+    tokenToPaint: state.perf.tokenToPaint.slice(),
+    tokPaintParts: (state.perf.tokPaintParts || []).slice(),
+    longFrames16: state.perf.longFrames16,
+    longFrames33: state.perf.longFrames33,
+    messageCount: state.messages.length,
+    streaming: state.streaming,
+    heap,
+  };
+}
+
+function perfReset() {
+  state.perf.frames = [];
+  state.perf.tokenToPaint = [];
+  state.perf.tokPaintParts = [];
+  state.perf.longFrames16 = 0;
+  state.perf.longFrames33 = 0;
+  state.perf.markSeq = 0;
+  try {
+    performance.clearMarks();
+    performance.clearMeasures();
+  } catch (_) { /* */ }
+}
+
+async function streamFromResponse(res, asst, tSend) {
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let liveTimings = null;
+  let firstTokenAt = null;
+  let pending = []; // ordered stream chunks: { kind: 'reasoning' | 'text' | 'compaction', text }
+  let thinkRouter = null; // ThinkSplitter for tag/mid-token heal
+  let rafPending = false;
+  let metricsDirty = false;
+  let flushWaiters = [];
+  let firstArrivalInFrame = null;
+  let firstAnswerAt = null;
+
+  const recordTokPaint = (arrivalTs, queueMs, writeMs) => {
+    if (arrivalTs == null) return;
+    const total = performance.now() - arrivalTs;
+    state.perf.tokenToPaint.push(total);
+    if (state.perf.tokenToPaint.length > 8000) {
+      state.perf.tokenToPaint.splice(0, state.perf.tokenToPaint.length - 8000);
+    }
+    if (!state.perf.tokPaintParts) state.perf.tokPaintParts = [];
+    state.perf.tokPaintParts.push({ total, queue: queueMs, write: writeMs });
+    if (state.perf.tokPaintParts.length > 8000) {
+      state.perf.tokPaintParts.splice(0, state.perf.tokPaintParts.length - 8000);
+    }
+  };
+
+  const flushDom = (arrivalTs) => {    rafPending = false;
+    const queued = arrivalTs != null ? performance.now() - arrivalTs : 0;
+    if (!pending.length) {
+      firstArrivalInFrame = null;
+      const ws = flushWaiters.splice(0);
+      ws.forEach((fn) => fn());
+      return;
+    }
+    const tWrite0 = performance.now();
+    for (const chunk of pending) {
+      if (chunk.kind === 'reasoning') appendThinking(asst, chunk.text);
+      else if (chunk.kind === 'text') appendText(asst, chunk.text);
+      else appendCompaction(asst, chunk.ev);
+    }
+    pending = [];
+    vlist.updateItem(asst);
+    if (vlist._nearBottom()) vlist.scrollToBottom();
+    const writeMs = performance.now() - tWrite0;
+    // Measure chunk→paint without an extra double-rAF (that was ~2 frames of bench overhead).
+    // Prefer post-paint callback of THIS frame; else record immediately after DOM write in the flush rAF.
+    const done = () => {
+      recordTokPaint(arrivalTs, queued, writeMs);
+      firstArrivalInFrame = null;
+      const ws = flushWaiters.splice(0);
+      ws.forEach((fn) => fn());
+    };
+    const rPAF = window.requestPostAnimationFrame;
+    if (typeof rPAF === 'function') rPAF(done);
+    else done();
+    if (metricsDirty && liveTimings) {
+      metricsDirty = false;
+      setMetrics({
+        ...liveTimings,
+        ttft_ms: firstTokenAt ? firstTokenAt - tSend : null,
+        answer_ms: firstAnswerAt ? firstAnswerAt - tSend : null,
+      });
+    }
+  };
+
+  const scheduleFlush = () => {
+    if (rafPending) return;
+    rafPending = true;
+    const arrivalTs = firstArrivalInFrame;
+    requestAnimationFrame(() => flushDom(arrivalTs));
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const arrival = performance.now();
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n');
+    buffer = parts.pop() || '';
+    let gotDelta = false;
+    for (const line of parts) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith(':')) continue;
+      if (!trimmed.startsWith('data:')) continue;
+      const data = trimmed.slice(5).trim();
+      if (data === '[DONE]') continue;
+      let json;
+      try { json = JSON.parse(data); } catch { continue; }
+      if (json.type === 'compaction') {
+        pending.push({ kind: 'compaction', ev: json });
+        gotDelta = true;
+        if (firstArrivalInFrame == null) firstArrivalInFrame = arrival;
+        scheduleFlush();
+        continue;
+      }
+      if (json.timings) {
+        liveTimings = json.timings;
+        metricsDirty = true;
+      }
+      const d = json.choices?.[0]?.delta;
+      if (!thinkRouter) thinkRouter = makeThinkRouter();
+      const reasoningDelta = d?.reasoning_content
+        ?? json.choices?.[0]?.reasoning_content
+        ?? '';
+      const delta = d?.content
+        ?? json.choices?.[0]?.text
+        ?? '';
+      const routed = routeThinkParts(thinkRouter, reasoningDelta, delta);
+      for (const part of routed) {
+        if (part.kind === 'reasoning') {
+          if (firstTokenAt == null) {
+            // TTFT is the first token of any kind; thinking counts as a token
+            firstTokenAt = performance.now();
+            setMetrics({ ...(liveTimings || {}), ttft_ms: firstTokenAt - tSend });
+          }
+          pending.push({ kind: 'reasoning', text: part.text });
+          gotDelta = true;
+        } else if (part.text) {
+          gotDelta = true;
+          if (firstAnswerAt == null) firstAnswerAt = performance.now();
+          if (firstTokenAt == null) {
+            firstTokenAt = performance.now();
+            setMetrics({
+              ...(liveTimings || {}),
+              ttft_ms: firstTokenAt - tSend,
+            });
+          }
+          pending.push({ kind: 'text', text: part.text });
+        }
+      }
+    }
+    if (gotDelta) {
+      if (firstArrivalInFrame == null) firstArrivalInFrame = arrival;
+      scheduleFlush();
+    }
+  }
+  if (thinkRouter) {
+    for (const part of thinkRouter.flush()) {
+      if (part.kind === 'reasoning') pending.push({ kind: 'reasoning', text: part.text });
+      else if (part.text) pending.push({ kind: 'text', text: part.text });
+    }
+  }
+  if (pending.length || rafPending) {
+    await new Promise((resolve) => {
+      flushWaiters.push(resolve);
+      scheduleFlush();
+      // safety: if flush already completed synchronously somehow
+      if (!rafPending && !pending.length) resolve();
+    });
+  }
+  endThinking(asst);
+  vlist.updateItem(asst);
+  asst.timings = liveTimings;
+  if (liveTimings) {
+    setMetrics({
+      ...liveTimings,
+      ttft_ms: firstTokenAt ? firstTokenAt - tSend : null,
+      answer_ms: firstAnswerAt ? firstAnswerAt - tSend : null,
+    });
+  }
+}
+
+window.__BENCH = {
+  reset: perfReset,
+  snapshot: perfSnapshot,
+  setCaptureFrames(on) {
+    state.perf.captureFrames = Boolean(on);
+  },
+  getState: () => ({
+    activeId: state.activeId,
+    messageCount: state.messages.length,
+    streaming: state.streaming,
+  }),
+  async newChat() {
+    await newChat();
+    return state.activeId;
+  },
+  async loadChat(id) {
+    await selectChat(id);
+  },
+  async seedHugeChat(n = 5000) {
+    if (!state.activeId) await newChat();
+    const messages = [];
+    for (let i = 0; i < n; i++) {
+      messages.push({
+        id: `huge-${i}`,
+        role: i % 2 ? 'assistant' : 'user',
+        content: `Message ${i}: ` + ('lorem ipsum dolor sit amet. '.repeat(8)),
+        createdAt: Date.now() - (n - i) * 1000,
+      });
+    }
+    const chat = {
+      id: state.activeId,
+      title: `bench-huge-${n}`,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages,
+    };
+    await api('/api/chats/' + state.activeId, { method: 'PUT', body: JSON.stringify(chat) });
+    state.messages = messages;
+    $('chat-title').textContent = chat.title;
+    vlist.setItems(state.messages, { stickToBottom: false });
+    $('messages').scrollTop = 0;
+    updatePerfHud();
+    return { id: state.activeId, n: messages.length };
+  },
+  async scrollTopToBottom({ steps = 40, settleMs = 16 } = {}) {
+    const el = $('messages');
+    perfReset();
+    state.perf.captureFrames = true;
+    el.scrollTop = 0;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    for (let s = 0; s <= steps; s++) {
+      el.scrollTop = (max * s) / steps;
+      // allow virtual list rAF render + a frame sample
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+    el.scrollTop = max;
+    await new Promise((r) => setTimeout(r, 50));
+    state.perf.captureFrames = false;
+    return perfSnapshot();
+  },
+  async runSyntheticStream(opts = {}) {
+    if (!state.activeId) await newChat();
+    const nTokens = opts.nTokens || 256;
+    const userMsg = {
+      id: uid(),
+      role: 'user',
+      content: `[bench synthetic ${nTokens} tokens]`,
+      createdAt: Date.now(),
+    };
+    state.messages.push(userMsg);
+    vlist.updateItem(userMsg);
+    vlist.scrollToBottom();
+    const asst = {
+      id: uid(),
+      role: 'assistant',
+      content: '',
+      createdAt: Date.now(),
+      timings: null,
+    };
+    state.messages.push(asst);
+    vlist.updateItem(asst);
+    perfReset();
+    state.streaming = true;
+    state.perf.captureFrames = true;
+    const tSend = performance.now();
+    try {
+      const res = await fetch('/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: userMsg.content }],
+          stream: true,
+          max_tokens: nTokens,
+          synthetic: {
+            nTokens,
+            delayMs: opts.delayMs || 0,
+            token: opts.token || 'x',
+            batch: opts.batch || 1,
+          },
+        }),
+      });
+      await streamFromResponse(res, asst, tSend);
+    } finally {
+      state.streaming = false;
+      state.perf.captureFrames = false;
+      updatePerfHud();
+    }
+    await waitForPaints();
+    return { ...perfSnapshot(), contentLen: asst.content.length };
+  },
+  async seedManyChats(n = 5000) {
+    await api('/api/bench/seed-chats', { method: 'POST', body: JSON.stringify({ n, prefix: 'Bench chat' }) });
+    state.showAllRecents = true;
+    await refreshChats();
+    return { n: state.chats.length };
+  },
+  async forceRemountChatList() {
+    state.showAllRecents = true;
+    state.chatListVirtual = null;
+    const el = $('chat-list');
+    if (el) el.replaceChildren();
+    await refreshChats();
+    ensureChatListVirtual();
+    return { n: state.chats.length };
+  },
+  /** Tear down VL and measure first setItems+render inside the frame window (cold hitch). */
+  async measureColdChatList() {
+    state.showAllRecents = true;
+    const el = $('chat-list');
+    state.chatListVirtual = null;
+    if (el) el.replaceChildren();
+    // Rebuild chat data without mounting VL yet: mimic refreshChats slice path
+    const data = await api('/api/chats' + (state.showAllRecents ? '?all=1' : '?limit=80&empty=0'));
+    state.chats = data.chats;
+    const pinned = state.chats.filter((c) => c.pinned);
+    renderPinned(pinned);
+    const recents = state.chats.filter((c) => !c.pinned);
+    const slice = recents; // all recents (showAll)
+    $('btn-view-all').textContent = 'Show less';
+    $('btn-view-all').style.display = '';
+    // Fresh VL shell, empty items
+    const vl = ensureChatListVirtual();
+    vl.renderSamples = [];
+    vl.heights.clear();
+    vl.nodes.clear();
+    vl._visible = [];
+    vl._visibleSet = new Set();
+    if (vl._prefix) {
+      vl._prefix = [0];
+      vl._prefixDirty = true;
+    }
+    perfReset();
+    state.perf.captureFrames = true;
+    const wall0 = performance.now();
+    vl.setItems(slice, { stickToBottom: false });
+    // Sync first paint (bypass rAF coalesce) so hitch lands in this window
+    if (typeof vl.renderNow === 'function') vl.renderNow();
+    else {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }
+    // One more frame to catch layout/paint
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const wallMs = performance.now() - wall0;
+    state.perf.captureFrames = false;
+    const snap = perfSnapshot();
+    snap.renderMs = vl.renderSamples.slice();
+    snap.lastRenderMs = vl.lastRenderMs;
+    snap.wallMs = wallMs;
+    snap.n = slice.length;
+    return snap;
+  },
+  async scrollChatList({ steps = 40, settleMs = 12, warmUp = true } = {}) {
+    const el = $('chat-list');
+    const vl = state.chatListVirtual;
+    if (vl) vl.renderSamples = [];
+    // Warm layout/fonts/prefix before capturing so the first cold hitch is not the measured max
+    if (warmUp) {
+      el.scrollTop = 0;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const maxW = Math.max(0, el.scrollHeight - el.clientHeight);
+      for (const f of [0.25, 0.5, 0.75, 1, 0]) {
+        el.scrollTop = maxW * f;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
+      if (vl) vl.renderSamples = [];
+    }
+    perfReset();
+    state.perf.captureFrames = true;
+    el.scrollTop = 0;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    for (let s = 0; s <= steps; s++) {
+      el.scrollTop = (max * s) / steps;
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+    state.perf.captureFrames = false;
+    const snap = perfSnapshot();
+    snap.renderMs = vl ? vl.renderSamples.slice() : [];
+    snap.lastRenderMs = vl ? vl.lastRenderMs : null;
+    return snap;
+  },
+  async runRealStream(prompt, maxTokens = 64) {
+    if (!state.activeId) await newChat();
+    $('input').value = prompt || 'Say hi in one short sentence.';
+    // Use normal send path but with max_tokens via settings temporarily is hard;
+    // drive fetch directly like synthetic but without synthetic flag.
+    const userMsg = {
+      id: uid(),
+      role: 'user',
+      content: prompt || 'Say hi in one short sentence.',
+      createdAt: Date.now(),
+    };
+    state.messages.push(userMsg);
+    vlist.updateItem(userMsg);
+    const asst = { id: uid(), role: 'assistant', content: '', createdAt: Date.now(), timings: null };
+    state.messages.push(asst);
+    vlist.updateItem(asst);
+    perfReset();
+    state.streaming = true;
+    state.perf.captureFrames = true;
+    const tSend = performance.now();
+    try {
+      const res = await fetch('/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: userMsg.content }],
+          stream: true,
+          max_tokens: maxTokens,
+          temperature: 0,
+        }),
+      });
+      await streamFromResponse(res, asst, tSend);
+    } finally {
+      state.streaming = false;
+      state.perf.captureFrames = false;
+      updatePerfHud();
+    }
+    await waitForPaints();
+    return { ...perfSnapshot(), contentLen: asst.content.length, contentPreview: asst.content.slice(0, 120) };
+  },
+};
+
+
+const BUBBLE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v6A2.5 2.5 0 0 1 16.5 15H10l-4 3.5V6.5z"/></svg>';
+
+function makeChatRow(c, { pinnedSection }) {
+  const row = document.createElement('div');
+  row.className = 'chat-row' + (c.id === state.activeId ? ' active' : '') + (state.selectedChatIds.has(c.id) ? ' selected' : '');
+  row.dataset.id = c.id;
+  if (state.selectMode) {
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'chat-check';
+    cb.checked = state.selectedChatIds.has(c.id);
+    cb.tabIndex = -1;
+    cb.onclick = (e) => e.stopPropagation();
+    cb.onchange = (e) => {
+      e.stopPropagation();
+      toggleChatSelected(c.id, { shift: false, force: cb.checked });
+    };
+    row.appendChild(cb);
+  } else if (pinnedSection) {
+    const ico = document.createElement('span');
+    ico.className = 'bubble';
+    ico.innerHTML = BUBBLE_SVG;
+    row.appendChild(ico);
+  }
+  const title = document.createElement('span');
+  title.className = 'title';
+  title.textContent = c.title || 'New chat';
+  title.title = c.title || '';
+  row.appendChild(title);
+  const actions = document.createElement('div');
+  actions.className = 'row-actions';
+  const pin = document.createElement('button');
+  pin.type = 'button';
+  pin.className = 'pin-btn';
+  pin.title = c.pinned ? 'Unpin' : 'Pin';
+  pin.textContent = c.pinned ? 'Unpin' : 'Pin';
+  pin.onclick = async (e) => {
+    e.stopPropagation();
+    await api('/api/chats/pin', { method: 'POST', body: JSON.stringify({ id: c.id, pinned: !c.pinned }) });
+    await refreshChats();
+  };
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'del-btn';
+  del.title = 'Delete';
+  del.textContent = 'Delete';
+  del.onclick = async (e) => {
+    e.stopPropagation();
+    if (!confirm('Delete this chat?')) return;
+    await deleteChats([c.id]);
+  };
+  actions.appendChild(pin);
+  actions.appendChild(del);
+  row.appendChild(actions);
+  row.onclick = (e) => {
+    if (state.selectMode) {
+      toggleChatSelected(c.id, { shift: e.shiftKey });
+      return;
+    }
+    selectChat(c.id);
+  };
+  row.oncontextmenu = async (e) => {
+    e.preventDefault();
+    if (state.selectMode) return;
+    await api('/api/chats/pin', { method: 'POST', body: JSON.stringify({ id: c.id, pinned: !c.pinned }) });
+    await refreshChats();
+  };
+  return row;
+}
+
+function toggleChatSelected(id, { shift = false, force = null } = {}) {
+  const set = state.selectedChatIds;
+  if (shift && state.lastSelectedChatId) {
+    const order = visibleChatOrder();
+    const a = order.indexOf(state.lastSelectedChatId);
+    const b = order.indexOf(id);
+    if (a >= 0 && b >= 0) {
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      for (let i = lo; i <= hi; i++) set.add(order[i]);
+    } else {
+      set.add(id);
+    }
+  } else if (force == null) {
+    if (set.has(id)) set.delete(id); else set.add(id);
+  } else if (force) set.add(id);
+  else set.delete(id);
+  state.lastSelectedChatId = id;
+  updateSelectToolbar();
+  refreshChats();
+}
+
+function visibleChatOrder() {
+  const pinned = (state.chats || []).filter((c) => c.pinned).map((c) => c.id);
+  const recents = (state.chats || []).filter((c) => !c.pinned).map((c) => c.id);
+  return pinned.concat(recents);
+}
+
+function updateSelectToolbar() {
+  const bar = $('select-toolbar');
+  if (!bar) return;
+  bar.classList.toggle('hidden', !state.selectMode);
+  const n = state.selectedChatIds.size;
+  const label = $('select-count');
+  if (label) label.textContent = n ? n + ' selected' : 'Select chats';
+  const del = $('btn-bulk-delete');
+  if (del) del.disabled = n === 0;
+}
+
+async function deleteChats(ids) {
+  if (!ids || !ids.length) return;
+  await api('/api/chats/delete', { method: 'POST', body: JSON.stringify({ ids }) });
+  for (const id of ids) state.selectedChatIds.delete(id);
+  if (ids.includes(state.activeId)) {
+    state.activeId = null;
+    state.messages = [];
+    state.draftChat = null;
+    $('chat-title').textContent = 'LocalAI';
+    vlist.setItems([]);
+  }
+  await refreshChats();
+  updateSelectToolbar();
+}
+
+function setSelectMode(on) {
+  state.selectMode = !!on;
+  if (!state.selectMode) state.selectedChatIds.clear();
+  $('btn-select-chats')?.classList.toggle('active', state.selectMode);
+  updateSelectToolbar();
+  refreshChats();
+}
+
+function startOfDay(ts) {
+  const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime();
+}
+function groupRecents(recents) {
+  const now = Date.now();
+  const today = startOfDay(now);
+  const yesterday = today - 86400000;
+  const week = today - 7 * 86400000;
+  const groups = [
+    { key: 'today', label: 'Today', items: [] },
+    { key: 'yesterday', label: 'Yesterday', items: [] },
+    { key: 'week', label: 'Previous 7 days', items: [] },
+    { key: 'older', label: 'Older', items: [] },
+  ];
+  for (const c of recents) {
+    const u = c.updatedAt || c.createdAt || 0;
+    if (u >= today) groups[0].items.push(c);
+    else if (u >= yesterday) groups[1].items.push(c);
+    else if (u >= week) groups[2].items.push(c);
+    else groups[3].items.push(c);
+  }
+  return groups.filter((g) => g.items.length);
+}
+
+function updateEmptyState() {
+  const empty = $('empty-state');
+  const msgs = $('messages');
+  if (!empty) return;
+  const hasMsgs = Array.isArray(state.messages) && state.messages.length > 0;
+  const noChat = !state.activeId;
+  const show = (noChat || !hasMsgs) && !state.streaming;
+  empty.classList.toggle('hidden', !show);
+  empty.classList.toggle('visible', show);
+  empty.setAttribute('aria-hidden', show ? 'false' : 'true');
+  empty.style.display = show ? 'flex' : 'none';
+  empty.hidden = !show;
+  if (msgs) {
+    msgs.classList.toggle('hidden', show);
+    msgs.style.display = show ? 'none' : '';
+  }
+  document.body.classList.toggle('chat-empty', show);
+}
+
+
+function renderPinned(pinned) {
+  const box = $('pinned-list');
+  const section = $('pinned-section');
+  if (!box) return;
+  const items = pinned || [];
+  // Hide empty Pinned section entirely (review: pick hide vs muted — hide)
+  if (section) {
+    if (!items.length) {
+      section.hidden = true;
+      section.style.display = 'none';
+      section.classList.add('is-empty');
+    } else {
+      section.hidden = false;
+      section.style.display = '';
+      section.classList.remove('is-empty');
+    }
+  }
+  if (!state.pinnedOpen) { box.replaceChildren(); return; }
+  box.replaceChildren();
+  if (!items.length) return;
+  for (const c of items) box.appendChild(makeChatRow(c, { pinnedSection: true }));
+}
+
+function ensureChatListVirtual() {
+  const el = $('chat-list');
+  if (state.chatListVirtual) return state.chatListVirtual;
+  el.replaceChildren();
+  state.chatListVirtual = new VirtualList(el, {
+    estimateHeight: 34,
+    overscan: 12,
+    getKey: (c) => c.id,
+    renderItem: (c, existing) => {
+      if (existing && existing.dataset.id === c.id) {
+        existing.classList.toggle('active', c.id === state.activeId);
+        existing.classList.toggle('selected', state.selectedChatIds.has(c.id));
+        const t = existing.querySelector('.title');
+        if (t && t.textContent !== (c.title || 'New chat')) t.textContent = c.title || 'New chat';
+        return existing;
+      }
+      return makeChatRow(c, { pinnedSection: false });
+    },
+  });
+  return state.chatListVirtual;
+}
+async function refreshChats() {
+  const data = await api('/api/chats' + (state.showAllRecents ? '?all=1' : '?limit=80&empty=0'));
+  state.chats = data.chats;
+  const pinned = state.chats.filter((c) => c.pinned);
+  let recents = state.chats.filter((c) => !c.pinned);
+  renderPinned(pinned);
+  const listEl = $('chat-list');
+  if (!state.recentsOpen) {
+    listEl.replaceChildren();
+    state.chatListVirtual = null;
+  } else {
+    const limit = state.showAllRecents ? recents.length : Math.min(30, recents.length);
+    const slice = recents.slice(0, limit);
+    // For large lists use virtual list; for small, plain DOM is fine
+    if (slice.length > 80) {
+      const vl = ensureChatListVirtual();
+      vl.setItems(slice, { stickToBottom: false });
+    } else {
+      state.chatListVirtual = null;
+      listEl.replaceChildren();
+      const groups = groupRecents(slice);
+      for (const g of groups) {
+        const lab = document.createElement('div');
+        lab.className = 'recents-group-label';
+        lab.textContent = g.label;
+        listEl.appendChild(lab);
+        const wrap = document.createElement('div');
+        wrap.className = 'recents-group';
+        for (const c of g.items) wrap.appendChild(makeChatRow(c, { pinnedSection: false }));
+        listEl.appendChild(wrap);
+      }
+    }
+  }
+  updateEmptyState();
+  $('btn-view-all').textContent = state.showAllRecents ? 'Show less' : 'View all';
+  $('btn-view-all').style.display = recents.length > 30 || state.showAllRecents ? '' : (recents.length ? '' : 'none');
+}
+
+async function runSearch(q) {
+  const box = $('search-results');
+  if (!q.trim()) { box.replaceChildren(); return; }
+  const data = await api('/api/chats/search?q=' + encodeURIComponent(q));
+  box.replaceChildren();
+  for (const h of data.hits || []) {
+    const div = document.createElement('div');
+    div.className = 'search-hit';
+    div.innerHTML = '';
+    const t = document.createElement('div');
+    t.textContent = h.title;
+    div.appendChild(t);
+    if (h.snippet && h.snippet !== h.title) {
+      const s = document.createElement('span');
+      s.className = 'snip';
+      s.textContent = h.snippet;
+      div.appendChild(s);
+    }
+    div.onclick = () => { selectChat(h.id); $('search-panel').classList.add('hidden'); state.searchOpen = false; };
+    box.appendChild(div);
+  }
+}
+
+function markActiveChat(id) {
+  state.activeId = id;
+  document.querySelectorAll('.chat-row.active').forEach((el) => el.classList.remove('active'));
+  try {
+    document.querySelectorAll('.chat-row[data-id="' + CSS.escape(id) + '"]').forEach((el) => el.classList.add('active'));
+  } catch {
+    document.querySelectorAll('.chat-row').forEach((el) => {
+      if (el.dataset.id === id) el.classList.add('active');
+    });
+  }
+  if (state.chatListVirtual && state.chatListVirtual._scheduleRender) state.chatListVirtual._scheduleRender();
+}
+
+async function selectChat(id) {
+  markActiveChat(id);
+  const t0 = performance.now();
+  const chat = await api('/api/chats/' + id);
+  state.messages = chat.messages || [];
+  state.draftChat = null;
+  $('chat-title').textContent = chat.title || 'Chat';
+  vlist.setItems(state.messages, { stickToBottom: true });
+  updateEmptyState();
+  // Do not re-list all chats on every switch — that was the multi-second hitch.
+  updatePerfHud();
+  if (window.__BENCH) window.__BENCH._lastSelectMs = performance.now() - t0;
+}
+
+async function newChat() {
+  // Draft only — do not persist empty chats. First user message calls ensureDurable.
+  const now = Date.now();
+  const chat = {
+    id: uid(),
+    title: 'New chat',
+    createdAt: now,
+    updatedAt: now,
+    pinned: false,
+    messages: [],
+    _draft: true,
+  };
+  state.draftChat = chat;
+  markActiveChat(chat.id);
+  state.messages = [];
+  $('chat-title').textContent = 'New chat';
+  vlist.setItems(state.messages, { stickToBottom: true });
+  setSendEnabled(!!state.modelReady);
+  updateEmptyState();
+  updatePerfHud();
+  const inputEl = $('input');
+  if (inputEl) {
+    // Fresh/empty chat: focus composer immediately (after layout).
+    requestAnimationFrame(() => inputEl.focus());
+  }
+}
+
+/** Strips render-only bookkeeping so stored chats only carry durable fields. */
+function persistableMessage(msg) {
+  const { _segRev, answerFrom, ...rest } = msg;
+  if (!Array.isArray(rest.segments)) return rest;
+  return {
+    ...rest,
+    segments: rest.segments.map(({ rev, startedAt, ...seg }) => (seg.kind === 'thinking' ? { ...seg, live: false } : seg)),
+  };
+}
+
+async function persistMessage(msg) {
+  if (!state.activeId) return;
+  const payloadMsg = persistableMessage(msg);
+  if (state.draftChat && state.draftChat.id === state.activeId) {
+    const saved = await api('/api/chats/ensure', {
+      method: 'POST',
+      body: JSON.stringify({ chat: { ...state.draftChat, _draft: undefined } }),
+    });
+    state.draftChat = null;
+    state.activeId = saved.id;
+    // Insert into local list without full reload
+    const meta = {
+      id: saved.id,
+      title: saved.title || 'New chat',
+      updatedAt: saved.updatedAt,
+      createdAt: saved.createdAt,
+      messageCount: (saved.messages || []).length,
+      pinned: false,
+    };
+    state.chats = [meta, ...(state.chats || []).filter((c) => c.id !== meta.id)];
+    await refreshChats();
+  }
+  await api('/api/chats/message', {
+    method: 'POST',
+    body: JSON.stringify({ chatId: state.activeId, message: payloadMsg }),
+  });
+}
+
+function fileToAttachment(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = reject;
+    if (file.type.startsWith('image/')) {
+      reader.onload = () => resolve({ type: 'image', name: file.name, mime: file.type, dataUrl: reader.result });
+      reader.readAsDataURL(file);
+    } else {
+      reader.onload = () => resolve({ type: 'text', name: file.name, mime: file.type || 'text/plain', text: reader.result });
+      reader.readAsText(file);
+    }
+  });
+}
+
+function namedClipboardImage(file, index) {
+  if (file.name) return file;
+  const subtype = (file.type.split('/')[1] || 'png').split(';')[0];
+  const ext = subtype === 'jpeg' ? 'jpg' : (subtype || 'png');
+  return new File([file], `pasted-image-${index + 1}.${ext}`, { type: file.type || 'image/png' });
+}
+
+function clipboardImageFiles(data) {
+  if (!data) return [];
+  const files = [];
+  const seen = new Set();
+  const add = (file) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    const key = `${file.name}|${file.size}|${file.lastModified}|${file.type}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    files.push(file);
+  };
+  if (data.items) {
+    for (const item of data.items) {
+      if (item.kind === 'file') add(item.getAsFile());
+    }
+  }
+  if (data.files) {
+    for (const file of data.files) add(file);
+  }
+  return files;
+}
+
+async function addAttachmentFiles(files) {
+  for (const file of files) {
+    if (!file) continue;
+    state.attachments.push(await fileToAttachment(file));
+  }
+  renderAttachPreview();
+}
+
+function renderAttachPreview() {
+  const box = $('attach-preview');
+  box.replaceChildren();
+  state.attachments.forEach((a, i) => {
+    const chip = document.createElement('div');
+    chip.className = 'chip';
+    if (a.type === 'image') {
+      const img = document.createElement('img');
+      img.src = a.dataUrl;
+      chip.appendChild(img);
+    }
+    const span = document.createElement('span');
+    span.textContent = a.name;
+    chip.appendChild(span);
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.textContent = '×';
+    x.className = 'ghost';
+    x.onclick = () => { state.attachments.splice(i, 1); renderAttachPreview(); };
+    chip.appendChild(x);
+    box.appendChild(chip);
+  });
+}
+
+function buildUserContent(text, attachments) {
+  const images = attachments.filter((a) => a.type === 'image');
+  const texts = attachments.filter((a) => a.type === 'text');
+  let prompt = text || '';
+  for (const t of texts) {
+    prompt += `\n\n[Attached file: ${t.name}]\n\`\`\`\n${t.text}\n\`\`\`\n`;
+  }
+  if (!images.length) return prompt;
+  // OpenAI vision content parts
+  const parts = [];
+  if (prompt) parts.push({ type: 'text', text: prompt });
+  for (const img of images) {
+    parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+  }
+  return parts;
+}
+
+
+async function streamAgent(apiMessages, asst, tSend, signal) {
+  const res = await fetch('/api/v1/agent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify({ messages: apiMessages, thinking_level: state.thinkingLevel }),
+    signal,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let firstTokenAt = null;
+  let firstAnswerAt = null;
+  let pending = []; // ordered stream chunks: { kind: 'reasoning' | 'text', text, iteration }
+  let rafPending = false;
+  let flushWaiters = [];
+
+  const flushDom = () => {
+    rafPending = false;
+    if (!pending.length) {
+      const ws = flushWaiters.splice(0);
+      ws.forEach((fn) => fn());
+      return;
+    }
+    for (const chunk of pending) {
+      if (chunk.kind === 'reasoning') appendThinking(asst, chunk.text, chunk.iteration);
+      else appendText(asst, chunk.text);
+    }
+    pending = [];
+    vlist.updateItem(asst);
+    if (vlist._nearBottom()) vlist.scrollToBottom();
+    const ws = flushWaiters.splice(0);
+    ws.forEach((fn) => fn());
+  };
+
+  const scheduleFlush = () => {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(flushDom);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n');
+    buffer = parts.pop() || '';
+    for (const line of parts) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      let ev;
+      try { ev = JSON.parse(trimmed.slice(5).trim()); } catch { continue; }
+      if (ev.type === 'tool_call' || ev.type === 'tool_result' || ev.type === 'tool_confirm') {
+        flushDom();
+        endThinking(asst);
+        upsertToolSegment(asst, ev);
+        vlist.updateItem(asst);
+        if (ev.type === 'tool_confirm') showToolConfirm(ev);
+      } else if (ev.type === 'compaction') {
+        flushDom();
+        appendCompaction(asst, ev);
+        vlist.updateItem(asst);
+      } else if (ev.type === 'text_replace') {
+        // The model wrote a tool call as prose; the harness parsed it into a real call.
+        // Flush what already streamed, then drop just that answer text so only the tool
+        // block remains (thinking traces are untouched).
+        flushDom();
+        replaceStreamedText(asst, ev.content || '');
+        vlist.updateItem(asst);
+      } else if (ev.type === 'turn_reset') {
+        // The text streamed so far is the preamble for the tool calls that follow; it
+        // stays in place so the turn reads in the order it happened, but the answer is
+        // whatever comes after the last tool round.
+        flushDom();
+        endThinking(asst);
+        asst.answerFrom = ensureSegments(asst).length;
+        asst.content = '';
+        firstAnswerAt = null;
+        vlist.updateItem(asst);
+      } else if (ev.type === 'delta') {
+        if (firstTokenAt == null) {
+          // TTFT: first model token of any kind (answer text counts when there is no thinking)
+          firstTokenAt = performance.now();
+          setMetrics({ ...(state.metrics || {}), ttft_ms: firstTokenAt - tSend });
+        }
+        if (firstAnswerAt == null) firstAnswerAt = performance.now();
+        pending.push({ kind: 'text', text: ev.content || '' });
+        scheduleFlush();
+      } else if (ev.type === 'reasoning_delta') {
+        if (firstTokenAt == null) {
+          // TTFT is the first token of any kind; thinking counts as a token
+          firstTokenAt = performance.now();
+          setMetrics({ ttft_ms: firstTokenAt - tSend });
+        }
+        pending.push({ kind: 'reasoning', text: ev.content || '', iteration: ev.iteration });
+        scheduleFlush();
+      } else if (ev.type === 'reasoning') {
+        // Full trace for this iteration; only used when the deltas did not stream for it
+        flushDom();
+        if (!thinkingSegmentFor(asst, ev.iteration)) {
+          const seg = {
+            id: uid(),
+            kind: 'thinking',
+            text: ev.content || '',
+            ms: null,
+            live: false,
+            iteration: ev.iteration,
+          };
+          ensureSegments(asst).push(touchSegment(asst, seg));
+          vlist.updateItem(asst);
+        }
+      } else if (ev.type === 'timings') {
+        // Live decode telemetry while tokens stream (throttled server-side). Values are
+        // llama.cpp measured rates for the current generation — not wall time across tools.
+        if (ev.timings) {
+          asst.timings = ev.timings;
+          setMetrics({
+            ...ev.timings,
+            ttft_ms: firstTokenAt != null ? firstTokenAt - tSend : null,
+            answer_ms: firstAnswerAt ? firstAnswerAt - tSend : null,
+          });
+        }
+      } else if (ev.type === 'final') {
+        // Deltas already streamed the text; reconcile only if the server's copy differs
+        flushDom();
+        endThinking(asst);
+        const idx = answerTextIndex(asst);
+        if (ev.content && idx >= 0 && ev.content !== asst.segments[idx].text) {
+          asst.segments[idx].text = ev.content;
+          asst.content = answerText(asst);
+          touchSegment(asst, asst.segments[idx]);
+        }
+        if (ev.content && idx < 0) appendText(asst, ev.content);
+        if (firstTokenAt == null && (ev.content || (ev.timings && ev.timings.predicted_n))) {
+          firstTokenAt = performance.now();
+        }
+        if (ev.timings) {
+          asst.timings = ev.timings;
+          setMetrics({
+            ...ev.timings,
+            ttft_ms: firstTokenAt != null ? firstTokenAt - tSend : null,
+            answer_ms: firstAnswerAt ? firstAnswerAt - tSend : null,
+            toolTimings: ev.toolTimings,
+          });
+        } else if (ev.toolTimings) {
+          // Timings unavailable (simulate / upstream omit) — still record tool ms; never invent tok/s.
+          setMetrics({
+            ...(state.metrics || {}),
+            ttft_ms: firstTokenAt != null ? firstTokenAt - tSend : null,
+            answer_ms: firstAnswerAt ? firstAnswerAt - tSend : null,
+            toolTimings: ev.toolTimings,
+          });
+        }
+        vlist.updateItem(asst);
+      } else if (ev.type === 'interrupted') {
+        flushDom();
+        endThinking(asst);
+        vlist.updateItem(asst);
+      } else if (ev.type === 'error') {
+        appendText(asst, `\n\n[agent error] ${typeof ev.error === 'string' ? ev.error : JSON.stringify(ev.error)}`);
+        vlist.updateItem(asst);
+      }
+    }
+  }
+  if (pending.length || rafPending) {
+    await new Promise((resolve) => {
+      flushWaiters.push(resolve);
+      scheduleFlush();
+      if (!rafPending && !pending.length) resolve();
+    });
+  }
+  endThinking(asst);
+  vlist.updateItem(asst);
+}
+
+function showToolConfirm(ev) {
+  // Inject a confirm strip into the live tool block via DOM query
+  const host = document.querySelector(`.tool-block[data-id="${ev.id}"] .tool-confirm`);
+  // Will be created on next render; also expose global pending
+  state.pendingConfirm = ev;
+  // Non-blocking poll: create overlay buttons near composer
+  let bar = document.getElementById('tool-confirm-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'tool-confirm-bar';
+    bar.className = 'tool-confirm';
+    bar.style.cssText = 'position:sticky;bottom:0;background:var(--panel);border-top:1px solid var(--border);padding:8px 12px;z-index:20;';
+    $('composer').prepend(bar);
+  }
+  bar.innerHTML = '';
+  const label = document.createElement('div');
+  label.textContent = `Allow risky tool "${ev.name}"?`;
+  bar.appendChild(label);
+  const mk = (text, body) => {
+    const b = document.createElement('button');
+    b.textContent = text;
+    b.className = 'ghost';
+    b.onclick = async () => {
+      await api('/api/mcp/confirm', { method: 'POST', body: JSON.stringify({ id: ev.id, tool: ev.name, ...body }) });
+      bar.remove();
+    };
+    bar.appendChild(b);
+  };
+  mk('Allow once', { allow: true, always: false });
+  mk('Always allow', { allow: true, always: true });
+  mk('Deny', { allow: false, always: false });
+}
+
+
+
+function composerUserMessage(text, atts) {
+  return {
+    id: uid(),
+    role: 'user',
+    content: text || (atts.length ? '(attachment)' : ''),
+    attachments: atts.map((a) => a.type === 'image'
+      ? { type: 'image', name: a.name, dataUrl: a.dataUrl }
+      : { type: 'text', name: a.name }),
+    createdAt: Date.now(),
+  };
+}
+
+function composerPlainText(text, atts) {
+  const content = buildUserContent(text || '', atts);
+  if (typeof content === 'string') return content;
+  return content.filter((p) => p && p.type === 'text').map((p) => p.text || '').filter(Boolean).join('\n');
+}
+
+async function bargeIn(text, atts) {
+  const asst = state.streamAsst;
+  if (!asst) throw new Error('no active turn');
+  const userMsg = composerUserMessage(text, atts);
+  const idx = state.messages.indexOf(asst);
+  if (idx >= 0) state.messages.splice(idx, 0, userMsg);
+  else state.messages.push(userMsg);
+  vlist.setItems(state.messages, { stickToBottom: true });
+  await persistMessage(userMsg);
+  const plain = composerPlainText(text, atts) || text || '(attachment)';
+  await api('/api/v1/agent/input', { method: 'POST', body: JSON.stringify({ text: plain }) });
+}
+
+async function sendMessage() {
+  if (!state.modelReady) return;
+  const text = $('input').value.trim();
+  if (!text && !state.attachments.length) return;
+  if (!state.activeId) await newChat();
+
+  const atts = state.attachments.slice();
+  state.attachments = [];
+  renderAttachPreview();
+  $('input').value = '';
+
+  if (state.streaming && state.settings?.mcp_enabled && state.streamAsst) {
+    try {
+      await bargeIn(text, atts);
+    } catch (e) {
+      appendText(state.streamAsst, `\n\n[agent error] ${e.message}`);
+      vlist.updateItem(state.streamAsst);
+    }
+    return;
+  }
+  if (state.streaming) return;
+
+  const userMsg = composerUserMessage(text, atts);
+  state.messages.push(userMsg);
+  vlist.updateItem(userMsg);
+  vlist.scrollToBottom();
+  await persistMessage(userMsg);
+
+  const asst = {
+    id: uid(),
+    role: 'assistant',
+    content: '',
+    createdAt: Date.now(),
+    timings: null,
+    segments: [],
+  };
+  state.messages.push(asst);
+  vlist.updateItem(asst);
+
+  // Build OpenAI messages from history (exclude huge dataUrls duplication carefully)
+  const apiMessages = [];
+  for (const m of state.messages) {
+    if (m.id === asst.id) continue;
+    if (m.role === 'user' && m.attachments && m.attachments.some((a) => a.type === 'image' || a.type === 'text')) {
+      // Re-hydrate from last user message only (current turn) — older image dataUrls stay in stored msg
+      const fullAtts = m.id === userMsg.id ? atts : (m.attachments || []);
+      // For older messages, text files aren't re-inlined (content already has text); images need dataUrl from store
+      apiMessages.push({ role: 'user', content: buildUserContent(m.content === '(attachment)' ? '' : m.content, fullAtts.map((a) => {
+        if (a.type === 'image') return a;
+        return a;
+      })) });
+    } else if (m.role === 'assistant' && messageSegments(m).some((s) => s.kind === 'tool')) {
+      // Include a 1-line tool summary on prior assistant turns so inter-turn compaction
+      // and the model know which tools/files were already created or run in earlier turns
+      const toolNotes = messageSegments(m)
+        .filter((s) => s.kind === 'tool')
+        .map((t) => {
+          const arg = t.args?.path || t.args?.paths || t.args?.command || t.args?.name || '';
+          const argStr = typeof arg === 'string' ? arg : JSON.stringify(arg);
+          return `${t.name}(${argStr.slice(0, 60)})->${t.status || 'ok'}`;
+        })
+        .join(', ');
+      apiMessages.push({
+        role: 'assistant',
+        content: `[Tools run: ${toolNotes}]\n${m.content || ''}`.trim(),
+      });
+    } else {
+      apiMessages.push({ role: m.role, content: m.content });
+    }
+  }
+
+  state.streaming = true;
+  state.streamAsst = asst;
+  $('btn-stop').classList.remove('hidden');
+  setMetrics({ ttft_ms: null });
+  const tSend = performance.now();
+  const ac = new AbortController();
+  state.abort = ac;
+
+  try {
+    if (state.settings?.mcp_enabled) {
+      await streamAgent(apiMessages, asst, tSend, ac.signal);
+    } else {
+      const res = await fetch('/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: apiMessages,
+          stream: true,
+          thinking_level: state.thinkingLevel,
+          compaction_notice: true,
+        }),
+        signal: ac.signal,
+      });
+      await streamFromResponse(res, asst, tSend);
+    }
+    await persistMessage(asst);
+    await refreshChats();
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      appendText(asst, `\n\n[error] ${e.message}`);
+      vlist.updateItem(asst);
+      await persistMessage(asst);
+    } else {
+      await persistMessage(asst);
+    }
+  } finally {
+    state.streaming = false;
+    state.streamAsst = null;
+    state.abort = null;
+    endThinking(asst);
+    vlist.updateItem(asst);
+    $('btn-stop').classList.add('hidden');
+    updatePerfHud();
+  }
+}
+
+
+
+function parseModelLabel(fileOrPath) {
+  const file = String(fileOrPath || '').split(/[/\\]/).pop();
+  const base = file.replace(/\.gguf$/i, '');
+  const qm = base.match(/[._-](Q[0-9]+(?:_[0-9A-Z]+)+|Q[0-9]+|IQ[0-9]+_[A-Z0-9]+)$/i);
+  if (qm) {
+    return { file, name: base.slice(0, -qm[0].length).replace(/[._-]+$/, ''), quant: qm[1] };
+  }
+  return { file, name: base || file || 'Model', quant: '' };
+}
+
+
+function describeOffloadHint(m, mode) {
+  const modeLabel = mode === 'manual' ? 'Manual -ngl' : 'Auto';
+  if (!m) return modeLabel + ': select a model to see layers / MoE experts / VRAM fit.';
+  const bits = [];
+  if (m.layers != null) bits.push(m.layers + ' layers');
+  if (m.isMoE) bits.push('MoE ' + m.expertCount + ' experts (' + m.expertUsed + ' active)');
+  else bits.push('dense');
+  bits.push(m.sizeGB + ' GB');
+  let line = modeLabel + ' · ' + bits.join(' · ');
+  if (m.offloadHint && m.offloadHint.note) line += ' — ' + m.offloadHint.note;
+  else if (mode !== 'manual') line += ' — packs into free VRAM after context KV';
+  return line;
+}
+
+function modelOptionLabel(m) {
+  const label = parseModelLabel(m.name || m.path);
+  let t = label.name;
+  if (m.isMoE) t += ' · MoE ' + m.expertCount + '×' + m.expertUsed;
+  else if (m.layers != null) t += ' · ' + m.layers + 'L';
+  if (m.visionCapable) t += ' · vision';
+  return t;
+}
+
+function updateModelQuantTag(path) {
+  updateModelSelectFace(path);
+}
+
+function updateModelSelectFace(path) {
+  const sel = $('model-select');
+  const nameEl = $('model-select-name');
+  const tag = $('model-quant-tag');
+  const raw = path || sel?.value || '';
+  const { name, quant } = parseModelLabel(raw);
+  if (nameEl) {
+    nameEl.textContent = name || (raw ? String(raw).split(/[/\\]/).pop() : 'Select model');
+    nameEl.title = nameEl.textContent;
+  }
+  if (tag) {
+    if (quant) {
+      tag.hidden = false;
+      tag.textContent = quant;
+    } else {
+      tag.hidden = true;
+      tag.textContent = '';
+    }
+  }
+  const metaEl = $('model-offload-meta');
+  if (metaEl) {
+    const m = (state.models || []).find((x) => x.path === raw);
+    const mode = state.settings?.gpu_layers;
+    const isAuto = mode == null || mode === '' || String(mode).toLowerCase() === 'auto' || Number(mode) < 0;
+    metaEl.textContent = describeOffloadHint(m, isAuto ? 'auto' : 'manual');
+  }
+}
+
+function setModelStatusDot(stateName, aria) {
+  const dot = $('model-status-dot');
+  if (!dot) return;
+  const s = stateName || 'idle';
+  dot.dataset.state = s;
+  dot.setAttribute('aria-label', aria || ('Model status: ' + s));
+}
+
+function updateModelPickerTooltip({ file, port, health, phase, percent, adopted } = {}) {
+  const tip = [];
+  if (file) tip.push('File: ' + file);
+  if (port != null && port !== '') tip.push('Port: ' + port);
+  if (health) tip.push('Health: ' + health);
+  if (phase) tip.push('Phase: ' + phase + (percent != null ? ' ' + percent + '%' : ''));
+  if (adopted) tip.push('Adopted');
+  const text = tip.join(' · ') || 'No model loaded';
+  const root = $('model-picker');
+  if (root) root.title = text;
+  const sel = $('model-select');
+  if (sel) sel.title = text;
+}
+
+const SESSION_MODEL_KEY = 'localai_session_model';
+
+function getSessionModelPick() {
+  // null => fresh session (marker unset); string => path or ''
+  if (sessionStorage.getItem(SESSION_MODEL_KEY + '_set') !== '1') return null;
+  return sessionStorage.getItem(SESSION_MODEL_KEY) || '';
+}
+
+function setSessionModelPick(path) {
+  sessionStorage.setItem(SESSION_MODEL_KEY + '_set', '1');
+  sessionStorage.setItem(SESSION_MODEL_KEY, path || '');
+}
+
+function modelExists(path) {
+  if (!path) return false;
+  return (state.models || []).some((m) => m.path === path);
+}
+
+function preferredPickerPath() {
+  const sessionPick = getSessionModelPick();
+  if (sessionPick !== null) return sessionPick || null;
+  return state.settings?.default_model || null;
+}
+
+function showModelInlineError(msg) {
+  const err = $('model-load-error');
+  if (err) err.textContent = msg || '';
+  if (msg) setLoadUi({ phase: 'error', percent: 0, message: msg, error: msg });
+}
+
+const SETTINGS_FIELDS = [
+  ['temperature', 'number', 'Temperature'],
+  ['top_p', 'number', 'Top-p'],
+  ['top_k', 'number', 'Top-k'],
+  ['min_p', 'number', 'Min-p'],
+  ['repeat_penalty', 'number', 'Repeat penalty'],
+    ['presence_penalty', 'number', 'Presence penalty'],
+  ['max_tokens', 'number', 'Max tokens'],
+  ['context_size', 'number', 'Context size'],
+  ['gpu_layers', 'gpu-offload', 'GPU offload'],
+  ['threads', 'number', 'Threads'],
+  ['llama_server_path', 'text', 'llama-server path'],
+  ['llama_port', 'number', 'llama-server port'],
+  ['models_folder', 'text', 'Models folder'],
+  ['default_model', 'model-default', 'Default model (fresh session)'],
+  ['ui_port', 'number', 'UI port (restart required)'],
+  ['unload_on_tab_close', 'checkbox', "Unload model when all tabs close (includes adopted server on this UI's port)"],
+  ['unload_grace_ms', 'number', 'Unload grace period after last tab closes (ms)'],
+];
+
+/** MCP settings: one on/off switch and the server script path. */
+function renderMcpToggle(host) {
+  const enabled = Boolean(state.settings?.mcp_enabled);
+  host.replaceChildren();
+
+  const row = document.createElement('div');
+  row.className = 'mcp-toggle';
+  row.dataset.on = enabled ? 'true' : 'false';
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.name = 'mcp_enabled';
+  input.checked = enabled;
+  const text = document.createElement('span');
+  text.textContent = 'MCP tools';
+  label.append(input, text);
+  const status = document.createElement('span');
+  status.className = 'mcp-toggle-state';
+  status.textContent = enabled ? 'On' : 'Off';
+  input.addEventListener('change', () => {
+    row.dataset.on = input.checked ? 'true' : 'false';
+    status.textContent = input.checked ? 'On' : 'Off';
+  });
+  row.append(label, status);
+  host.appendChild(row);
+
+  const pathLab = document.createElement('label');
+  pathLab.textContent = 'MCP server script path';
+  const path = document.createElement('input');
+  path.type = 'text';
+  path.name = 'mcp_server_path';
+  path.value = state.settings?.mcp_server_path || '';
+  host.append(pathLab, path);
+}
+
+function openSettings() {
+  const form = $('settings-form');
+  form.replaceChildren();
+  for (const [key, type, label] of SETTINGS_FIELDS) {
+    const lab = document.createElement('label');
+    lab.textContent = label;
+    form.appendChild(lab);
+    let input;
+    if (type === 'model-default') {
+      input = document.createElement('select');
+      input.name = key;
+      const none = document.createElement('option');
+      none.value = '';
+      none.textContent = 'None';
+      input.appendChild(none);
+      for (const m of state.models || []) {
+        const opt = document.createElement('option');
+        opt.value = m.path;
+        opt.textContent = m.name || m.path.split(/[/\\]/).pop();
+        input.appendChild(opt);
+      }
+      const cur = state.settings?.default_model || '';
+      input.value = cur;
+      if (cur && input.value !== cur) {
+        const stub = document.createElement('option');
+        stub.value = cur;
+        stub.textContent = '(missing) ' + cur.split(/[/\\]/).pop();
+        input.appendChild(stub);
+        input.value = cur;
+      }
+    } else if (type === 'gpu-offload') {
+      input = document.createElement('div');
+      input.className = 'gpu-offload-field';
+      const mode = document.createElement('select');
+      mode.name = 'gpu_layers_mode';
+      const optAuto = document.createElement('option');
+      optAuto.value = 'auto';
+      optAuto.textContent = 'Auto (fill VRAM; whole MoE experts)';
+      const optMan = document.createElement('option');
+      optMan.value = 'manual';
+      optMan.textContent = 'Manual (-ngl)';
+      mode.append(optAuto, optMan);
+      const cur = state.settings?.gpu_layers;
+      const isAuto = cur == null || cur === '' || String(cur).toLowerCase() === 'auto' || Number(cur) < 0;
+      mode.value = isAuto ? 'auto' : 'manual';
+      const num = document.createElement('input');
+      num.type = 'number';
+      num.name = 'gpu_layers_manual';
+      num.min = '0';
+      num.step = '1';
+      num.value = isAuto ? '99' : String(cur);
+      num.disabled = isAuto;
+      num.style.marginTop = '6px';
+      const hint = document.createElement('div');
+      hint.className = 'gpu-offload-hint';
+      hint.id = 'gpu-offload-hint';
+      const refreshHint = () => {
+        const m = (state.models || []).find((x) => x.path === (state.settings?.selected_model || $('model-select')?.value));
+        hint.textContent = describeOffloadHint(m, mode.value);
+      };
+      mode.onchange = () => {
+        num.disabled = mode.value === 'auto';
+        refreshHint();
+      };
+      input.append(mode, num, hint);
+      refreshHint();
+      form.appendChild(input);
+      continue;
+    } else {
+      input = document.createElement('input');
+      input.type = type === 'number' ? 'number' : (type === 'checkbox' ? 'checkbox' : 'text');
+      if (type === 'number') input.step = 'any';
+      if (type === 'checkbox') input.checked = Boolean(state.settings?.[key]);
+    }
+    input.name = key;
+    if (type !== 'checkbox' && type !== 'model-default') input.value = state.settings?.[key] ?? '';
+    form.appendChild(input);
+  }
+  let panel = document.getElementById('mcp-panel');
+  if (!panel) {
+    panel = document.createElement('div');
+    panel.id = 'mcp-panel';
+    panel.className = 'mcp-panel';
+    form.parentElement.insertBefore(panel, form.nextSibling);
+  }
+  panel.replaceChildren();
+  renderMcpToggle(panel);
+  const dbgLab = document.createElement('label');
+  dbgLab.textContent = 'Show debug telemetry in header';
+  const dbg = document.createElement('input');
+  dbg.type = 'checkbox';
+  dbg.name = 'debug_telemetry';
+  dbg.checked = localStorage.getItem('localai_debug') === '1';
+  dbg.onchange = () => {
+    localStorage.setItem('localai_debug', dbg.checked ? '1' : '0');
+    document.body.classList.toggle('debug-on', dbg.checked);
+  };
+  form.appendChild(dbgLab);
+  form.appendChild(dbg);
+  $('settings').classList.remove('hidden');
+}
+
+async function saveSettings() {
+  const form = $('settings-form');
+  const body = { ...state.settings };
+  for (const [key, type] of SETTINGS_FIELDS) {
+    if (type === 'gpu-offload') {
+      const mode = form.elements.namedItem('gpu_layers_mode');
+      const num = form.elements.namedItem('gpu_layers_manual');
+      body.gpu_layers = mode && mode.value === 'manual' ? Number(num?.value || 0) : 'auto';
+      continue;
+    }
+    const el = form.elements.namedItem(key);
+    if (!el) continue;
+    let v = el.type === 'checkbox' ? el.checked : el.value;
+    if (type === 'number') v = Number(v);
+    if (type === 'model-default') v = v || null;
+    body[key] = v;
+  }
+  // MCP toggle lives in its own row, outside SETTINGS_FIELDS
+  const mcpToggle = form.parentElement.querySelector('#mcp-panel input[name="mcp_enabled"]');
+  if (mcpToggle) body.mcp_enabled = mcpToggle.checked;
+  const mcpPath = form.parentElement.querySelector('#mcp-panel input[name="mcp_server_path"]');
+  if (mcpPath) body.mcp_server_path = mcpPath.value;
+  state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+  $('settings').classList.add('hidden');
+  await loadModels();
+}
+
+async function loadModels() {
+  const folder = state.settings?.models_folder;
+  const data = await api('/api/models' + (folder ? `?folder=${encodeURIComponent(folder)}` : ''));
+  state.models = data.models || [];
+  const sel = $('model-select');
+  sel.replaceChildren();
+  const prefer = preferredPickerPath();
+  for (const m of state.models) {
+    const opt = document.createElement('option');
+    opt.value = m.path;
+    const label = parseModelLabel(m.name || m.path);
+    opt.textContent = modelOptionLabel(m);
+    opt.dataset.quant = label.quant || '';
+    opt.dataset.file = label.file || '';
+    if (prefer && prefer === m.path) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (prefer && !modelExists(prefer)) {
+    sel.value = '';
+  } else if (!sel.value && prefer && modelExists(prefer)) {
+    sel.value = prefer;
+  }
+  updateModelQuantTag(sel.value);
+}
+
+async function refreshLlamaStatus() {
+  try {
+    const st = await api('/api/llama/status');
+    state.vision = Boolean(st.vision);
+    const name = st.modelPath ? st.modelPath.split(/[/\\]/).pop() : 'none';
+    const ready = Boolean(st.probe?.ok && st.ready !== false && (st.phase === 'ready' || st.probe?.ok));
+    // Don't fight an in-flight picker load
+    if (!state.loadAbort || state.loadAbort.signal.aborted || state.modelReady) {
+      if (st.probe?.ok && (st.phase === 'ready' || !st.starting)) {
+        state.modelReady = true;
+        setSendEnabled(true);
+      }
+    }
+    $('model-status').textContent = st.probe?.ok
+      ? `Model: ${name} · :${st.port}${st.adopted ? ' (adopted)' : ''}${st.vision ? ' · vision' : ''}${st.phase && st.phase !== 'ready' ? ' · ' + st.phase : ''}`
+      : 'Model: not running';
+    if (st.probe?.ok && (st.phase === 'ready' || !st.starting)) {
+      setModelStatusDot('ready', 'Model status: ready');
+      updateModelQuantTag(st.modelPath || $('model-select')?.value);
+      updateModelPickerTooltip({
+        file: name,
+        port: st.port,
+        health: 'OK',
+        phase: st.phase || 'Ready',
+        percent: 100,
+        adopted: !!st.adopted,
+      });
+    } else if (!state.modelReady && !(state.loadAbort && !state.loadAbort.signal.aborted)) {
+      setModelStatusDot('idle', 'Model status: idle');
+      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle' });
+    }
+  } catch {
+    $('model-status').textContent = 'Model: unreachable';
+    if (!(state.loadAbort && !state.loadAbort.signal.aborted)) {
+      setModelStatusDot('error', 'Model status: unreachable');
+      updateModelPickerTooltip({ health: 'unreachable', phase: 'error' });
+    }
+  }
+}
+
+function setSendEnabled(on) {
+  const btn = $('btn-send');
+  btn.disabled = !on;
+  btn.classList.toggle('disabled', !on);
+}
+
+/** Thinking level control under the composer: low 512 / medium 1024 / high 2048 / ultra unlimited. */
+function initThinkingLevel() {
+  const cfg = thinkingConfig();
+  const saved = localStorage.getItem(THINKING_LEVEL_KEY);
+  state.thinkingLevel = saved && cfg.levels[saved] != null ? saved : cfg.default_level;
+  renderThinkingLevels();
+}
+
+function renderThinkingLevels() {
+  const host = $('think-levels');
+  if (!host) return;
+  const cfg = thinkingConfig();
+  const levels = cfg.levels;
+  host.replaceChildren();
+  const label = document.createElement('span');
+  label.className = 'think-levels-label';
+  label.textContent = 'Thinking';
+  host.appendChild(label);
+  for (const level of THINKING_LEVEL_ORDER) {
+    if (levels[level] == null) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'think-level';
+    btn.dataset.level = level;
+    btn.textContent = level[0].toUpperCase() + level.slice(1);
+    btn.title = levels[level] === -1 ? `${btn.textContent} thinking · unlimited tokens` : `${btn.textContent} thinking · ${levels[level]} tokens`;
+    btn.setAttribute('aria-pressed', level === state.thinkingLevel ? 'true' : 'false');
+    host.appendChild(btn);
+  }
+}
+
+function setThinkingLevel(level) {
+  const cfg = thinkingConfig();
+  if (cfg.levels[level] == null) return;
+  state.thinkingLevel = level;
+  try { localStorage.setItem(THINKING_LEVEL_KEY, level); } catch { /* */ }
+  renderThinkingLevels();
+}
+
+/** Brief colour-matched particle burst from the Ultra thinking button (no layout impact). */
+function playUltraSpark(fromEl) {
+  const btn = fromEl || document.querySelector('#think-levels button[data-level="ultra"]');
+  if (!btn) return;
+  const rect = btn.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const w = rect.width;
+  const h = rect.height;
+  const r = h / 2;
+  const halfStraight = Math.max(0, (w - h) / 2);
+  const layer = document.createElement('div');
+  layer.className = 'ultra-spark-layer';
+  layer.setAttribute('aria-hidden', 'true');
+  layer.style.left = cx + 'px';
+  layer.style.top = cy + 'px';
+  const color = getComputedStyle(btn).backgroundColor || 'var(--think-ultra)';
+  const count = 11;
+  for (let i = 0; i < count; i++) {
+    const spark = document.createElement('span');
+    spark.className = 'ultra-spark';
+    const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.35;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    // Stadium/pill edge: segment support + radius along outward normal
+    const supportX = cos === 0 ? 0 : Math.sign(cos) * halfStraight;
+    const ox = supportX + r * cos;
+    const oy = r * sin;
+    const dist = 14 + Math.random() * 22;
+    const ex = ox + cos * dist;
+    const ey = oy + sin * dist;
+    spark.style.setProperty('--ox', ox.toFixed(1) + 'px');
+    spark.style.setProperty('--oy', oy.toFixed(1) + 'px');
+    spark.style.setProperty('--ex', ex.toFixed(1) + 'px');
+    spark.style.setProperty('--ey', ey.toFixed(1) + 'px');
+    spark.style.background = color;
+    spark.style.boxShadow = '0 0 6px ' + color;
+    spark.style.animationDelay = (Math.random() * 70).toFixed(0) + 'ms';
+    layer.appendChild(spark);
+  }
+  document.body.appendChild(layer);
+  btn.classList.remove('ultra-spark-pulse');
+  // reflow so pulse can replay
+  void btn.offsetWidth;
+  btn.classList.add('ultra-spark-pulse');
+  const cleanup = () => {
+    layer.remove();
+    btn.classList.remove('ultra-spark-pulse');
+  };
+  window.setTimeout(cleanup, 720);
+}
+
+
+function setLoadUi({ phase, percent, message, error }) {
+  const label = $('model-load-label');
+  const bar = $('model-load-bar');
+  const err = $('model-load-error');
+  const prog = $('model-inline-progress');
+  const phaseText = {
+    idle: 'Idle',
+    queued: 'Queued',
+    starting: 'Starting',
+    stopping_old: 'Stopping previous server',
+    loading_weights: 'Loading weights',
+    warming: 'Warming / health',
+    ready: 'Ready',
+    error: 'Error',
+    cancelled: 'Cancelled',
+  };
+  const p = phase || 'idle';
+  const pct = percent != null ? Math.max(0, Math.min(100, Number(percent))) : (p === 'ready' ? 100 : null);
+  const msg = message || '';
+  if (label) label.textContent = `${phaseText[p] || p}${pct != null ? ` ${pct}%` : ''}${msg ? ' — ' + msg : ''}`;
+  if (bar) bar.style.width = (pct != null ? pct : (p === 'ready' ? 100 : 8)) + '%';
+  const errText = error || '';
+  if (err) err.textContent = errText;
+  const loading = ['queued', 'starting', 'stopping_old', 'loading_weights', 'warming'].includes(p);
+  const ready = p === 'ready' || (pct != null && pct >= 100 && p !== 'error');
+  const showProg = loading && pct != null && pct < 100 && !ready;
+  if (prog) {
+    prog.hidden = !showProg;
+    prog.style.display = showProg ? '' : 'none';
+    prog.setAttribute('aria-hidden', showProg ? 'false' : 'true');
+  }
+  if (bar) {
+    if (ready || !showProg) {
+      bar.style.width = '0%';
+      bar.classList.remove('is-active');
+    } else {
+      bar.classList.add('is-active');
+    }
+  }
+  document.body.classList.toggle('model-ready', ready);
+  document.body.classList.toggle('model-loading', showProg);
+  if (p === 'ready') setModelStatusDot('ready', 'Model status: ready');
+  else if (p === 'error') setModelStatusDot('error', 'Model status: error' + (errText ? ' — ' + errText : ''));
+  else if (loading) setModelStatusDot('loading', 'Model status: loading' + (pct != null ? ' ' + pct + '%' : ''));
+  else setModelStatusDot('idle', 'Model status: idle');
+  const selPath = $('model-select')?.value || '';
+  const parsed = parseModelLabel(selPath);
+  updateModelPickerTooltip({
+    file: parsed.file || undefined,
+    phase: phaseText[p] || p,
+    percent: pct,
+    health: p === 'ready' ? 'OK' : (p === 'error' ? 'Error' : undefined),
+  });
+}
+
+async function selectModelAuto(modelPath, { reason } = {}) {
+  const mod = state.models.find((m) => m.path === modelPath);
+  const myToken = ++state.loadToken;
+
+  // Cancel prior client stream + tell server to bump gen
+  try { state.loadAbort?.abort(); } catch { /* */ }
+  try {
+    await fetch('/api/llama/cancel', { method: 'POST' });
+  } catch { /* */ }
+
+  state.modelReady = false;
+  setSendEnabled(false);
+  setLoadUi({ phase: 'queued', percent: 0, message: reason || 'Selecting…', error: '' });
+  $('model-status').textContent = 'Loading ascii art…';
+
+  const ac = new AbortController();
+  state.loadAbort = ac;
+
+  try {
+    const res = await fetch('/api/llama/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ modelPath, mmprojPath: mod?.mmproj || null }),
+      signal: ac.signal,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let lastGen = null;
+    while (true) {
+      if (myToken !== state.loadToken) return; // superseded
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n');
+      buffer = parts.pop() || '';
+      for (const line of parts) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        let ev;
+        try { ev = JSON.parse(trimmed.slice(5).trim()); } catch { continue; }
+        if (myToken !== state.loadToken) return;
+        if (ev.loadGen != null) {
+          if (lastGen != null && ev.loadGen < lastGen) continue; // stale
+          lastGen = ev.loadGen;
+        }
+        setLoadUi({
+          phase: ev.phase,
+          percent: ev.percent,
+          message: ev.message,
+          error: ev.error || (ev.phase === 'error' ? ev.message : ''),
+        });
+        if (ev.phase === 'ready') {
+          state.modelReady = true;
+          setSendEnabled(true);
+          const name = (ev.modelPath || modelPath || '').split(/[/\\]/).pop();
+          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}`;
+          updateModelQuantTag(ev.modelPath || modelPath);
+          updateModelPickerTooltip({
+            file: name,
+            port: ev.port,
+            health: 'OK',
+            phase: 'Ready',
+            percent: 100,
+            adopted: !!ev.adopted,
+          });
+        }
+        if (ev.phase === 'error') {
+          state.modelReady = false;
+          setSendEnabled(false);
+          $('model-status').textContent = 'Load failed';
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    if (myToken !== state.loadToken) return;
+    state.modelReady = false;
+    setSendEnabled(false);
+    setLoadUi({ phase: 'error', error: e.message, message: e.message });
+    $('model-status').textContent = 'Load failed';
+  } finally {
+    if (myToken === state.loadToken) await refreshLlamaStatus();
+  }
+}
+
+async function loadModel() {
+  // retained for benches/scripts; delegates to auto-select
+  const modelPath = $('model-select').value;
+  if (modelPath) await selectModelAuto(modelPath, { reason: 'manual' });
+}
+
+function wire() {
+  $('btn-new').onclick = () => newChat();
+  $('btn-search').onclick = () => {
+    state.searchOpen = !state.searchOpen;
+    $('search-panel').classList.toggle('hidden', !state.searchOpen);
+    if (state.searchOpen) $('search-input').focus();
+  };
+  let searchTimer = null;
+  $('search-input').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => runSearch($('search-input').value), 120);
+  });
+  $('pinned-toggle').onclick = () => {
+    state.pinnedOpen = !state.pinnedOpen;
+    $('pinned-toggle').setAttribute('aria-expanded', state.pinnedOpen ? 'true' : 'false');
+    refreshChats();
+  };
+  $('recents-toggle').onclick = () => {
+    state.recentsOpen = !state.recentsOpen;
+    $('recents-toggle').setAttribute('aria-expanded', state.recentsOpen ? 'true' : 'false');
+    refreshChats();
+  };
+  $('btn-view-all').onclick = () => {
+    state.showAllRecents = !state.showAllRecents;
+    refreshChats();
+  };
+  $('btn-send').onclick = () => sendMessage();
+  $('model-select').onchange = () => {
+    const path = $('model-select').value;
+    setSessionModelPick(path || '');
+    updateModelQuantTag(path);
+    if (path) selectModelAuto(path, { reason: 'picker' });
+  };
+  $('btn-stop').onclick = () => state.abort?.abort();
+  $('think-levels')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-level]');
+    if (!btn) return;
+    const level = btn.dataset.level;
+    const already = btn.getAttribute('aria-pressed') === 'true';
+    if (already && level !== 'ultra') return;
+    if (!already) setThinkingLevel(level);
+    if (level === 'ultra') {
+      const ultraBtn = $('think-levels')?.querySelector('button[data-level="ultra"]') || btn;
+      playUltraSpark(ultraBtn);
+    }
+  });
+  $('empty-prompts')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-prompt]');
+    if (!btn) return;
+    $('input').value = btn.dataset.prompt || '';
+    $('input').focus();
+  });
+  // debug telemetry: localStorage flag
+  if (localStorage.getItem('localai_debug') === '1') document.body.classList.add('debug-on');
+  // Copy buttons inside rendered fenced code blocks (delegated: blocks stream in)
+  $('messages').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.md-copy');
+    if (!btn) return;
+    const code = btn.closest('.md-code')?.querySelector('code');
+    if (!code) return;
+    try {
+      await copyText(code.textContent || '');
+      btn.dataset.copied = 'true';
+      btn.textContent = 'Copied';
+      setTimeout(() => {
+        delete btn.dataset.copied;
+        btn.textContent = 'Copy';
+      }, 1200);
+    } catch {
+      btn.textContent = 'Copy failed';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+    }
+  });
+  $('btn-settings').onclick = () => openSettings();
+  $('btn-close-settings').onclick = () => $('settings').classList.add('hidden');
+  $('btn-save-settings').onclick = () => saveSettings();
+  $('file-input').onchange = async (e) => {
+    await addAttachmentFiles([...e.target.files]);
+    e.target.value = '';
+  };
+  document.addEventListener('paste', async (e) => {
+    const target = e.target;
+    if (target && target !== $('input')) {
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    }
+    // Cancel default paste to prevent the browser from also pasting the image
+    e.preventDefault();
+    const images = clipboardImageFiles(e.clipboardData);
+    if (!images.length) return;
+    if (target === $('input')) {
+      const text = e.clipboardData.getData('text/plain');
+      if (text) {
+        const el = $('input');
+        const start = el.selectionStart ?? el.value.length;
+        const end = el.selectionEnd ?? el.value.length;
+        el.setRangeText(text, start, end, 'end');
+      }
+    }
+    // Attach only the first image to avoid duplicate attachments
+    await addAttachmentFiles([images[0]]);
+    // Dispose clipboardData before preventDefault is called again elsewhere
+    e.clipboardData.dispose();
+  });
+  $('input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+}
+
+
+function presenceClientId() {
+  const key = 'localai_presence_id';
+  let id = sessionStorage.getItem(key);
+  if (!id) {
+    id = (crypto.randomUUID && crypto.randomUUID()) || (`tab-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    sessionStorage.setItem(key, id);
+  }
+  return id;
+}
+
+function startPresence() {
+  const id = presenceClientId();
+  // Cancel any pending unload from a prior tab in this session immediately on boot
+  fetch('/api/presence/cancel-unload', { method: 'POST' }).catch(() => {});
+
+  if (state.presenceEs) {
+    try { state.presenceEs.close(); } catch { /* */ }
+  }
+  const es = new EventSource('/api/presence/stream?id=' + encodeURIComponent(id));
+  state.presenceEs = es;
+  state.presenceId = id;
+  es.onmessage = () => { /* pings keep connection */ };
+  es.onerror = () => {
+    // browser will retry EventSource; do not leave here
+  };
+
+  const leave = () => {
+    const body = JSON.stringify({ id });
+    try {
+      if (navigator.sendBeacon) {
+        const blob = new Blob([body], { type: 'application/json' });
+        navigator.sendBeacon('/api/presence/leave', blob);
+      } else {
+        fetch('/api/presence/leave', { method: 'POST', body, headers: { 'Content-Type': 'application/json' }, keepalive: true });
+      }
+    } catch { /* */ }
+    try { es.close(); } catch { /* */ }
+  };
+  // pagehide covers refresh + close; grace period prevents unload on quick refresh
+  window.addEventListener('pagehide', leave);
+  window.addEventListener('beforeunload', leave);
+}
+
+async function boot() {
+  wire();
+  state.settings = await api('/api/settings');
+  initThinkingLevel();
+  startPresence();
+  await loadModels();
+  setSendEnabled(false);
+  setLoadUi({ phase: 'idle', percent: 0, message: '', error: '' });
+  const sessionPick = getSessionModelPick();
+  let toLoad = null;
+  if (sessionPick !== null) {
+    if (sessionPick) {
+      if (modelExists(sessionPick)) toLoad = sessionPick;
+      else showModelInlineError('Session model missing from folder: ' + sessionPick.split(/[/\\]/).pop());
+    }
+  } else {
+    const def = state.settings?.default_model || null;
+    if (def) {
+      if (modelExists(def)) toLoad = def;
+      else showModelInlineError('Default model not found in models folder: ' + String(def).split(/[/\\]/).pop());
+    }
+  }
+  if (toLoad) {
+    $('model-select').value = toLoad;
+    selectModelAuto(toLoad, { reason: sessionPick !== null ? 'session' : 'default' });
+  }
+  await refreshChats();
+  // Fresh open: no chat selected → centred empty state (do not auto-select first chat)
+  await newChat();
+  updateEmptyState();
+  await refreshLlamaStatus();
+  setInterval(refreshLlamaStatus, 10000);
+}
+
+boot().catch((e) => {
+  console.error(e);
+  $('chat-title').textContent = 'Boot error: ' + e.message;
+});
+
+
+

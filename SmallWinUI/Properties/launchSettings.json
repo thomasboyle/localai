@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "SmallWinUI (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "SmallWinUI (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}
