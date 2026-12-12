@@ -1371,7 +1371,67 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // =============================================================================
 // 4. LOOP CONTROLLER: gate = w_down . [rms_norm(cur); rms_norm(msg)],
 //                     dst  = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
+// Supports F32, F16, BF16, and Q8_0 weight matrices (2x-3.76x less VRAM & GDDR5X traffic
+// vs F32, while computing in full-rate FP32 on GP104 with zero sm_61 HFMA2 penalty).
 // =============================================================================
+
+static __device__ __forceinline__ float inkling2_bf16_to_f32(uint16_t raw) {
+    return __uint_as_float(((uint32_t) raw) << 16);
+}
+
+// Load 4 adjacent weights at float4 index `iv` (element index `iv * 4`) from row byte pointer `row`.
+// Streaming loads (*p) bypass GP104's 48 KB L1 cache because weights have zero cross-block reuse.
+template <ggml_type WT>
+static __device__ __forceinline__ float4 loop_ctrl_load_w4(const char * row, int iv) {
+    if constexpr (WT == GGML_TYPE_F32) {
+        return ((const float4 *) row)[iv];
+    } else if constexpr (WT == GGML_TYPE_F16) {
+        const uint2 raw = ((const uint2 *) row)[iv];
+        const half2 h0  = *reinterpret_cast<const half2 *>(&raw.x);
+        const half2 h1  = *reinterpret_cast<const half2 *>(&raw.y);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else if constexpr (WT == GGML_TYPE_BF16) {
+        const uint2 raw = ((const uint2 *) row)[iv];
+        return make_float4(
+                __uint_as_float((raw.x & 0xFFFFu) << 16),
+                __uint_as_float(raw.x & 0xFFFF0000u),
+                __uint_as_float((raw.y & 0xFFFFu) << 16),
+                __uint_as_float(raw.y & 0xFFFF0000u));
+    } else if constexpr (WT == GGML_TYPE_Q8_0) {
+        const block_q8_0 * blk = (const block_q8_0 *) row + (iv >> 3);
+        const float d          = __half2float(*(const half *) &blk->d);
+        const int8_t * q       = blk->qs + ((iv & 7) << 2);
+        return make_float4(d * (float) q[0], d * (float) q[1], d * (float) q[2], d * (float) q[3]);
+    } else {
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+template <ggml_type WT>
+static __device__ __forceinline__ float loop_ctrl_load_w1(const char * row, int i) {
+    if constexpr (WT == GGML_TYPE_F32) {
+        return ((const float *) row)[i];
+    } else if constexpr (WT == GGML_TYPE_F16) {
+        return __half2float(((const half *) row)[i]);
+    } else if constexpr (WT == GGML_TYPE_BF16) {
+        return inkling2_bf16_to_f32(((const uint16_t *) row)[i]);
+    } else if constexpr (WT == GGML_TYPE_Q8_0) {
+        const block_q8_0 * blk = (const block_q8_0 *) row + (i >> 5);
+        return __half2float(*(const half *) &blk->d) * (float) blk->qs[i & 31];
+    } else {
+        return 0.0f;
+    }
+}
+
+static size_t loop_ctrl_half_row_bytes(ggml_type t, int64_t n) {
+    if (t == GGML_TYPE_F32)  return (size_t) n * sizeof(float);
+    if (t == GGML_TYPE_F16)  return (size_t) n * 2;
+    if (t == GGML_TYPE_BF16) return (size_t) n * 2;
+    if (t == GGML_TYPE_Q8_0) return (size_t) (n / QK8_0) * sizeof(block_q8_0);
+    return 0;
+}
 
 template <int T_FIXED, int T_CAP>
 static __device__ __forceinline__ void loop_ctrl_down_accum_v4(
@@ -1408,18 +1468,17 @@ static __device__ __forceinline__ void loop_ctrl_down_accum_v4(
 }
 
 // Multi-token float4 down projection: one block per rank row processes ALL T tokens at once,
-// reading the 1.18 MB w_down matrix ONCE instead of T times (up to 5x-8x less DRAM traffic on
-// speculative decode).
+// reading w_down ONCE instead of T times (up to 5x-8x less DRAM traffic on speculative decode).
 // - w_down uses streaming loads (*p, bypassing GP104's 48 KB L1) while cur + msg (18 KB) use
 //   __ldg so they stay 100% pinned in L1 across all 64 rank blocks.
 // - EXACT_N2304 statically unrolls all 3 iterations (BS=192, n4=576) and issues all 6 streaming
-//   LDG.128 weight loads concurrently for T=1 to triple-buffer GP104 GDDR5/GDDR5X DRAM latency.
-template <int BLOCK_SIZE, int T_FIXED, bool EXACT_N2304>
+//   weight loads concurrently for T=1 to triple-buffer GP104 GDDR5/GDDR5X DRAM latency.
+template <int BLOCK_SIZE, int T_FIXED, bool EXACT_N2304, ggml_type WT>
 static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_v4(
-        const float * cur, const float * msg, const float * w, float * gate,
+        const float * cur, const float * msg, const char * w, float * gate,
         const int n, const int T_arg,
-        const int64_t cur_s1, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1,
-        const float eps) {
+        const int64_t cur_s1, const int64_t msg_s1, const size_t w_nb1, const size_t w_half_bytes,
+        const int64_t gate_s1, const float eps) {
     ggml_cuda_pdl_lc();
     constexpr int NW    = BLOCK_SIZE / WARP_SIZE;
     constexpr int T_CAP = T_FIXED > 0 ? T_FIXED : GGML_CUDA_LOOP_CTRL_MAX_TOKENS;
@@ -1431,8 +1490,8 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_v4(
     const int T    = T_FIXED > 0 ? T_FIXED : T_arg;
     const int n4   = EXACT_N2304 ? 576 : (n / 4);
 
-    const float4 * wr0 = (const float4 *) (w + (int64_t) r * w_s1);
-    const float4 * wr1 = (const float4 *) (w + (int64_t) r * w_s1 + n);
+    const char * wr0 = w + (size_t) r * w_nb1;
+    const char * wr1 = wr0 + w_half_bytes;
 
     float ss_x[T_CAP];
     float ss_y[T_CAP];
@@ -1450,13 +1509,12 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_v4(
 
     if constexpr (EXACT_N2304 && BLOCK_SIZE == 192) {
         if constexpr (T_FIXED == 1) {
-            // Issue all 6 streaming 128-bit weight loads concurrently to hide GP104 DRAM latency.
-            const float4 w0_0 = wr0[tid];
-            const float4 w1_0 = wr1[tid];
-            const float4 w0_1 = wr0[tid + 192];
-            const float4 w1_1 = wr1[tid + 192];
-            const float4 w0_2 = wr0[tid + 384];
-            const float4 w1_2 = wr1[tid + 384];
+            const float4 w0_0 = loop_ctrl_load_w4<WT>(wr0, tid);
+            const float4 w1_0 = loop_ctrl_load_w4<WT>(wr1, tid);
+            const float4 w0_1 = loop_ctrl_load_w4<WT>(wr0, tid + 192);
+            const float4 w1_1 = loop_ctrl_load_w4<WT>(wr1, tid + 192);
+            const float4 w0_2 = loop_ctrl_load_w4<WT>(wr0, tid + 384);
+            const float4 w1_2 = loop_ctrl_load_w4<WT>(wr1, tid + 384);
             loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, tid,       w0_0, w1_0, ss_x, ss_y, dd_x, dd_y);
             loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, tid + 192, w0_1, w1_1, ss_x, ss_y, dd_x, dd_y);
             loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, tid + 384, w0_2, w1_2, ss_x, ss_y, dd_x, dd_y);
@@ -1464,12 +1522,14 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_v4(
 #pragma unroll
             for (int iter = 0; iter < 3; ++iter) {
                 const int iv = tid + iter * 192;
-                loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, iv, wr0[iv], wr1[iv], ss_x, ss_y, dd_x, dd_y);
+                loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, iv,
+                        loop_ctrl_load_w4<WT>(wr0, iv), loop_ctrl_load_w4<WT>(wr1, iv), ss_x, ss_y, dd_x, dd_y);
             }
         }
     } else {
         for (int iv = tid; iv < n4; iv += BLOCK_SIZE) {
-            loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, iv, wr0[iv], wr1[iv], ss_x, ss_y, dd_x, dd_y);
+            loop_ctrl_down_accum_v4<T_FIXED, T_CAP>(cur, msg, cur_s1, msg_s1, T, iv,
+                    loop_ctrl_load_w4<WT>(wr0, iv), loop_ctrl_load_w4<WT>(wr1, iv), ss_x, ss_y, dd_x, dd_y);
         }
     }
 
@@ -1520,12 +1580,12 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_v4(
 }
 
 // Scalar multi-token fallback for odd n or unaligned pointers.
-template <int BLOCK_SIZE>
+template <int BLOCK_SIZE, ggml_type WT>
 static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_scalar(
-        const float * cur, const float * msg, const float * w, float * gate,
+        const float * cur, const float * msg, const char * w, float * gate,
         const int n, const int T,
-        const int64_t cur_s1, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1,
-        const float eps) {
+        const int64_t cur_s1, const int64_t msg_s1, const size_t w_nb1, const size_t w_half_bytes,
+        const int64_t gate_s1, const float eps) {
     ggml_cuda_pdl_lc();
     constexpr int NW    = BLOCK_SIZE / WARP_SIZE;
     constexpr int T_CAP = GGML_CUDA_LOOP_CTRL_MAX_TOKENS;
@@ -1535,7 +1595,8 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_scalar(
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
 
-    const float * wr = w + (int64_t) r * w_s1;
+    const char * wr0 = w + (size_t) r * w_nb1;
+    const char * wr1 = wr0 + w_half_bytes;
 
     float ss_x[T_CAP], ss_y[T_CAP], dd_x[T_CAP], dd_y[T_CAP];
 #pragma unroll
@@ -1546,8 +1607,8 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_scalar(
     ggml_cuda_pdl_sync();
 
     for (int i = tid; i < n; i += BLOCK_SIZE) {
-        const float w0 = wr[i];
-        const float w1 = wr[n + i];
+        const float w0 = loop_ctrl_load_w1<WT>(wr0, i);
+        const float w1 = loop_ctrl_load_w1<WT>(wr1, i);
         for (int t = 0; t < T; ++t) {
             const float c = inkling2_ldg(cur + (int64_t) t * cur_s1 + i);
             const float m = inkling2_ldg(msg + (int64_t) t * msg_s1 + i);
@@ -1596,17 +1657,17 @@ static __global__ __launch_bounds__(BLOCK_SIZE) void loop_ctrl_down_f32_scalar(
 // Multi-token float4 up projection + combine (covers Inkling 2 Mini rank=64 and any rank%4==0):
 // - 256 threads = 16 half-warps; each half-warp computes 2 output channels -> 32 channels/block
 //   (72 blocks for n=2304 -> 3.6 blocks/SM on GP104).
-// - For rank=64, both rows' wg and wf 128-bit streaming loads are hoisted back-to-back (4 concurrent
-//   LDG.128 per thread) while gate stays in registers across both rows.
+// - For rank=64, both rows' wg and wf streaming loads are hoisted back-to-back while gate stays
+//   in registers across both rows.
 // - Final combine uses full 32-thread warps for 100% coalesced cur/msg loads, parallel tanh,
 //   and 100% coalesced 128-byte dst stores.
-template <int T_FIXED, bool RANK64>
+template <int T_FIXED, bool RANK64, ggml_type WGT, ggml_type WFT>
 static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_v4(
         const float * cur, const float * msg, const float * gate,
-        const float * wg, const float * wf, float * dst,
+        const char * wg, const char * wf, float * dst,
         const int n, const int rank, const int T_arg,
         const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
-        const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
+        const size_t wg_nb1, const size_t wf_nb1, const int64_t dst_s1) {
     ggml_cuda_pdl_lc();
     constexpr int T_CAP = T_FIXED > 0 ? T_FIXED : GGML_CUDA_LOOP_CTRL_MAX_TOKENS;
     constexpr int ROWS  = 32; // 16 half-warps * 2 rows each
@@ -1650,12 +1711,17 @@ static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_v4(
         const int i1  = row_base + lr1;
 
         if (i0 < n) {
-            // Hoist both rows' streaming 128-bit weight loads concurrently (2x MLP per half-warp).
-            const float4 wg0 = *((const float4 *) (wg + (int64_t) i0 * wg_s1) + sublane);
-            const float4 wf0 = *((const float4 *) (wf + (int64_t) i0 * wf_s1) + sublane);
-            const bool has1  = (i1 < n);
-            const float4 wg1 = has1 ? *((const float4 *) (wg + (int64_t) i1 * wg_s1) + sublane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const float4 wf1 = has1 ? *((const float4 *) (wf + (int64_t) i1 * wf_s1) + sublane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const char * wgr0 = wg + (size_t) i0 * wg_nb1;
+            const char * wfr0 = wf + (size_t) i0 * wf_nb1;
+            const bool has1   = (i1 < n);
+            const char * wgr1 = wg + (size_t) i1 * wg_nb1;
+            const char * wfr1 = wf + (size_t) i1 * wf_nb1;
+
+            // Hoist both rows' streaming weight loads concurrently (2x MLP per half-warp).
+            const float4 wg0 = loop_ctrl_load_w4<WGT>(wgr0, sublane);
+            const float4 wf0 = loop_ctrl_load_w4<WFT>(wfr0, sublane);
+            const float4 wg1 = has1 ? loop_ctrl_load_w4<WGT>(wgr1, sublane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 wf1 = has1 ? loop_ctrl_load_w4<WFT>(wfr1, sublane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #pragma unroll
             for (int t = 0; t < T_CAP; ++t) {
@@ -1695,11 +1761,11 @@ static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_v4(
                     g[t] = 0.0f;
                     f[t] = 0.0f;
                 }
-                const float4 * wgr = (const float4 *) (wg + (int64_t) i * wg_s1);
-                const float4 * wfr = (const float4 *) (wf + (int64_t) i * wf_s1);
+                const char * wgr = wg + (size_t) i * wg_nb1;
+                const char * wfr = wf + (size_t) i * wf_nb1;
                 for (int k4 = sublane; k4 < rank4; k4 += 16) {
-                    const float4 wg4 = wgr[k4];
-                    const float4 wf4 = wfr[k4];
+                    const float4 wg4 = loop_ctrl_load_w4<WGT>(wgr, k4);
+                    const float4 wf4 = loop_ctrl_load_w4<WFT>(wfr, k4);
 #pragma unroll
                     for (int t = 0; t < T_CAP; ++t) {
                         if (T_FIXED > 0 || t < T) {
@@ -1749,13 +1815,14 @@ static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_v4(
     }
 }
 
-// Scalar multi-token fallback for unaligned or non-multiple-of-4 rank.
+// Scalar multi-token fallback for unaligned, non-multiple-of-4 rank, or mixed weight types.
+template <ggml_type WGT, ggml_type WFT>
 static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_scalar(
         const float * cur, const float * msg, const float * gate,
-        const float * wg, const float * wf, float * dst,
+        const char * wg, const char * wf, float * dst,
         const int n, const int rank, const int T,
         const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
-        const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
+        const size_t wg_nb1, const size_t wf_nb1, const int64_t dst_s1) {
     ggml_cuda_pdl_lc();
     constexpr int T_CAP = GGML_CUDA_LOOP_CTRL_MAX_TOKENS;
     const int i    = blockIdx.x * blockDim.y + threadIdx.y;
@@ -1774,11 +1841,11 @@ static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_scalar(
         f[t] = 0.0f;
     }
 
-    const float * wgr = wg + (int64_t) i * wg_s1;
-    const float * wfr = wf + (int64_t) i * wf_s1;
+    const char * wgr = wg + (size_t) i * wg_nb1;
+    const char * wfr = wf + (size_t) i * wf_nb1;
     for (int k = lane; k < rank; k += WARP_SIZE) {
-        const float wgv = wgr[k];
-        const float wfv = wfr[k];
+        const float wgv = loop_ctrl_load_w1<WGT>(wgr, k);
+        const float wfv = loop_ctrl_load_w1<WFT>(wfr, k);
         for (int t = 0; t < T; ++t) {
             const float x = inkling2_ldg(gate + (int64_t) t * gate_s1 + k);
             g[t] = __fmaf_rn(wgv, x, g[t]);
@@ -1798,35 +1865,161 @@ static __global__ __launch_bounds__(256) void loop_ctrl_up_f32_scalar(
     }
 }
 
-template <int BLOCK_SIZE, bool EXACT_N2304>
-static void launch_loop_ctrl_down_v4(
+template <int BLOCK_SIZE, bool EXACT_N2304, ggml_type WT>
+static void launch_loop_ctrl_down_v4_t(
         const ggml_cuda_kernel_launch_params & params, int T,
-        const float * cur, const float * msg, const float * w, float * gate,
-        int n, int64_t cur_s1, int64_t msg_s1, int64_t w_s1, int64_t gate_s1, float eps) {
+        const float * cur, const float * msg, const char * w, float * gate,
+        int n, int64_t cur_s1, int64_t msg_s1, size_t w_nb1, size_t w_half_bytes, int64_t gate_s1, float eps) {
     switch (T) {
-        case 1: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 1, EXACT_N2304>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_s1, gate_s1, eps); break;
-        case 2: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 2, EXACT_N2304>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_s1, gate_s1, eps); break;
-        case 3: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 3, EXACT_N2304>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_s1, gate_s1, eps); break;
-        case 4: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 4, EXACT_N2304>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_s1, gate_s1, eps); break;
-        case 5: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 5, EXACT_N2304>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_s1, gate_s1, eps); break;
-        default: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 0, EXACT_N2304>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_s1, gate_s1, eps); break;
+        case 1: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 1, EXACT_N2304, WT>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_nb1, w_half_bytes, gate_s1, eps); break;
+        case 2: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 2, EXACT_N2304, WT>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_nb1, w_half_bytes, gate_s1, eps); break;
+        case 3: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 3, EXACT_N2304, WT>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_nb1, w_half_bytes, gate_s1, eps); break;
+        case 4: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 4, EXACT_N2304, WT>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_nb1, w_half_bytes, gate_s1, eps); break;
+        case 5: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 5, EXACT_N2304, WT>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_nb1, w_half_bytes, gate_s1, eps); break;
+        default: ggml_cuda_kernel_launch(loop_ctrl_down_f32_v4<BLOCK_SIZE, 0, EXACT_N2304, WT>, params, cur, msg, w, gate, n, T, cur_s1, msg_s1, w_nb1, w_half_bytes, gate_s1, eps); break;
     }
 }
 
-template <bool RANK64>
-static void launch_loop_ctrl_up_v4(
+template <ggml_type WT>
+static void dispatch_loop_ctrl_down(
+        cudaStream_t stream, const ggml_tensor * cur, const ggml_tensor * msg, const ggml_tensor * w_down,
+        ggml_tensor * gate, float eps) {
+    const int64_t n       = cur->ne[0];
+    const int64_t T       = cur->ne[1];
+    const int64_t rank    = w_down->ne[1];
+    const int64_t cur_s1  = cur->nb[1] / sizeof(float);
+    const int64_t msg_s1  = msg->nb[1] / sizeof(float);
+    const int64_t gate_s1 = gate->nb[1] / sizeof(float);
+    const size_t  wd_nb1  = w_down->nb[1];
+    const size_t  w_half  = loop_ctrl_half_row_bytes(WT, n);
+
+    const size_t w_align = (WT == GGML_TYPE_F32) ? 16 : (WT == GGML_TYPE_Q8_0) ? 2 : 8;
+    const bool w_ok = (WT == GGML_TYPE_Q8_0)
+        ? (n % QK8_0 == 0 && (uintptr_t) w_down->data % 2 == 0)
+        : (wd_nb1 % w_align == 0 && w_half % w_align == 0 && (uintptr_t) w_down->data % w_align == 0);
+    const bool down_v4 =
+        (n % 4 == 0) && w_ok &&
+        (cur->nb[1] % 16 == 0) && (msg->nb[1] % 16 == 0) &&
+        (((uintptr_t) cur->data | (uintptr_t) msg->data) % 16 == 0);
+
+    if (down_v4) {
+        if (n == 2304) {
+            constexpr int BS = 192; // exact 3 unrolled iterations (576 float4s / 192)
+            const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
+            launch_loop_ctrl_down_v4_t<BS, true, WT>(params, (int) T,
+                    (const float *) cur->data, (const float *) msg->data, (const char *) w_down->data, (float *) gate->data,
+                    (int) n, cur_s1, msg_s1, wd_nb1, w_half, gate_s1, eps);
+        } else if (n % 768 == 0) {
+            constexpr int BS = 192;
+            const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
+            launch_loop_ctrl_down_v4_t<BS, false, WT>(params, (int) T,
+                    (const float *) cur->data, (const float *) msg->data, (const char *) w_down->data, (float *) gate->data,
+                    (int) n, cur_s1, msg_s1, wd_nb1, w_half, gate_s1, eps);
+        } else {
+            constexpr int BS = 256;
+            const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
+            launch_loop_ctrl_down_v4_t<BS, false, WT>(params, (int) T,
+                    (const float *) cur->data, (const float *) msg->data, (const char *) w_down->data, (float *) gate->data,
+                    (int) n, cur_s1, msg_s1, wd_nb1, w_half, gate_s1, eps);
+        }
+    } else {
+        constexpr int BS = 256;
+        const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_down_f32_scalar<BS, WT>, params,
+                (const float *) cur->data, (const float *) msg->data, (const char *) w_down->data, (float *) gate->data,
+                (int) n, (int) T, cur_s1, msg_s1, wd_nb1, w_half, gate_s1, eps);
+    }
+}
+
+template <bool RANK64, ggml_type WGT, ggml_type WFT>
+static void launch_loop_ctrl_up_v4_t(
         const ggml_cuda_kernel_launch_params & params, int T,
         const float * cur, const float * msg, const float * gate,
-        const float * wg, const float * wf, float * dst,
+        const char * wg, const char * wf, float * dst,
         int n, int rank, int64_t cur_s1, int64_t msg_s1, int64_t gate_s1,
-        int64_t wg_s1, int64_t wf_s1, int64_t dst_s1) {
+        size_t wg_nb1, size_t wf_nb1, int64_t dst_s1) {
     switch (T) {
-        case 1: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<1, RANK64>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1); break;
-        case 2: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<2, RANK64>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1); break;
-        case 3: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<3, RANK64>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1); break;
-        case 4: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<4, RANK64>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1); break;
-        case 5: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<5, RANK64>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1); break;
-        default: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<0, RANK64>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1); break;
+        case 1: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<1, RANK64, WGT, WFT>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1); break;
+        case 2: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<2, RANK64, WGT, WFT>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1); break;
+        case 3: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<3, RANK64, WGT, WFT>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1); break;
+        case 4: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<4, RANK64, WGT, WFT>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1); break;
+        case 5: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<5, RANK64, WGT, WFT>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1); break;
+        default: ggml_cuda_kernel_launch(loop_ctrl_up_f32_v4<0, RANK64, WGT, WFT>, params, cur, msg, gate, wg, wf, dst, n, rank, T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1); break;
+    }
+}
+
+template <ggml_type WGT, ggml_type WFT>
+static void dispatch_loop_ctrl_up(
+        cudaStream_t stream, const ggml_tensor * cur, const ggml_tensor * msg, const ggml_tensor * gate,
+        const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * dst) {
+    const int64_t n       = cur->ne[0];
+    const int64_t T       = cur->ne[1];
+    const int64_t rank    = w_gain->ne[0];
+    const int64_t cur_s1  = cur->nb[1] / sizeof(float);
+    const int64_t msg_s1  = msg->nb[1] / sizeof(float);
+    const int64_t gate_s1 = gate->nb[1] / sizeof(float);
+    const int64_t dst_s1  = dst->nb[1] / sizeof(float);
+    const size_t  wg_nb1  = w_gain->nb[1];
+    const size_t  wf_nb1  = w_forget->nb[1];
+
+    const size_t wg_align = (WGT == GGML_TYPE_F32) ? 16 : (WGT == GGML_TYPE_Q8_0) ? 2 : 8;
+    const size_t wf_align = (WFT == GGML_TYPE_F32) ? 16 : (WFT == GGML_TYPE_Q8_0) ? 2 : 8;
+    const bool wg_ok = (WGT == GGML_TYPE_Q8_0)
+        ? (rank % QK8_0 == 0 && (uintptr_t) w_gain->data % 2 == 0)
+        : (wg_nb1 % wg_align == 0 && (uintptr_t) w_gain->data % wg_align == 0);
+    const bool wf_ok = (WFT == GGML_TYPE_Q8_0)
+        ? (rank % QK8_0 == 0 && (uintptr_t) w_forget->data % 2 == 0)
+        : (wf_nb1 % wf_align == 0 && (uintptr_t) w_forget->data % wf_align == 0);
+    const bool up_v4 =
+        (rank % 4 == 0) && wg_ok && wf_ok &&
+        (gate->nb[1] % 16 == 0) && ((uintptr_t) gate->data % 16 == 0);
+
+    if (up_v4) {
+        constexpr int ROWS_PER_BLOCK = 32;
+        const ggml_cuda_kernel_launch_params params(
+                dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 1, 1), dim3(256, 1, 1), 0, stream);
+        if (rank == 64) {
+            launch_loop_ctrl_up_v4_t<true, WGT, WFT>(params, (int) T,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                    (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data,
+                    (int) n, (int) rank, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1);
+        } else {
+            launch_loop_ctrl_up_v4_t<false, WGT, WFT>(params, (int) T,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                    (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data,
+                    (int) n, (int) rank, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1);
+        }
+    } else {
+        const int rows_per_block = 8;
+        const ggml_cuda_kernel_launch_params params(
+                dim3((unsigned) ((n + rows_per_block - 1) / rows_per_block), 1, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_up_f32_scalar<WGT, WFT>, params,
+                (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data,
+                (int) n, (int) rank, (int) T, cur_s1, msg_s1, gate_s1, wg_nb1, wf_nb1, dst_s1);
+    }
+}
+
+template <ggml_type WGT>
+static void dispatch_loop_ctrl_up_mixed(
+        cudaStream_t stream, const ggml_tensor * cur, const ggml_tensor * msg, const ggml_tensor * gate,
+        const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * dst) {
+    const int64_t n       = cur->ne[0];
+    const int64_t T       = cur->ne[1];
+    const int64_t rank    = w_gain->ne[0];
+    const int64_t cur_s1  = cur->nb[1] / sizeof(float);
+    const int64_t msg_s1  = msg->nb[1] / sizeof(float);
+    const int64_t gate_s1 = gate->nb[1] / sizeof(float);
+    const int64_t dst_s1  = dst->nb[1] / sizeof(float);
+    const int rows_per_block = 8;
+    const ggml_cuda_kernel_launch_params params(
+            dim3((unsigned) ((n + rows_per_block - 1) / rows_per_block), 1, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
+    switch (w_forget->type) {
+        case GGML_TYPE_F32:  ggml_cuda_kernel_launch(loop_ctrl_up_f32_scalar<WGT, GGML_TYPE_F32 >, params, (const float *) cur->data, (const float *) msg->data, (const float *) gate->data, (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data, (int) n, (int) rank, (int) T, cur_s1, msg_s1, gate_s1, w_gain->nb[1], w_forget->nb[1], dst_s1); break;
+        case GGML_TYPE_F16:  ggml_cuda_kernel_launch(loop_ctrl_up_f32_scalar<WGT, GGML_TYPE_F16 >, params, (const float *) cur->data, (const float *) msg->data, (const float *) gate->data, (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data, (int) n, (int) rank, (int) T, cur_s1, msg_s1, gate_s1, w_gain->nb[1], w_forget->nb[1], dst_s1); break;
+        case GGML_TYPE_BF16: ggml_cuda_kernel_launch(loop_ctrl_up_f32_scalar<WGT, GGML_TYPE_BF16>, params, (const float *) cur->data, (const float *) msg->data, (const float *) gate->data, (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data, (int) n, (int) rank, (int) T, cur_s1, msg_s1, gate_s1, w_gain->nb[1], w_forget->nb[1], dst_s1); break;
+        case GGML_TYPE_Q8_0: ggml_cuda_kernel_launch(loop_ctrl_up_f32_scalar<WGT, GGML_TYPE_Q8_0>, params, (const float *) cur->data, (const float *) msg->data, (const float *) gate->data, (const char *) w_gain->data, (const char *) w_forget->data, (float *) dst->data, (int) n, (int) rank, (int) T, cur_s1, msg_s1, gate_s1, w_gain->nb[1], w_forget->nb[1], dst_s1); break;
+        default: GGML_ABORT("ggml_cuda_op_loop_ctrl: unsupported w_forget type");
     }
 }
 
@@ -1840,78 +2033,31 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
     GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
 
-    const int64_t cur_s1  = cur->nb[1]/sizeof(float);
-    const int64_t msg_s1  = msg->nb[1]/sizeof(float);
-    const int64_t wd_s1   = w_down->nb[1]/sizeof(float);
-    const int64_t gate_s1 = gate->nb[1]/sizeof(float);
-    const int64_t wg_s1   = w_gain->nb[1]/sizeof(float);
-    const int64_t wf_s1   = w_forget->nb[1]/sizeof(float);
-    const int64_t dst_s1  = dst->nb[1]/sizeof(float);
-
     cudaStream_t stream = ctx.stream();
 
-    {
-        const bool down_v4 =
-            (n % 4 == 0) &&
-            (cur->nb[1] % 16 == 0) && (msg->nb[1] % 16 == 0) && (w_down->nb[1] % 16 == 0) &&
-            (((uintptr_t) cur->data | (uintptr_t) msg->data | (uintptr_t) w_down->data) % 16 == 0);
-        if (down_v4) {
-            if (n == 2304) {
-                constexpr int BS = 192; // exact 3 unrolled iterations (576 float4s / 192)
-                const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
-                launch_loop_ctrl_down_v4<BS, true>(params, (int) T,
-                        (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data,
-                        (int) n, cur_s1, msg_s1, wd_s1, gate_s1, eps);
-            } else if (n % 768 == 0) {
-                constexpr int BS = 192;
-                const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
-                launch_loop_ctrl_down_v4<BS, false>(params, (int) T,
-                        (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data,
-                        (int) n, cur_s1, msg_s1, wd_s1, gate_s1, eps);
-            } else {
-                constexpr int BS = 256;
-                const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
-                launch_loop_ctrl_down_v4<BS, false>(params, (int) T,
-                        (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data,
-                        (int) n, cur_s1, msg_s1, wd_s1, gate_s1, eps);
-            }
-        } else {
-            constexpr int BS = 256;
-            const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 1, 1), dim3(BS, 1, 1), 0, stream);
-            ggml_cuda_kernel_launch(loop_ctrl_down_f32_scalar<BS>, params,
-                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data,
-                    (int) n, (int) T, cur_s1, msg_s1, wd_s1, gate_s1, eps);
-        }
+    switch (w_down->type) {
+        case GGML_TYPE_F32:  dispatch_loop_ctrl_down<GGML_TYPE_F32 >(stream, cur, msg, w_down, gate, eps); break;
+        case GGML_TYPE_F16:  dispatch_loop_ctrl_down<GGML_TYPE_F16 >(stream, cur, msg, w_down, gate, eps); break;
+        case GGML_TYPE_BF16: dispatch_loop_ctrl_down<GGML_TYPE_BF16>(stream, cur, msg, w_down, gate, eps); break;
+        case GGML_TYPE_Q8_0: dispatch_loop_ctrl_down<GGML_TYPE_Q8_0>(stream, cur, msg, w_down, gate, eps); break;
+        default: GGML_ABORT("ggml_cuda_op_loop_ctrl: unsupported w_down type");
     }
 
-    {
-        const bool up_v4 =
-            (rank % 4 == 0) &&
-            (gate->nb[1] % 16 == 0) && (w_gain->nb[1] % 16 == 0) && (w_forget->nb[1] % 16 == 0) &&
-            (((uintptr_t) gate->data | (uintptr_t) w_gain->data | (uintptr_t) w_forget->data) % 16 == 0);
-        if (up_v4) {
-            constexpr int ROWS_PER_BLOCK = 32;
-            const ggml_cuda_kernel_launch_params params(
-                    dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 1, 1), dim3(256, 1, 1), 0, stream);
-            if (rank == 64) {
-                launch_loop_ctrl_up_v4<true>(params, (int) T,
-                        (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
-                        (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
-                        (int) n, (int) rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1);
-            } else {
-                launch_loop_ctrl_up_v4<false>(params, (int) T,
-                        (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
-                        (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
-                        (int) n, (int) rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1);
-            }
-        } else {
-            const int rows_per_block = 8;
-            const ggml_cuda_kernel_launch_params params(
-                    dim3((unsigned) ((n + rows_per_block - 1) / rows_per_block), 1, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
-            ggml_cuda_kernel_launch(loop_ctrl_up_f32_scalar, params,
-                    (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
-                    (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
-                    (int) n, (int) rank, (int) T, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1);
+    if (w_gain->type == w_forget->type) {
+        switch (w_gain->type) {
+            case GGML_TYPE_F32:  dispatch_loop_ctrl_up<GGML_TYPE_F32,  GGML_TYPE_F32 >(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            case GGML_TYPE_F16:  dispatch_loop_ctrl_up<GGML_TYPE_F16,  GGML_TYPE_F16 >(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            case GGML_TYPE_BF16: dispatch_loop_ctrl_up<GGML_TYPE_BF16, GGML_TYPE_BF16>(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            case GGML_TYPE_Q8_0: dispatch_loop_ctrl_up<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            default: GGML_ABORT("ggml_cuda_op_loop_ctrl: unsupported w_gain/w_forget type");
+        }
+    } else {
+        switch (w_gain->type) {
+            case GGML_TYPE_F32:  dispatch_loop_ctrl_up_mixed<GGML_TYPE_F32 >(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            case GGML_TYPE_F16:  dispatch_loop_ctrl_up_mixed<GGML_TYPE_F16 >(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            case GGML_TYPE_BF16: dispatch_loop_ctrl_up_mixed<GGML_TYPE_BF16>(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            case GGML_TYPE_Q8_0: dispatch_loop_ctrl_up_mixed<GGML_TYPE_Q8_0>(stream, cur, msg, gate, w_gain, w_forget, dst); break;
+            default: GGML_ABORT("ggml_cuda_op_loop_ctrl: unsupported w_gain type");
         }
     }
 }

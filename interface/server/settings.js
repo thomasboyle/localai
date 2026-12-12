@@ -16,6 +16,7 @@ const DEFAULTS = {
   threads: 8,
   llama_server_path: 'D:\\C++\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe',
   inkling_llama_server_path: 'D:\\C++\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe',
+  inkling_moe_ot: '',
   llama_port: 8081,
   models_folder: 'D:\\C++\\LocalAI\\models',
   ui_port: 3847,

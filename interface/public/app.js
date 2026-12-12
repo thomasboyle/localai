@@ -1970,6 +1970,7 @@ const SETTINGS_FIELDS = [
   ['threads', 'number', 'Threads'],
   ['llama_server_path', 'text', 'llama-server path'],
   ['inkling_llama_server_path', 'text', 'Inkling 2 accelerated llama-server path'],
+  ['inkling_moe_ot', 'text', 'Inkling 2 Mini -ot override (blank = default 8 GB GP104 split)'],
   ['llama_port', 'number', 'llama-server port'],
   ['models_folder', 'text', 'Models folder'],
   ['default_model', 'model-default', 'Default model (fresh session)'],

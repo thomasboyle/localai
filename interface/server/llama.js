@@ -489,6 +489,8 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
   }
   if (isInkling2Mini) {
     extrasRaw = stripExtrasFlags(extrasRaw, ['-fit', '--fit', '-fitt', '--fit-target', '-fitc', '--fit-ctx', '-ub', '--ubatch-size', '-tb', '--threads-batch', '-ot', '--override-tensor', '-lm', '--load-mode', '--no-op-offload', '--spec-type', '--spec-ngram-simple-size-n', '--spec-ngram-simple-size-m', '-ctk', '--cache-type-k', '-ctv', '--cache-type-v']);
+    const moeOt = (settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim()) ||
+      'blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU';
     extrasRaw.push(
       '-fit', 'off',
       '--no-op-offload',
@@ -497,7 +499,7 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
       '-ub', '512',
       '-ctk', 'q4_0',
       '-ctv', 'q4_0',
-      '-ot', 'blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU',
+      '-ot', moeOt,
       // size_m must be >= size_n or ngram-simple never emits a draft. 48-token
       // verifies stall a ~15 t/s model for several seconds on a miss.
       '--spec-type', 'ngram-simple',
