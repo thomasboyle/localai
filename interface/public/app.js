@@ -480,11 +480,27 @@ const vlist = new VirtualList($('messages'), {
   getKey: (m) => m.id,
 });
 
+const PREFILL_NOTE = 'Reading the prompt…';
+
+function dropPrefillNote(asst, remove) {
+  if (!asst || !asst._prefillNote) return;
+  asst._prefillNote = false;
+  const segs = ensureSegments(asst);
+  const last = segs[segs.length - 1];
+  if (!(last && last.kind === 'thinking' && last.text === PREFILL_NOTE)) return;
+  if (remove) segs.pop();
+  else {
+    last.text = '';
+    touchSegment(asst, last);
+  }
+}
+
 function setMetrics(m) {
   state.metrics = m;
   const el = $('metrics');
   if (!m) { el.textContent = ''; return; }
   const parts = [];
+  if (m.phase === 'prefill') parts.push('reading prompt');
   if (m.prompt_n != null) parts.push(`prompt ${m.prompt_n}`);
   if (m.predicted_n != null) parts.push(`out ${m.predicted_n}`);
   if (m.prompt_per_second != null) parts.push(`prefill ${Number(m.prompt_per_second).toFixed(1)} t/s`);
@@ -1554,7 +1570,15 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
         asst.content = '';
         firstAnswerAt = null;
         vlist.updateItem(asst);
+      } else if (ev.type === 'heartbeat') {
+        if (firstTokenAt == null && ev.state === 'thinking' && !asst._prefillNote) {
+          appendThinking(asst, PREFILL_NOTE, 0);
+          asst._prefillNote = true;
+          setMetrics({ phase: 'prefill' });
+          vlist.updateItem(asst);
+        }
       } else if (ev.type === 'delta') {
+        dropPrefillNote(asst, true);
         if (firstTokenAt == null) {
           // TTFT: first model token of any kind (answer text counts when there is no thinking)
           firstTokenAt = performance.now();
@@ -1564,6 +1588,7 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
         pending.push({ kind: 'text', text: ev.content || '' });
         scheduleFlush();
       } else if (ev.type === 'reasoning_delta') {
+        dropPrefillNote(asst, false);
         if (firstTokenAt == null) {
           // TTFT is the first token of any kind; thinking counts as a token
           firstTokenAt = performance.now();
@@ -1631,6 +1656,14 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
         vlist.updateItem(asst);
       } else if (ev.type === 'interrupted') {
         flushDom();
+        endThinking(asst);
+        vlist.updateItem(asst);
+      } else if (ev.type === 'done') {
+        flushDom();
+        if (ev.content && !answerText(asst).trim()) {
+          dropPrefillNote(asst, true);
+          appendText(asst, ev.content);
+        }
         endThinking(asst);
         vlist.updateItem(asst);
       } else if (ev.type === 'error') {
@@ -2642,9 +2675,14 @@ async function boot() {
       else showModelInlineError('Default model not found in models folder: ' + String(def).split(/[/\\]/).pop());
     }
   }
+  // One model is already the picker value, and choosing it again does not fire change.
+  if (!toLoad && sessionPick !== '' && state.models.length === 1) {
+    toLoad = state.models[0].path;
+  }
   if (toLoad) {
     $('model-select').value = toLoad;
-    selectModelAuto(toLoad, { reason: sessionPick !== null ? 'session' : 'default' });
+    const reason = sessionPick ? 'session' : (state.settings?.default_model ? 'default' : 'only');
+    selectModelAuto(toLoad, { reason });
   }
   await refreshChats();
   // Fresh open: no chat selected → centred empty state (do not auto-select first chat)

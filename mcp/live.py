@@ -1298,7 +1298,8 @@ class LiveSession:
         self.simulate = simulate
         self.max_steps = int(getattr(cfg, "max_steps", 0) or self.MAX_STEPS)
         # Supervision is by PROGRESS, not by wall clock: a turn is only 'stuck' after idle_limit seconds
-        # with no event at all (no token, no timing, no tool event). Heartbeats tell the host we are alive.
+        # with no token and the llama slot idle. Prefill emits nothing until the first token, so a busy
+        # slot is progress. Heartbeats tell the host we are alive.
         self.idle_limit, self.tool_limit, self.heartbeat = idle_limit, tool_limit, heartbeat
         self.ignore = tuple(ignore)
         self.last_activity = time.monotonic()
@@ -1444,6 +1445,30 @@ class LiveSession:
         except OSError:
             self.log_path = None
 
+    def _llama_root(self) -> str:
+        url = str(getattr(self.cfg, "url", "") or "").rstrip("/")
+        if url.endswith("/v1"):
+            url = url[:-3]
+        return url
+
+    async def _model_busy(self) -> bool:
+        root = self._llama_root()
+        if not root:
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                r = await client.get(root + "/slots")
+            if r.status_code != 200:
+                return False
+            data = r.json()
+            if isinstance(data, dict):
+                data = data.get("slots") or data.get("value") or []
+            if not isinstance(data, list):
+                return False
+            return any(isinstance(s, dict) and s.get("is_processing") for s in data)
+        except Exception:
+            return False
+
     async def _watchdog(self) -> None:
         """Heartbeats while busy; cancels a generation only after real silence, and a tool only after tool_limit."""
         try:
@@ -1457,6 +1482,11 @@ class LiveSession:
                         self.on_event({"type": "heartbeat", "state": self.state, "idle_s": round(idle, 1), "burst": self._burst_id})
                     except Exception:
                         pass
+                if (self.state == "thinking" and self.gen_task and not self.gen_task.done()
+                        and idle > 5 and await self._model_busy()):
+                    # Prompt eval can run for minutes with no SSE bytes. The slot is working.
+                    self.last_activity = time.monotonic()
+                    idle = 0.0
                 if self.state == "thinking" and idle > self.idle_limit and self.gen_task and not self.gen_task.done():
                     self._stalled = True
                     self.emit({"type": "stalled", "idle_s": round(idle, 1), "what": "model"})

@@ -141,6 +141,17 @@ class AgentBridge {
         AI_WORKSPACE: opts.workdir || process.env.AI_WORKSPACE || path.resolve(path.dirname(agent), '..'),
       },
     });
+    this.proc.on('error', (err) => {
+      this.status.running = false;
+      this.status.live = false;
+      this.status.error = String(err.message || err);
+      this.proc = null;
+      this._turnBusy = false;
+      this._emit({ type: 'error', error: this.status.error });
+      for (const w of this._readyWaiters) w.reject(err);
+      this._readyWaiters = [];
+    });
+    this.proc.stdin.on('error', () => {});
     this.proc.stdout.setEncoding('utf8');
     this.proc.stderr.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk) => this._onStdout(chunk));
@@ -344,6 +355,10 @@ class AgentBridge {
     let interrupted = false;
     let abortAt = 0;
     const onEv = (ev) => {
+      if (ev.type === 'heartbeat') {
+        if (typeof emit === 'function') emit(ev);
+        return;
+      }
       if (INTERNAL.has(ev.type)) return;
       if (ev.turn_id && ev.turn_id !== turnId && (ev.type === 'done' || ev.type === 'error')) {
         // ignore other turns

@@ -800,6 +800,14 @@ async function selectModel(settings, modelPath, mmprojPath) {
       lineBuf = parts.pop() || '';
       for (const line of parts) parseServerLine(line, gen);
     };
+    child.on('error', (err) => {
+      if (state.child === child) state.child = null;
+      if (gen === state.loadGen && state.phase !== 'ready') {
+        state.lastError = String(err.message || err);
+        state.starting = false;
+        emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
+      }
+    });
     child.stdout.on('data', onChunk);
     child.stderr.on('data', onChunk);
 

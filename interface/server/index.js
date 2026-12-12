@@ -5,7 +5,7 @@ const path = require('path');
 const { URL } = require('url');
 const crypto = require('crypto');
 
-const { PUBLIC, ensureDirs, DATA } = require('./paths');
+const { PUBLIC, ensureDirs, DATA, REPO_ROOT } = require('./paths');
 const settingsStore = require('./settings');
 const chats = require('./chats');
 const models = require('./models');
@@ -51,12 +51,12 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     return agentBridge.status;
   }
   if (agentBridge.status.running) await agentBridge.stop();
-  const workdir = process.env.AI_WORKSPACE || 'D:\\C++\\LocalAI';
+  const workdir = process.env.AI_WORKSPACE || REPO_ROOT;
   const port = (llama.state && llama.state.port) || s.llama_port || 8081;
   const alwaysAllow = Object.entries(s.mcp_always_allow || {})
     .filter(([, v]) => v)
     .map(([k]) => k);
-  const agentPath = s.mcp_agent_path || 'D:\\C++\\LocalAI\\mcp\\agent.py';
+  const agentPath = s.mcp_agent_path || path.join(REPO_ROOT, 'mcp', 'agent.py');
   await agentBridge.start({
     pythonPath: s.mcp_python_path || 'python',
     agentPath,
@@ -153,7 +153,7 @@ async function handleApi(req, res, url) {
       running: agentBridge.status.running,
       error: agentBridge.status.error,
       serverPath: agentBridge.status.serverPath || settings.mcp_server_path,
-      agentPath: agentBridge.status.agentPath || settings.mcp_agent_path || 'D:\\C++\\LocalAI\\mcp\\agent.py',
+      agentPath: agentBridge.status.agentPath || settings.mcp_agent_path || path.join(REPO_ROOT, 'mcp', 'agent.py'),
       simulate: agentBridge.status.simulate,
       live: Boolean(agentBridge.status.live),
       harness: harnessName(),
