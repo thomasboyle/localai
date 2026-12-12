@@ -1850,6 +1850,7 @@ function describeOffloadHint(m, mode) {
   const modeLabel = mode === 'manual' ? 'Manual -ngl' : 'Auto';
   if (!m) return modeLabel + ': select a model to see layers / MoE experts / VRAM fit.';
   const bits = [];
+  if (m.isInkling) bits.push('Inkling2 GP104 CUDA kernel');
   if (m.layers != null) bits.push(m.layers + ' layers');
   if (m.isMoE) bits.push('MoE ' + m.expertCount + ' experts (' + m.expertUsed + ' active)');
   else bits.push('dense');
@@ -1909,13 +1910,16 @@ function setModelStatusDot(stateName, aria) {
   dot.setAttribute('aria-label', aria || ('Model status: ' + s));
 }
 
-function updateModelPickerTooltip({ file, port, health, phase, percent, adopted } = {}) {
+function updateModelPickerTooltip({ file, port, health, phase, percent, adopted, inklingKernel } = {}) {
   const tip = [];
   if (file) tip.push('File: ' + file);
   if (port != null && port !== '') tip.push('Port: ' + port);
   if (health) tip.push('Health: ' + health);
   if (phase) tip.push('Phase: ' + phase + (percent != null ? ' ' + percent + '%' : ''));
   if (adopted) tip.push('Adopted');
+  if (inklingKernel && inklingKernel.active) {
+    tip.push(inklingKernel.warning ? 'Kernel: Inkling2 CUDA (rebuild needed)' : 'Kernel: Inkling2 GP104 CUDA');
+  }
   const text = tip.join(' · ') || 'No model loaded';
   const root = $('model-picker');
   if (root) root.title = text;
@@ -1965,6 +1969,7 @@ const SETTINGS_FIELDS = [
   ['gpu_layers', 'gpu-offload', 'GPU offload'],
   ['threads', 'number', 'Threads'],
   ['llama_server_path', 'text', 'llama-server path'],
+  ['inkling_llama_server_path', 'text', 'Inkling 2 accelerated llama-server path'],
   ['llama_port', 'number', 'llama-server port'],
   ['models_folder', 'text', 'Models folder'],
   ['default_model', 'model-default', 'Default model (fresh session)'],
@@ -2176,11 +2181,15 @@ async function refreshLlamaStatus() {
       }
     }
     $('model-status').textContent = st.probe?.ok
-      ? `Model: ${name} · :${st.port}${st.adopted ? ' (adopted)' : ''}${st.vision ? ' · vision' : ''}${st.phase && st.phase !== 'ready' ? ' · ' + st.phase : ''}`
+      ? `Model: ${name} · :${st.port}${st.adopted ? ' (adopted)' : ''}${st.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}${st.vision ? ' · vision' : ''}${st.phase && st.phase !== 'ready' ? ' · ' + st.phase : ''}`
       : 'Model: not running';
     if (st.probe?.ok && (st.phase === 'ready' || !st.starting)) {
       setModelStatusDot('ready', 'Model status: ready');
       updateModelQuantTag(st.modelPath || $('model-select')?.value);
+      const errEl = $('model-load-error');
+      if (errEl && st.inklingKernel?.warning) {
+        errEl.textContent = st.inklingKernel.warning;
+      }
       updateModelPickerTooltip({
         file: name,
         port: st.port,
@@ -2188,10 +2197,11 @@ async function refreshLlamaStatus() {
         phase: st.phase || 'Ready',
         percent: 100,
         adopted: !!st.adopted,
+        inklingKernel: st.inklingKernel,
       });
     } else if (!state.modelReady && !(state.loadAbort && !state.loadAbort.signal.aborted)) {
       setModelStatusDot('idle', 'Model status: idle');
-      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle' });
+      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle', inklingKernel: st.inklingKernel });
     }
   } catch {
     $('model-status').textContent = 'Model: unreachable';
@@ -2412,8 +2422,12 @@ async function selectModelAuto(modelPath, { reason } = {}) {
           state.modelReady = true;
           setSendEnabled(true);
           const name = (ev.modelPath || modelPath || '').split(/[/\\]/).pop();
-          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}`;
+          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}${ev.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}`;
           updateModelQuantTag(ev.modelPath || modelPath);
+          if (ev.inklingKernel?.warning) {
+            const errEl = $('model-load-error');
+            if (errEl) errEl.textContent = ev.inklingKernel.warning;
+          }
           updateModelPickerTooltip({
             file: name,
             port: ev.port,
@@ -2421,6 +2435,7 @@ async function selectModelAuto(modelPath, { reason } = {}) {
             phase: 'Ready',
             percent: 100,
             adopted: !!ev.adopted,
+            inklingKernel: ev.inklingKernel,
           });
         }
         if (ev.phase === 'error') {

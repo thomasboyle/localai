@@ -83,6 +83,10 @@ function pairMmproj(files, opts = {}) {
           : `fit will pack layers after ${ctx} KV`,
       };
     }
+    const isInkling = Boolean(
+      (meta && /^inkling2/i.test(String(meta.architecture || ''))) ||
+      /inkling/i.test(m.name)
+    );
     return {
       path: m.path,
       name: m.name,
@@ -91,6 +95,7 @@ function pairMmproj(files, opts = {}) {
       mmproj: paired ? paired.path : null,
       visionCapable: Boolean(paired),
       architecture: meta ? meta.architecture : null,
+      isInkling,
       layers: meta ? meta.layers : null,
       isMoE: Boolean(meta && meta.isMoE),
       expertCount: meta ? meta.expertCount : 0,

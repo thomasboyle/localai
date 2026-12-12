@@ -3,13 +3,16 @@ const { spawn, execFile } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { DATA } = require('./paths');
+const { DATA, REPO_ROOT, KERNELS_DIR } = require('./paths');
+const { readGgufMeta } = require('./ggufMeta');
 
 const state = {
   child: null,
   adopted: false,
   modelPath: null,
   mmprojPath: null,
+  serverPath: null,
+  inklingKernel: null,
   port: 8081,
   starting: false,
   lastError: null,
@@ -32,6 +35,8 @@ function emit(ev) {
     percent: state.percent,
     message: state.message,
     modelPath: state.modelPath,
+    serverPath: state.serverPath,
+    inklingKernel: state.inklingKernel,
     port: state.port,
     ready: state.phase === 'ready',
     ...ev,
@@ -96,7 +101,7 @@ function findRunningServers() {
     const ps = `
 Get-CimInstance Win32_Process |
   Where-Object { $_.Name -match 'llama-server' } |
-  Select-Object ProcessId,Name,CommandLine |
+  Select-Object ProcessId,Name,ExecutablePath,CommandLine |
   ConvertTo-Json -Compress
 `;
     execFile(
@@ -134,7 +139,191 @@ function samePath(a, b) {
   return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 }
 
+/**
+ * Detect whether a GGUF is an Inkling 2 model using GGUF metadata first
+ * (`general.architecture` = `inkling2` / `inkling2_loop`) with filename fallback.
+ */
+function detectInklingModel(modelPath) {
+  const base = path.basename(modelPath || '');
+  let arch = '';
+  let layers = null;
+  let emb = null;
+  if (modelPath && fs.existsSync(modelPath)) {
+    try {
+      const meta = readGgufMeta(modelPath);
+      if (meta) {
+        arch = String(meta.architecture || '');
+        layers = meta.layers;
+        emb = meta.embeddingLength;
+      }
+    } catch { /* fall back to filename */ }
+  }
+  const archIsInkling = /^inkling2/i.test(arch);
+  const nameIsInkling = /inkling/i.test(base);
+  const isInkling = archIsInkling || nameIsInkling;
+  const isInkling2Mini =
+    /inkling[-_\s]?2[-_\s]?mini/i.test(base) ||
+    (/^inkling2_loop$/i.test(arch) && (layers == null || layers === 24) && (emb == null || emb === 2304));
+  return { isInkling, isInkling2Mini, architecture: arch || null };
+}
+
+function hasCudaBackendLib(serverPath) {
+  if (!serverPath) return false;
+  const dir = path.dirname(serverPath);
+  for (const name of ['ggml-cuda.dll', 'libggml-cuda.so', 'libggml-cuda.dylib']) {
+    if (fs.existsSync(path.join(dir, name))) return true;
+  }
+  return false;
+}
+
+function findLlamaCppRoot(serverPath) {
+  const candidates = [];
+  if (serverPath) {
+    let cur = path.dirname(path.resolve(serverPath));
+    for (let i = 0; i < 6; i++) {
+      if (fs.existsSync(path.join(cur, 'ggml', 'src', 'ggml-cuda'))) {
+        candidates.push(cur);
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  const repoLlama = path.join(REPO_ROOT, 'llama.cpp');
+  if (fs.existsSync(path.join(repoLlama, 'ggml', 'src', 'ggml-cuda'))) {
+    candidates.push(repoLlama);
+  }
+  return candidates[0] || null;
+}
+
+function inspectInklingKernelState(serverPath) {
+  const kernelSrc = path.join(KERNELS_DIR, 'inkling2.cu');
+  const kernelHdr = path.join(KERNELS_DIR, 'inkling2.cuh');
+  const binDir = path.dirname(serverPath);
+  const cudaLib = ['ggml-cuda.dll', 'libggml-cuda.so', 'libggml-cuda.dylib']
+    .map((n) => path.join(binDir, n))
+    .find((p) => fs.existsSync(p)) || null;
+  const cudaDllFound = Boolean(cudaLib);
+  const llamaRoot = findLlamaCppRoot(serverPath);
+  const targetCu = llamaRoot ? path.join(llamaRoot, 'ggml', 'src', 'ggml-cuda', 'inkling2.cu') : null;
+  const targetCuh = llamaRoot ? path.join(llamaRoot, 'ggml', 'src', 'ggml-cuda', 'inkling2.cuh') : null;
+
+  let sourceInSync = null;
+  let binaryUpToDate = null;
+  let warning = null;
+
+  if (fs.existsSync(kernelSrc)) {
+    const srcMtime = fs.statSync(kernelSrc).mtimeMs;
+    if (targetCu && fs.existsSync(targetCu)) {
+      try {
+        const sameCu = fs.readFileSync(kernelSrc).equals(fs.readFileSync(targetCu));
+        const sameCuh = !fs.existsSync(kernelHdr) || !targetCuh || !fs.existsSync(targetCuh) ||
+          fs.readFileSync(kernelHdr).equals(fs.readFileSync(targetCuh));
+        sourceInSync = sameCu && sameCuh;
+      } catch { /* ignore read error */ }
+    }
+    const compiledArtifact = cudaLib || serverPath;
+    if (compiledArtifact && fs.existsSync(compiledArtifact)) {
+      binaryUpToDate = fs.statSync(compiledArtifact).mtimeMs >= srcMtime - 1000;
+    }
+    if (sourceInSync === false) {
+      warning = 'kernels/inkling2.cu differs from llama.cpp/ggml/src/ggml-cuda/inkling2.cu — copy and rebuild build-cuda-inkling2 to activate the latest GP104 kernel';
+    } else if (binaryUpToDate === false) {
+      warning = 'kernels/inkling2.cu is newer than compiled CUDA binary — rebuild build-cuda-inkling2 to activate the latest GP104 kernel';
+    }
+  }
+
+  return {
+    active: true,
+    accelerated: true,
+    serverPath,
+    cudaDllFound,
+    sourceInSync,
+    binaryUpToDate,
+    warning,
+  };
+}
+
+/**
+ * Always resolve the accelerated Inkling 2 CUDA llama-server binary when an Inkling
+ * model is selected, refusing to silently fall back to a CPU-only build.
+ */
+function resolveServerBinary(settings, inklingInfo) {
+  if (!inklingInfo || !inklingInfo.isInkling) {
+    return {
+      serverPath: settings.llama_server_path,
+      inklingKernel: { active: false, accelerated: false },
+    };
+  }
+
+  const exeName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
+  const candidates = [];
+  const pushUnique = (p) => {
+    if (!p) return;
+    if (!candidates.some((x) => samePath(x, p))) candidates.push(p);
+  };
+
+  // 1. Explicit Inkling 2 accelerated server path from settings
+  if (settings.inkling_llama_server_path) pushUnique(settings.inkling_llama_server_path);
+
+  // 2. Repo-local build-cuda-inkling2 checkout
+  pushUnique(path.join(REPO_ROOT, 'llama.cpp', 'build-cuda-inkling2', 'bin', 'Release', exeName));
+  pushUnique(path.join(REPO_ROOT, 'llama.cpp', 'build-cuda-inkling2', 'bin', exeName));
+
+  // 3. Sibling build-cuda-inkling2 inside the same llama.cpp tree as settings.llama_server_path
+  const configuredRoot = findLlamaCppRoot(settings.llama_server_path);
+  if (configuredRoot) {
+    pushUnique(path.join(configuredRoot, 'build-cuda-inkling2', 'bin', 'Release', exeName));
+    pushUnique(path.join(configuredRoot, 'build-cuda-inkling2', 'bin', exeName));
+  }
+
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      const info = inspectInklingKernelState(cand);
+      return { serverPath: cand, inklingKernel: info };
+    }
+  }
+
+  // 4. Fallback to settings.llama_server_path ONLY if it is a CUDA build
+  const fallback = settings.llama_server_path;
+  if (fallback && fs.existsSync(fallback) && (hasCudaBackendLib(fallback) || /inkling2|cuda/i.test(fallback))) {
+    const info = inspectInklingKernelState(fallback);
+    if (!/inkling2/i.test(fallback) && !info.warning) {
+      info.warning = 'Using CUDA llama-server outside build-cuda-inkling2; verify kernels/inkling2.cu is compiled into this build';
+    }
+    return { serverPath: fallback, inklingKernel: info };
+  }
+
+  const expected = settings.inkling_llama_server_path ||
+    path.join(REPO_ROOT, 'llama.cpp', 'build-cuda-inkling2', 'bin', exeName);
+  throw new Error(
+    `Accelerated Inkling 2 CUDA llama-server not found (expected ${expected}). ` +
+    'Build llama.cpp/build-cuda-inkling2 with kernels/inkling2.cu or set inkling_llama_server_path in Settings.'
+  );
+}
+
+function isAcceleratedInklingProcess(procInfo, expectedServerPath) {
+  if (!procInfo || !expectedServerPath) return false;
+  if (!procInfo.ExecutablePath || !samePath(procInfo.ExecutablePath, expectedServerPath)) return false;
+  const cmd = String(procInfo.CommandLine || '');
+  if (/(?:^|\s)(?:-ngl|--n-gpu-layers|--gpu-layers)\s+0(?:\s|$)/i.test(cmd)) return false;
+  if (/(?:^|\s)(?:-dev|--device)\s+none(?:\s|$)/i.test(cmd)) return false;
+  if (/(?:^|\s)--no-cuda-graph(?:\s|$)/i.test(cmd)) return false;
+  return true;
+}
+
 async function adoptIfMatching(settings, modelPath) {
+  const inklingInfo = detectInklingModel(modelPath);
+  let resolved = null;
+  if (inklingInfo.isInkling) {
+    try {
+      resolved = resolveServerBinary(settings, inklingInfo);
+    } catch {
+      resolved = null;
+    }
+  }
+
   const servers = await findRunningServers();
   for (const s of servers) {
     const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
@@ -142,28 +331,50 @@ async function adoptIfMatching(settings, modelPath) {
     const probeResult = await probe(port);
     if (!probeResult.ok) continue;
     const sameModel = !modelPath || (model && samePath(model, modelPath));
-    if (sameModel || !modelPath) {
-      state.child = null;
-      state.adopted = true;
-      state.modelPath = model || modelPath;
-      state.port = port;
-      state.startedAt = Date.now();
-      state.lastError = null;
-      state.phase = 'ready';
-      state.percent = 100;
-      state.message = 'Adopted';
-      return { adopted: true, pid: s.ProcessId, port, model: state.modelPath, props: probeResult.props };
+    if (!sameModel && modelPath) continue;
+
+    const effectiveModel = model || modelPath;
+    const effectiveInkling = detectInklingModel(effectiveModel);
+    if (effectiveInkling.isInkling) {
+      let target = resolved;
+      if (!target) {
+        try { target = resolveServerBinary(settings, effectiveInkling); } catch { continue; }
+      }
+      if (!isAcceleratedInklingProcess(s, target.serverPath)) continue;
+      state.serverPath = target.serverPath;
+      state.inklingKernel = target.inklingKernel;
+    } else {
+      state.serverPath = s.ExecutablePath || settings.llama_server_path;
+      state.inklingKernel = { active: false, accelerated: false };
     }
+
+    state.child = null;
+    state.adopted = true;
+    state.modelPath = effectiveModel;
+    state.port = port;
+    state.startedAt = Date.now();
+    state.lastError = null;
+    state.phase = 'ready';
+    state.percent = 100;
+    state.message = effectiveInkling.isInkling ? 'Adopted (Inkling 2 CUDA kernel)' : 'Adopted';
+    return { adopted: true, pid: s.ProcessId, port, model: state.modelPath, props: probeResult.props, inklingKernel: state.inklingKernel };
   }
   const p = await probe(settings.llama_port);
   if (p.ok) {
-    // Only treat as adopt-for-model if props/model match or modelPath unset
+    // Only treat as adopt-for-model if props/model match or modelPath unset.
+    // Never blindly adopt an Inkling model by port without verifying the accelerated binary.
     const propsPath = p.props && (p.props.model_path || p.props.model_alias);
+    const effectiveModel = modelPath || propsPath || state.modelPath;
+    if (detectInklingModel(effectiveModel).isInkling) {
+      return null;
+    }
     if (!modelPath || (propsPath && samePath(propsPath, modelPath))) {
       state.adopted = true;
       state.child = null;
       state.port = settings.llama_port;
-      state.modelPath = modelPath || propsPath || state.modelPath;
+      state.modelPath = effectiveModel;
+      state.serverPath = settings.llama_server_path;
+      state.inklingKernel = { active: false, accelerated: false };
       state.startedAt = Date.now();
       state.phase = 'ready';
       state.percent = 100;
@@ -221,11 +432,13 @@ function stripExtrasFlags(extras, names, { stripValues = true } = {}) {
  * - Dense models: same -ngl auto + -fit path.
  * - Manual numeric gpu_layers: pass -ngl N and turn fit off (fit aborts when ngl is set).
  */
-function buildArgs(settings, modelPath, mmprojPath) {
+function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
   const ctx = Number(settings.context_size) || 32768;
-  const isInkling2Loop = /inkling-2-mini/i.test(path.basename(modelPath || ''));
-  const autoNgl = isGpuLayersAuto(settings.gpu_layers) && !isInkling2Loop;
-  const nglArg = isInkling2Loop ? '99' : (autoNgl ? 'auto' : String(settings.gpu_layers));
+  const info = inklingInfo || detectInklingModel(modelPath);
+  const isInkling = Boolean(info.isInkling);
+  const isInkling2Mini = Boolean(info.isInkling2Mini);
+  const autoNgl = isGpuLayersAuto(settings.gpu_layers) && !isInkling;
+  const nglArg = isInkling ? '99' : (autoNgl ? 'auto' : String(settings.gpu_layers));
 
   const args = [
     '-m', modelPath,
@@ -237,7 +450,8 @@ function buildArgs(settings, modelPath, mmprojPath) {
     '--metrics',
     '--no-ui',
   ];
-  if (settings.flash_attn) args.push('-fa', 'on');
+  // Inkling 2 always uses GPU flash attention + fused CUDA kernels regardless of settings toggle.
+  if (isInkling || settings.flash_attn) args.push('-fa', 'on');
   if (settings.parallel_slots) args.push('-np', String(settings.parallel_slots));
   if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
   // Extract <think>/channel thought into reasoning_content for every thinking model.
@@ -269,7 +483,11 @@ function buildArgs(settings, modelPath, mmprojPath) {
   } catch (e) { /* no MTP pairing */ }
 
   let extrasRaw = Array.isArray(settings.extra_args) ? settings.extra_args.slice() : [];
-  if (isInkling2Loop) {
+  if (isInkling) {
+    // Strip any flags that could disable GPU execution, CUDA graphs, or override Inkling 2 tuning.
+    extrasRaw = stripExtrasFlags(extrasRaw, ['-dev', '--device', '--no-cuda-graph']);
+  }
+  if (isInkling2Mini) {
     extrasRaw = stripExtrasFlags(extrasRaw, ['-fit', '--fit', '-fitt', '--fit-target', '-fitc', '--fit-ctx', '-ub', '--ubatch-size', '-tb', '--threads-batch', '-ot', '--override-tensor', '-lm', '--load-mode', '--no-op-offload', '--spec-type', '--spec-ngram-simple-size-n', '--spec-ngram-simple-size-m', '-ctk', '--cache-type-k', '-ctv', '--cache-type-v']);
     extrasRaw.push(
       '-fit', 'off',
@@ -286,6 +504,9 @@ function buildArgs(settings, modelPath, mmprojPath) {
       '--spec-ngram-simple-size-n', '4',
       '--spec-ngram-simple-size-m', '4'
     );
+  } else if (isInkling) {
+    // Non-Mini Inkling 2 variant: keep all layers on GPU with fused CUDA kernels.
+    extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe']);
   } else if (autoNgl) {
     // Auto mode: let fit pack whole MoE experts. Drop flags that force all experts onto CPU.
     extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe', '--moe-cache-mib']);
@@ -443,7 +664,13 @@ async function selectModel(settings, modelPath, mmprojPath) {
     if (!modelPath) throw new Error('No model path');
     if (!fs.existsSync(modelPath)) throw new Error(`model not found: ${modelPath}`);
 
-    // Adopt if already serving this model
+    const inklingInfo = detectInklingModel(modelPath);
+    const { serverPath, inklingKernel } = resolveServerBinary(settings, inklingInfo);
+    state.serverPath = serverPath;
+    state.inklingKernel = inklingKernel;
+
+    // Adopt if already serving this model (for Inkling models, only adopt if the running
+    // process is verified to be the accelerated Inkling 2 CUDA binary with GPU offload).
     emit({ loadGen: gen, phase: 'starting', percent: 5, message: 'Checking for running llama-serverÃ¢â‚¬Â¦' });
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
@@ -452,6 +679,9 @@ async function selectModel(settings, modelPath, mmprojPath) {
       const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
       const model = parseModelFromCmd(s.CommandLine);
       if (model && samePath(model, modelPath)) {
+        if (inklingInfo.isInkling && !isAcceleratedInklingProcess(s, serverPath)) {
+          continue;
+        }
         const pr = await probe(port);
         if (pr.ok) {
           if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -462,15 +692,26 @@ async function selectModel(settings, modelPath, mmprojPath) {
           state.mmprojPath = mmprojPath || null;
           state.startedAt = Date.now();
           state.starting = false;
-          emit({ loadGen: gen, phase: 'ready', percent: 100, message: `Adopted pid ${s.ProcessId} on :${port}`, adopted: true, ready: true, props: pr.props });
-          return { adopted: true, loadGen: gen, port, pid: s.ProcessId };
+          emit({
+            loadGen: gen,
+            phase: 'ready',
+            percent: 100,
+            message: inklingInfo.isInkling
+              ? `Adopted accelerated Inkling 2 server pid ${s.ProcessId} on :${port}`
+              : `Adopted pid ${s.ProcessId} on :${port}`,
+            adopted: true,
+            ready: true,
+            props: pr.props,
+            inklingKernel,
+          });
+          return { adopted: true, loadGen: gen, port, pid: s.ProcessId, inklingKernel };
         }
       }
     }
 
-    // Also adopt via /props on configured port
+    // Also adopt via /props on configured port (skipped for Inkling so we never adopt an unverified binary)
     const portProbe = await probe(settings.llama_port);
-    if (portProbe.ok) {
+    if (portProbe.ok && !inklingInfo.isInkling) {
       const propsPath = portProbe.props && (portProbe.props.model_path || portProbe.props.model_alias);
       if (propsPath && samePath(propsPath, modelPath)) {
         if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -484,7 +725,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
       }
     }
 
-    // Different model (or nothing) Ã¢â€ â€™ stop whatever holds the port, then start
+    // Different model or unverified Inkling binary Ã¢â€ â€™ stop whatever holds the port, then start
     if (portProbe.ok || servers.length) {
       if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
       await stopServerOnPort(settings.llama_port, gen);
@@ -493,16 +734,27 @@ async function selectModel(settings, modelPath, mmprojPath) {
       if (state.phase === 'ready' && state.loadGen !== gen) return { cancelled: true, loadGen: gen };
     }
 
-    if (!fs.existsSync(settings.llama_server_path)) {
-      throw new Error(`llama-server not found: ${settings.llama_server_path}`);
+    if (!fs.existsSync(serverPath)) {
+      throw new Error(`llama-server not found: ${serverPath}`);
     }
 
-    emit({ loadGen: gen, phase: 'starting', percent: 10, message: 'Starting llama-serverÃ¢â‚¬Â¦' });
-    const args = buildArgs(settings, modelPath, mmprojPath);
-    const binDir = path.dirname(settings.llama_server_path);
+    emit({
+      loadGen: gen,
+      phase: 'starting',
+      percent: 10,
+      message: inklingInfo.isInkling
+        ? 'Starting llama-server (Inkling 2 GP104 CUDA kernel)…'
+        : 'Starting llama-serverÃ¢â‚¬Â¦',
+      inklingKernel,
+    });
+    const args = buildArgs(settings, modelPath, mmprojPath, inklingInfo);
+    const binDir = path.dirname(serverPath);
     fs.mkdirSync(DATA, { recursive: true });
     const logPath = state.logPath;
-    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()} ====\n${settings.llama_server_path} ${args.join(' ')}\n`);
+    const kernelNote = inklingInfo.isInkling
+      ? ` [inkling2-cuda-kernel${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
+      : '';
+    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()}${kernelNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
     const cudaCandidates = [
       'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin',
@@ -515,6 +767,11 @@ async function selectModel(settings, modelPath, mmprojPath) {
       if (fs.existsSync(c)) { pathExtra = c; break; }
     }
     const childEnv = { ...process.env };
+    if (inklingInfo.isInkling) {
+      // Guarantee fused Inkling 2 CUDA kernels and Pascal CUDA graphs are never disabled by parent env.
+      childEnv.GGML_CUDA_DISABLE_FUSION = '0';
+      childEnv.GGML_CUDA_DISABLE_GRAPHS = '0';
+    }
     if (pathExtra) {
       childEnv.PATH = pathExtra + (process.platform === 'win32' ? ';' : ':') + (childEnv.PATH || '');
     }
@@ -522,7 +779,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
 
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    const child = spawn(settings.llama_server_path, args, {
+    const child = spawn(serverPath, args, {
       cwd: binDir,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -655,6 +912,8 @@ function status() {
     pid: state.child ? state.child.pid : null,
     modelPath: state.modelPath,
     mmprojPath: state.mmprojPath,
+    serverPath: state.serverPath,
+    inklingKernel: state.inklingKernel,
     port: state.port,
     starting: state.starting,
     lastError: state.lastError,
@@ -683,6 +942,10 @@ module.exports = {
   state,
   probe,
   findRunningServers,
+  detectInklingModel,
+  resolveServerBinary,
+  inspectInklingKernelState,
+  isAcceleratedInklingProcess,
   adoptIfMatching,
   start,
   forceSwap,
