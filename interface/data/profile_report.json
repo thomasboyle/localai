@@ -1,0 +1,1630 @@
+{
+  "timestamp": "2026-12-12T16:22:55.020522+00:00",
+  "system": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "python": "3.14.10",
+    "cpu_logical": 16,
+    "windows": {
+      "cpu": {
+        "Name": "Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz",
+        "NumberOfCores": 8,
+        "NumberOfLogicalProcessors": 16,
+        "MaxClockSpeed": 3600
+      },
+      "os": {
+        "Caption": "Microsoft Windows 11 Pro",
+        "TotalVisibleMemorySize": 33468672,
+        "FreePhysicalMemory": 17751624
+      }
+    },
+    "git_head": "a121251",
+    "git_dirty": false
+  },
+  "settings": {
+    "context_size": 8192,
+    "threads": 8,
+    "gpu_layers": "auto",
+    "flash_attn": true,
+    "parallel_slots": 1,
+    "reasoning": "on",
+    "inkling_moe_ot": "",
+    "extra_args": [
+      "-fa",
+      "on",
+      "-np",
+      "1",
+      "--no-ui",
+      "--jinja"
+    ],
+    "selected_model": "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "llama_port": 8081
+  },
+  "nvidia_smi_initial": {
+    "available": true,
+    "gpus": [
+      {
+        "name": "NVIDIA GeForce GTX 1070 Ti",
+        "driver_version": 582.78,
+        "pstate": "P0",
+        "temperature.gpu": 34,
+        "power.draw": 40.0,
+        "power.limit": 180.0,
+        "clocks.gr": 1088,
+        "clocks.mem": 4455,
+        "clocks.max.gr": 1923,
+        "clocks.max.mem": 4004,
+        "utilization.gpu": 14,
+        "utilization.memory": 6,
+        "memory.used": 1683,
+        "memory.free": 6378,
+        "memory.total": 8192,
+        "pcie.link.gen.current": 3,
+        "pcie.link.width.current": 16,
+        "clocks_throttle_reasons.active": "0x0000000000000001"
+      }
+    ],
+    "compute_apps": [
+      {
+        "pid": "2040",
+        "name": "[Insufficient Permissions]",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "9084",
+        "name": "C:\\Windows\\System32\\ShellHost.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "9244",
+        "name": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResume.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "9124",
+        "name": "C:\\Windows\\explorer.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "10828",
+        "name": "C:\\Windows\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\StartMenuExperienceHost.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "10820",
+        "name": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\SearchHost.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "13224",
+        "name": "C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "12984",
+        "name": "C:\\Program Files\\Riot Vanguard\\vgtray.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "13468",
+        "name": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\158.0.4370.61\\msedgewebview2.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "15740",
+        "name": "C:\\Windows\\SystemApps\\ShellExperienceHost_cw5n1h2txyewy\\ShellExperienceHost.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "7488",
+        "name": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\TextInputHost.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "16856",
+        "name": "C:\\Program Files\\WindowsApps\\TheBrowserCompany.Dia_1.11.0.971_x64__ttt1ap7aakyb4\\Dia.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "9864",
+        "name": "C:\\Program Files\\WindowsApps\\TheBrowserCompany.Dia_1.11.0.971_x64__ttt1ap7aakyb4\\Dia.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "20576",
+        "name": "C:\\Users\\thoma\\AppData\\Local\\Discord\\app-1.0.9273\\Discord.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "22632",
+        "name": "[Insufficient Permissions]",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "2912",
+        "name": "C:\\Users\\thoma\\AppData\\Local\\Programs\\Hoverdock\\Dock.exe",
+        "used_mib": "[N/A]"
+      },
+      {
+        "pid": "8924",
+        "name": "C:\\Users\\thoma\\AppData\\Local\\Programs\\cursor\\Cursor.exe",
+        "used_mib": "[N/A]"
+      }
+    ]
+  },
+  "wddm_initial": {
+    "target_pid": null,
+    "process": [
+      {
+        "shared_mib": 22,
+        "pid": 1416,
+        "dedicated_mib": 68.9
+      },
+      {
+        "shared_mib": 0,
+        "pid": 10820,
+        "dedicated_mib": 5.4
+      },
+      {
+        "shared_mib": 5.1,
+        "pid": 8924,
+        "dedicated_mib": 68.8
+      },
+      {
+        "shared_mib": 10,
+        "pid": 20576,
+        "dedicated_mib": 149.4
+      },
+      {
+        "shared_mib": 7.3,
+        "pid": 2040,
+        "dedicated_mib": 805.4
+      },
+      {
+        "shared_mib": 0,
+        "pid": 9084,
+        "dedicated_mib": 7.3
+      },
+      {
+        "shared_mib": 1,
+        "pid": 22632,
+        "dedicated_mib": 11.2
+      },
+      {
+        "shared_mib": 29.3,
+        "pid": 2912,
+        "dedicated_mib": 25.3
+      },
+      {
+        "shared_mib": 220.9,
+        "pid": 9864,
+        "dedicated_mib": 2060.8
+      },
+      {
+        "shared_mib": 113,
+        "pid": 16856,
+        "dedicated_mib": 725
+      },
+      {
+        "shared_mib": 4.4,
+        "pid": 9124,
+        "dedicated_mib": 301.9
+      }
+    ],
+    "mem": {
+      "pagefile_used_mib": 2183,
+      "free_ram_mib": 17272,
+      "pagefile_alloc_mib": 10240,
+      "total_ram_mib": 32684
+    },
+    "adapter": [
+      {
+        "mib": 1660.7,
+        "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+      },
+      {
+        "mib": 0,
+        "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+      },
+      {
+        "mib": 308.2,
+        "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+      },
+      {
+        "mib": 0,
+        "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+      }
+    ],
+    "available": true
+  },
+  "binaries": {
+    "llama_server": {
+      "path": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe",
+      "exists": true,
+      "size_bytes": 11264,
+      "size_mib": 0.01,
+      "mtime": "2026-12-12T14:17:16.086900+00:00",
+      "sha256_16": "cc6f85d18617fe6d"
+    },
+    "ggml_cuda": {
+      "path": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\ggml-cuda.dll",
+      "exists": true,
+      "size_bytes": 40626176,
+      "size_mib": 38.74,
+      "mtime": "2026-12-12T15:37:02.703743+00:00",
+      "sha256_16": "b8d641081df38575"
+    },
+    "ggml_cpu": {
+      "path": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\ggml-cpu.dll",
+      "exists": true,
+      "size_bytes": 1126912,
+      "size_mib": 1.07,
+      "mtime": "2026-12-12T14:14:22.890967+00:00",
+      "sha256_16": "d39162fa086051d0"
+    },
+    "repo_inkling2_cu": {
+      "path": "D:\\C++\\LocalAI\\localai\\kernels\\inkling2.cu",
+      "exists": true,
+      "size_bytes": 98832,
+      "size_mib": 0.09,
+      "mtime": "2026-12-12T15:09:31.125067+00:00",
+      "sha256_16": "bc6ec69e113a221a"
+    },
+    "llama_inkling2_cu": {
+      "path": "D:\\C++\\LocalAI\\localai\\llama.cpp\\ggml\\src\\ggml-cuda\\inkling2.cu",
+      "exists": true,
+      "size_bytes": 98832,
+      "size_mib": 0.09,
+      "mtime": "2026-12-12T15:09:31.125067+00:00",
+      "sha256_16": "bc6ec69e113a221a"
+    },
+    "inkling2_cu_in_sync": true
+  },
+  "gguf": {
+    "path": "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "exists": true,
+    "file_size_mib": 15841.05,
+    "meta": {
+      "version": 3,
+      "n_tensors": 744,
+      "architecture": "inkling2_loop",
+      "name": "Inkling-2-Mini",
+      "file_type": 15,
+      "quantization_version": 2,
+      "block_count": 24,
+      "embedding_length": 2304,
+      "feed_forward_length": 1152,
+      "expert_count": 128,
+      "expert_used_count": 8,
+      "expert_feed_forward_length": 1152,
+      "head_count": [
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24,
+        24
+      ],
+      "head_count_kv": [
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "context_length": 1048576,
+      "loop_start": null,
+      "loop_end": null,
+      "loop_count": null,
+      "loop_gate_rank": null
+    },
+    "bytes_by_dtype_mib": {
+      "NVFP4": 10935.0,
+      "Q8_0": 2968.26,
+      "Q5_K": 1782.0,
+      "F32": 140.71,
+      "BF16": 3.66
+    },
+    "bytes_by_region_mib": {
+      "token_embd": 469.31,
+      "output_head": 469.33,
+      "loop_ctrl": 108.42,
+      "dense_non_exps": 688.55,
+      "moe_exps_prelude_0_5": 3280.51,
+      "moe_exps_core_6_14": 4920.76,
+      "moe_exps_epilogue_15_23": 5892.75
+    },
+    "loop_ctrl_dtypes": [
+      "F32"
+    ],
+    "moe_exps_dtypes": [
+      "F32",
+      "NVFP4",
+      "Q5_K",
+      "Q8_0"
+    ],
+    "est_gpu_weights_default_ot_mib": 6187.05,
+    "est_cpu_weights_default_ot_mib": 9642.57
+  },
+  "live_probe": {
+    "found": false
+  },
+  "ab_results": [
+    {
+      "id": "A0_ui_exact",
+      "desc": "Exact UI Inkling 2 Mini flags (ngram-4 spec, CUDA graphs ON, 9 core GPU layers, Q4_0 KV) + GRAPH_DEBUG",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 8192 -t 8 -tb 16 -ctk q4_0 -ctv q4_0 -ot blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU --spec-type ngram-simple --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 4",
+      "env_overrides": {
+        "GGML_CUDA_GRAPH_DEBUG": "1"
+      },
+      "load_s": 21.93,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 17.93,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 16877.868,
+          "prompt_per_token_ms": 29.662333919156413,
+          "prompt_per_second": 33.71278884276143,
+          "predicted_n": 16,
+          "predicted_ms": 1010.872,
+          "predicted_per_token_ms": 67.39146666666666,
+          "predicted_per_second": 14.8386739369574
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 16917.3,
+          "first_16_itl_ms": [
+            103.6,
+            84.0,
+            67.0,
+            65.2,
+            61.1,
+            63.6,
+            65.1,
+            62.3,
+            64.2,
+            64.3,
+            61.1,
+            61.2,
+            64.1,
+            64.3,
+            59.9
+          ],
+          "itl_min_ms": 59.9,
+          "itl_p50_ms": 64.2,
+          "itl_p95_ms": 84.0,
+          "itl_max_ms": 103.6,
+          "wall_decode_tps": 14.84
+        },
+        "telemetry": {
+          "n_samples": 16,
+          "clk_gr_mhz": {
+            "min": 1923.0,
+            "med": 1923.0,
+            "max": 1936.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 5.0,
+            "med": 93.0,
+            "max": 100.0
+          },
+          "util_mem_pct": {
+            "min": 5.0,
+            "med": 10.5,
+            "max": 28.0
+          },
+          "vram_used_mib": {
+            "min": 7723.0,
+            "med": 7787.0,
+            "max": 7828.0
+          },
+          "vram_free_mib": {
+            "min": 233.0,
+            "med": 274.0,
+            "max": 338.0
+          },
+          "power_w": {
+            "min": 56.1,
+            "med": 68.4,
+            "max": 115.0
+          },
+          "temp_c": {
+            "min": 37.0,
+            "med": 38.0,
+            "max": 39.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000000"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 6552.6,
+            "max": 6616.5
+          },
+          "wddm_llama_shared_mib": {
+            "min": 9944.0,
+            "max": 10008.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 7799.6,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 10532.8,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2440,
+            "free_ram_mib": 6308,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A0_ui_exact.log"
+    },
+    {
+      "id": "A1_no_spec",
+      "desc": "Disable speculative decoding (isolates ngram-4 / T=5 spec verify)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 8192 -t 8 -tb 16 -ctk q4_0 -ctv q4_0 -ot blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {
+        "GGML_CUDA_GRAPH_DEBUG": "1"
+      },
+      "load_s": 23.12,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 10.84,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 6652.212,
+          "prompt_per_token_ms": 11.691057996485062,
+          "prompt_per_second": 85.53545797999222,
+          "predicted_n": 16,
+          "predicted_ms": 1325.076,
+          "predicted_per_token_ms": 88.33840000000001,
+          "predicted_per_second": 11.320105412821604
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 6671.3,
+          "first_16_itl_ms": [
+            112.1,
+            98.8,
+            84.3,
+            83.4,
+            90.2,
+            84.3,
+            86.9,
+            82.8,
+            82.5,
+            81.6,
+            94.3,
+            89.5,
+            85.8,
+            84.5,
+            84.2
+          ],
+          "itl_min_ms": 81.6,
+          "itl_p50_ms": 84.5,
+          "itl_p95_ms": 98.8,
+          "itl_max_ms": 112.1,
+          "wall_decode_tps": 11.32
+        },
+        "telemetry": {
+          "n_samples": 7,
+          "clk_gr_mhz": {
+            "min": 1923.0,
+            "med": 1923.0,
+            "max": 1923.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 5.0,
+            "med": 32.0,
+            "max": 65.0
+          },
+          "util_mem_pct": {
+            "min": 5.0,
+            "med": 10.0,
+            "max": 30.0
+          },
+          "vram_used_mib": {
+            "min": 7744.0,
+            "med": 7744.0,
+            "max": 7827.0
+          },
+          "vram_free_mib": {
+            "min": 234.0,
+            "med": 317.0,
+            "max": 317.0
+          },
+          "power_w": {
+            "min": 52.4,
+            "med": 64.0,
+            "max": 71.2
+          },
+          "temp_c": {
+            "min": 37.0,
+            "med": 38.0,
+            "max": 39.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000000"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 6616.5,
+            "max": 6616.5
+          },
+          "wddm_llama_shared_mib": {
+            "min": 9944.0,
+            "max": 9944.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 7774.2,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 10408.8,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2516,
+            "free_ram_mib": 6469,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A1_no_spec.log"
+    },
+    {
+      "id": "A2_no_cuda_graphs",
+      "desc": "Disable CUDA graphs (isolates Pascal sm_61 CUDA graph overhead/re-capture)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 8192 -t 8 -tb 16 -ctk q4_0 -ctv q4_0 -ot blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {
+        "GGML_CUDA_DISABLE_GRAPHS": "1"
+      },
+      "load_s": 20.68,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 11.53,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 7920.509,
+          "prompt_per_token_ms": 13.920050966608084,
+          "prompt_per_second": 71.8388174295364,
+          "predicted_n": 16,
+          "predicted_ms": 982.696,
+          "predicted_per_token_ms": 65.51306666666667,
+          "predicted_per_second": 15.26413051442155
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 7952.2,
+          "first_16_itl_ms": [
+            82.8,
+            68.0,
+            63.7,
+            63.8,
+            63.4,
+            64.0,
+            64.6,
+            65.3,
+            65.8,
+            64.9,
+            60.1,
+            63.2,
+            62.7,
+            63.9,
+            66.3
+          ],
+          "itl_min_ms": 60.1,
+          "itl_p50_ms": 64.0,
+          "itl_p95_ms": 68.0,
+          "itl_max_ms": 82.8,
+          "wall_decode_tps": 15.26
+        },
+        "telemetry": {
+          "n_samples": 7,
+          "clk_gr_mhz": {
+            "min": 1012.0,
+            "med": 1923.0,
+            "max": 1923.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 7.0,
+            "med": 53.0,
+            "max": 100.0
+          },
+          "util_mem_pct": {
+            "min": 4.0,
+            "med": 10.0,
+            "max": 56.0
+          },
+          "vram_used_mib": {
+            "min": 7715.0,
+            "med": 7779.0,
+            "max": 7831.0
+          },
+          "vram_free_mib": {
+            "min": 230.0,
+            "med": 282.0,
+            "max": 346.0
+          },
+          "power_w": {
+            "min": 37.0,
+            "med": 54.4,
+            "max": 159.1
+          },
+          "temp_c": {
+            "min": 35.0,
+            "med": 38.0,
+            "max": 39.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000000",
+            "0x0000000000000001"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 6596.5,
+            "max": 6724.3
+          },
+          "wddm_llama_shared_mib": {
+            "min": 9816.0,
+            "max": 9944.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 7805.6,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 10199.1,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2588,
+            "free_ram_mib": 6815,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A2_no_cuda_graphs.log"
+    },
+    {
+      "id": "A3_no_fusion",
+      "desc": "Disable CUDA fusion (isolates inkling2.cu / fusion.cu kernels)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 8192 -t 8 -tb 16 -ctk q4_0 -ctv q4_0 -ot blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {
+        "GGML_CUDA_DISABLE_FUSION": "1"
+      },
+      "load_s": 22.28,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 22.09,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 20556.488,
+          "prompt_per_token_ms": 36.127395430579966,
+          "prompt_per_second": 27.679825464349747,
+          "predicted_n": 16,
+          "predicted_ms": 1517.576,
+          "predicted_per_token_ms": 101.17173333333334,
+          "predicted_per_second": 9.88418372457129
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 20574.9,
+          "first_16_itl_ms": [
+            125.2,
+            125.1,
+            94.7,
+            95.6,
+            93.4,
+            96.1,
+            96.3,
+            98.4,
+            98.0,
+            98.0,
+            97.1,
+            98.9,
+            98.4,
+            101.9,
+            100.5
+          ],
+          "itl_min_ms": 93.4,
+          "itl_p50_ms": 98.0,
+          "itl_p95_ms": 125.1,
+          "itl_max_ms": 125.2,
+          "wall_decode_tps": 9.88
+        },
+        "telemetry": {
+          "n_samples": 18,
+          "clk_gr_mhz": {
+            "min": 1468.0,
+            "med": 1923.0,
+            "max": 1923.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 5.0,
+            "med": 95.5,
+            "max": 100.0
+          },
+          "util_mem_pct": {
+            "min": 4.0,
+            "med": 7.0,
+            "max": 20.0
+          },
+          "vram_used_mib": {
+            "min": 7711.0,
+            "med": 7768.0,
+            "max": 7808.0
+          },
+          "vram_free_mib": {
+            "min": 253.0,
+            "med": 293.0,
+            "max": 349.0
+          },
+          "power_w": {
+            "min": 46.1,
+            "med": 58.9,
+            "max": 80.9
+          },
+          "temp_c": {
+            "min": 37.0,
+            "med": 39.0,
+            "max": 40.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000000",
+            "0x0000000000000001"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 6534.6,
+            "max": 6598.6
+          },
+          "wddm_llama_shared_mib": {
+            "min": 10008.0,
+            "max": 10072.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 7802.8,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 10251.9,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2703,
+            "free_ram_mib": 6736,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A3_no_fusion.log"
+    },
+    {
+      "id": "A4_core4_c4096",
+      "desc": "Only 4 core MoE layers on GPU + ctx 4096 (~2+ GB less VRAM; isolates WDDM PCIe spill)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 4096 -t 8 -tb 16 -ctk q4_0 -ctv q4_0 -ot blk\\.([0-5]|1[0-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {},
+      "load_s": 21.58,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 11.48,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 7169.789,
+          "prompt_per_token_ms": 12.600683655536027,
+          "prompt_per_second": 79.36077337840766,
+          "predicted_n": 16,
+          "predicted_ms": 1293.192,
+          "predicted_per_token_ms": 86.2128,
+          "predicted_per_second": 11.599205686394596
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 7200.4,
+          "first_16_itl_ms": [
+            114.3,
+            99.3,
+            83.7,
+            85.1,
+            82.0,
+            83.0,
+            91.6,
+            88.1,
+            83.0,
+            81.7,
+            80.8,
+            80.6,
+            78.8,
+            80.8,
+            80.3
+          ],
+          "itl_min_ms": 78.8,
+          "itl_p50_ms": 83.0,
+          "itl_p95_ms": 99.3,
+          "itl_max_ms": 114.3,
+          "wall_decode_tps": 11.6
+        },
+        "telemetry": {
+          "n_samples": 7,
+          "clk_gr_mhz": {
+            "min": 1012.0,
+            "med": 1620.0,
+            "max": 1620.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 7.0,
+            "med": 16.0,
+            "max": 41.0
+          },
+          "util_mem_pct": {
+            "min": 4.0,
+            "med": 9.0,
+            "max": 15.0
+          },
+          "vram_used_mib": {
+            "min": 5329.0,
+            "med": 5350.0,
+            "max": 5350.0
+          },
+          "vram_free_mib": {
+            "min": 2711.0,
+            "med": 2711.0,
+            "max": 2732.0
+          },
+          "power_w": {
+            "min": 39.2,
+            "med": 45.8,
+            "max": 57.5
+          },
+          "temp_c": {
+            "min": 37.0,
+            "med": 38.0,
+            "max": 38.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000001"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 3951.6,
+            "max": 3951.6
+          },
+          "wddm_llama_shared_mib": {
+            "min": 12538.0,
+            "max": 12538.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 5381.4,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 12715,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2735,
+            "free_ram_mib": 4522,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A4_core4_c4096.log"
+    },
+    {
+      "id": "A5_all_cpu_moe_c4096",
+      "desc": "ALL MoE experts on CPU + ctx 4096 (isolates CPU MoE kernel vs GPU MoE / VRAM)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 4096 -t 8 -tb 16 -ctk q4_0 -ctv q4_0 -ot blk\\.\\d+\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {},
+      "load_s": 22.88,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 12.54,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 9392.382,
+          "prompt_per_token_ms": 16.506822495606325,
+          "prompt_per_second": 60.581011291917214,
+          "predicted_n": 16,
+          "predicted_ms": 1648.776,
+          "predicted_per_token_ms": 109.9184,
+          "predicted_per_second": 9.097657898950494
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 9461.2,
+          "first_16_itl_ms": [
+            131.8,
+            121.7,
+            102.0,
+            101.4,
+            115.2,
+            112.5,
+            115.9,
+            113.6,
+            102.6,
+            108.6,
+            107.0,
+            110.0,
+            99.2,
+            102.6,
+            104.7
+          ],
+          "itl_min_ms": 99.2,
+          "itl_p50_ms": 108.6,
+          "itl_p95_ms": 121.7,
+          "itl_max_ms": 131.8,
+          "wall_decode_tps": 9.1
+        },
+        "telemetry": {
+          "n_samples": 7,
+          "clk_gr_mhz": {
+            "min": 923.0,
+            "med": 923.0,
+            "max": 1620.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 5.0,
+            "med": 21.0,
+            "max": 25.0
+          },
+          "util_mem_pct": {
+            "min": 4.0,
+            "med": 9.0,
+            "max": 10.0
+          },
+          "vram_used_mib": {
+            "min": 3161.0,
+            "med": 3161.0,
+            "max": 3171.0
+          },
+          "vram_free_mib": {
+            "min": 4890.0,
+            "med": 4900.0,
+            "max": 4900.0
+          },
+          "power_w": {
+            "min": 36.6,
+            "med": 39.7,
+            "max": 46.7
+          },
+          "temp_c": {
+            "min": 36.0,
+            "med": 36.0,
+            "max": 37.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000001"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 1767.8,
+            "max": 1767.8
+          },
+          "wddm_llama_shared_mib": {
+            "min": 14726.0,
+            "max": 14726.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 3195,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 14872.2,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2983,
+            "free_ram_mib": 2920,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A5_all_cpu_moe_c4096.log"
+    },
+    {
+      "id": "A6_core4_f16kv",
+      "desc": "4 core GPU layers + F16 KV cache (isolates Q4_0 KV / fattn-vec)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 4096 -t 8 -tb 16 -ctk f16 -ctv f16 -ot blk\\.([0-5]|1[0-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {},
+      "load_s": 21.63,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 11.46,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 7394.197,
+          "prompt_per_token_ms": 12.99507381370826,
+          "prompt_per_second": 76.95223700423453,
+          "predicted_n": 16,
+          "predicted_ms": 1178.892,
+          "predicted_per_token_ms": 78.5928,
+          "predicted_per_second": 12.723811850449405
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 7423.4,
+          "first_16_itl_ms": [
+            106.3,
+            85.8,
+            75.7,
+            79.0,
+            78.1,
+            77.5,
+            74.3,
+            77.0,
+            74.6,
+            76.1,
+            74.6,
+            74.3,
+            75.8,
+            76.5,
+            73.3
+          ],
+          "itl_min_ms": 73.3,
+          "itl_p50_ms": 76.1,
+          "itl_p95_ms": 85.8,
+          "itl_max_ms": 106.3,
+          "wall_decode_tps": 12.72
+        },
+        "telemetry": {
+          "n_samples": 7,
+          "clk_gr_mhz": {
+            "min": 898.0,
+            "med": 1923.0,
+            "max": 1923.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 8.0,
+            "med": 14.0,
+            "max": 46.0
+          },
+          "util_mem_pct": {
+            "min": 5.0,
+            "med": 9.0,
+            "max": 13.0
+          },
+          "vram_used_mib": {
+            "min": 5563.0,
+            "med": 5597.0,
+            "max": 5597.0
+          },
+          "vram_free_mib": {
+            "min": 2464.0,
+            "med": 2464.0,
+            "max": 2498.0
+          },
+          "power_w": {
+            "min": 37.7,
+            "med": 51.5,
+            "max": 66.7
+          },
+          "temp_c": {
+            "min": 35.0,
+            "med": 37.0,
+            "max": 37.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000000",
+            "0x0000000000000001"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 4179.6,
+            "max": 4179.6
+          },
+          "wddm_llama_shared_mib": {
+            "min": 12538.0,
+            "max": 12538.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 5615.5,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 12680.7,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2774,
+            "free_ram_mib": 4731,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A6_core4_f16kv.log"
+    },
+    {
+      "id": "A7_core4_t4",
+      "desc": "4 core GPU layers + -t 4 -tb 8 (isolates CPU thread oversubscription)",
+      "cmd": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe -m D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8099 -ngl 99 -fa on -np 1 --no-ui --jinja -fit off --no-op-offload --load-mode none -ub 512 -c 4096 -t 4 -tb 8 -ctk q4_0 -ctv q4_0 -ot blk\\.([0-5]|1[0-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU",
+      "env_overrides": {},
+      "load_s": 21.09,
+      "bench": {
+        "endpoint": "/completion",
+        "wall_s": 10.55,
+        "truncated_by_budget": false,
+        "error": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 569,
+          "prompt_ms": 7553.741,
+          "prompt_per_token_ms": 13.27546748681898,
+          "prompt_per_second": 75.32691417404965,
+          "predicted_n": 16,
+          "predicted_ms": 1342.717,
+          "predicted_per_token_ms": 89.51446666666668,
+          "predicted_per_second": 11.171378630046389
+        },
+        "usage": {},
+        "itl": {
+          "n_chunks": 16,
+          "ttft_ms": 7573.0,
+          "first_16_itl_ms": [
+            106.0,
+            99.0,
+            91.0,
+            88.8,
+            87.5,
+            109.0,
+            94.8,
+            82.0,
+            84.5,
+            81.9,
+            85.3,
+            84.3,
+            84.6,
+            81.4,
+            82.5
+          ],
+          "itl_min_ms": 81.4,
+          "itl_p50_ms": 85.3,
+          "itl_p95_ms": 106.0,
+          "itl_max_ms": 109.0,
+          "wall_decode_tps": 11.17
+        },
+        "telemetry": {
+          "n_samples": 7,
+          "clk_gr_mhz": {
+            "min": 1215.0,
+            "med": 1923.0,
+            "max": 1923.0
+          },
+          "clk_mem_mhz": {
+            "min": 4252.0,
+            "med": 4252.0,
+            "max": 4252.0
+          },
+          "util_gpu_pct": {
+            "min": 12.0,
+            "med": 14.0,
+            "max": 49.0
+          },
+          "util_mem_pct": {
+            "min": 6.0,
+            "med": 9.0,
+            "max": 16.0
+          },
+          "vram_used_mib": {
+            "min": 5364.0,
+            "med": 5364.0,
+            "max": 5391.0
+          },
+          "vram_free_mib": {
+            "min": 2670.0,
+            "med": 2697.0,
+            "max": 2697.0
+          },
+          "power_w": {
+            "min": 42.1,
+            "med": 52.4,
+            "max": 162.4
+          },
+          "temp_c": {
+            "min": 37.0,
+            "med": 38.0,
+            "max": 40.0
+          },
+          "pstates": [
+            "P2"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000000",
+            "0x0000000000000001"
+          ],
+          "wddm_llama_dedicated_mib": {
+            "min": 3951.6,
+            "max": 3951.6
+          },
+          "wddm_llama_shared_mib": {
+            "min": 12538.0,
+            "max": 12538.0
+          },
+          "wddm_adapter_latest": [
+            {
+              "mib": 5381.1,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\dedicated usage"
+            },
+            {
+              "mib": 12691.6,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x0001295f_phys_0)\\shared usage"
+            },
+            {
+              "mib": 0,
+              "path": "\\\\thomas-pc\\gpu adapter memory(luid_0x00000000_0x00013a8d_phys_0)\\shared usage"
+            }
+          ],
+          "wddm_ram_latest": {
+            "pagefile_used_mib": 2773,
+            "free_ram_mib": 4822,
+            "pagefile_alloc_mib": 10240,
+            "total_ram_mib": 32684
+          }
+        }
+      },
+      "log_metrics": {
+        "cuda_devices": null,
+        "device_lines": [],
+        "cpu_features_line": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "cuda_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "cuda_kv_mib": 0.0,
+        "cuda_compute_mib": 0.0,
+        "cuda_other_mib": 0.0,
+        "cuda_total_mib": 0.0,
+        "cuda_graphs_disabled_lines": [],
+        "cuda_graph_warmup_complete": 0,
+        "cuda_graph_captures": 0,
+        "cuda_graph_update_failures": 0,
+        "cuda_graph_properties_changed": 0,
+        "warnings_and_errors": [],
+        "buffer_lines": []
+      },
+      "log_file": "D:\\C++\\LocalAI\\localai\\interface\\data\\profile_A7_core4_t4.log"
+    }
+  ],
+  "findings": [
+    "Review the A/B table, WDDM Shared GPU Memory, GPU clocks, and `server.log` metrics below."
+  ]
+}
