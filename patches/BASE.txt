@@ -4,19 +4,12 @@ llama.cpp
   commit: c1d374661d60cfe7c5902daa29324c1c70aa4b1a
   patch: llama.cpp.patch
 
-ncm
-  remote: https://github.com/HazyResearch/ncm.git
-  branch: main
-  commit: c70274273f489abc73832b2b98584a8483b6b203
-  patch: ncm.patch
-
-Inkling 2 CUDA kernels
+Inkling 2 CUDA kernels (GP104-optimized)
   kernels/inkling2.cu
   kernels/inkling2.cuh
-  copied from llama.cpp ggml/src/ggml-cuda at the commit above
+  also included in patches/llama.cpp.patch (ggml/src/ggml-cuda/inkling2.cu)
   situ, short conv, depth mix, and loop controller
 
 Apply from the project root with:
   git -C llama.cpp apply ..\patches\llama.cpp.patch
-  git -C ncm apply ..\patches\ncm.patch
-The checkouts themselves stay untracked.
+The checkout itself stays untracked.
