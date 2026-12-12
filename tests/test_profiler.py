@@ -1,0 +1,122 @@
+"""Focused unit tests for scripts/profile_inference.py."""
+from __future__ import annotations
+
+import importlib.util
+import struct
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location("profile_inference", ROOT / "scripts" / "profile_inference.py")
+MOD = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MOD)
+
+
+def _pack_gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def test_parse_llama_log_metrics_and_diagnose():
+    log = "\n".join([
+        "ggml_cuda_init: found 1 CUDA devices:",
+        "  Device 0: NVIDIA GeForce GTX 1080, compute capability 6.1, VMM: yes",
+        "system_info: n_threads = 8 | AVX = 1 | AVX2 = 1 | FMA = 1",
+        "load_tensors: offloaded 25/25 layers to GPU",
+        "load_tensors:        CUDA0 model buffer size =  6800.00 MiB",
+        "load_tensors:          CPU model buffer size =  7900.00 MiB",
+        "llama_kv_cache:      CUDA0 KV buffer size =   420.00 MiB",
+        "llama_context:      CUDA0 compute buffer size =   510.00 MiB",
+        "ggml_backend_cuda_graph_compute: CUDA graph warmup complete",
+    ])
+    m = MOD.parse_llama_log_metrics(log)
+    assert m["cuda_devices"] == 1
+    assert m["offloaded_layers"] == 25
+    assert m["total_layers"] == 25
+    assert m["cuda_total_mib"] == 7730.0
+    assert m["cpu_model_mib"] == 7900.0
+    assert m["cuda_graph_warmup_complete"] == 1
+    assert "AVX2 = 1" in (m["cpu_features_line"] or "")
+
+    report = {
+        "timestamp": "2026-12-12T16:15:00Z",
+        "system": {"os": "Windows", "cpu_logical": 16},
+        "ab_results": [
+            {
+                "id": "A0_ui_exact",
+                "desc": "exact",
+                "load_s": 5.0,
+                "log_metrics": m,
+                "bench": {
+                    "timings": {"prompt_per_second": 93.0, "predicted_per_second": 0.4},
+                    "itl": {"ttft_ms": 5500, "itl_p50_ms": 2500, "itl_max_ms": 2600, "first_16_itl_ms": [2500, 2510]},
+                    "telemetry": {"wddm_llama_dedicated_mib": {"min": 7100, "max": 7100}, "wddm_llama_shared_mib": {"min": 650, "max": 980}},
+                },
+            },
+            {
+                "id": "A1_no_spec",
+                "desc": "no spec",
+                "load_s": 5.0,
+                "log_metrics": m,
+                "bench": {
+                    "timings": {"prompt_per_second": 95.0, "predicted_per_second": 0.45},
+                    "itl": {"ttft_ms": 5300, "itl_p50_ms": 2200, "itl_max_ms": 2300, "first_16_itl_ms": [2200]},
+                    "telemetry": {"wddm_llama_dedicated_mib": {"min": 7100, "max": 7100}, "wddm_llama_shared_mib": {"min": 650, "max": 950}},
+                },
+            },
+            {
+                "id": "A4_core4_c4096",
+                "desc": "core 4",
+                "load_s": 4.0,
+                "log_metrics": {**m, "cuda_total_mib": 4800.0},
+                "bench": {
+                    "timings": {"prompt_per_second": 140.0, "predicted_per_second": 11.2},
+                    "itl": {"ttft_ms": 3600, "itl_p50_ms": 89, "itl_max_ms": 105, "first_16_itl_ms": [89]},
+                    "telemetry": {"wddm_llama_dedicated_mib": {"min": 4900, "max": 4900}, "wddm_llama_shared_mib": {"min": 0, "max": 0}},
+                },
+            },
+        ],
+    }
+    findings = MOD.diagnose(report)
+    assert any("VRAM OVERSUBSCRIPTION" in f for f in findings)
+    md = MOD.render_markdown({**report, "findings": findings})
+    assert "A4_core4_c4096" in md
+    assert "11.20" in md
+
+
+def test_inspect_gguf_header_and_regions(tmp_path: Path):
+    # Minimal valid GGUF v3 with 2 KVs and 3 tensors (token_embd, core MoE NVFP4, prelude MoE NVFP4)
+    out = bytearray(b"GGUF")
+    out += struct.pack("<IQQ", 3, 3, 3)  # version=3, n_tensors=3, n_kv=3
+    # KV 1: general.architecture = "inkling2_loop" (type 8)
+    out += _pack_gguf_str("general.architecture") + struct.pack("<I", 8) + _pack_gguf_str("inkling2_loop")
+    # KV 2: inkling2_loop.loop_start = 6 (type 4 = uint32)
+    out += _pack_gguf_str("inkling2_loop.loop_start") + struct.pack("<II", 4, 6)
+    # KV 3: inkling2_loop.loop_end = 15 (type 4 = uint32)
+    out += _pack_gguf_str("inkling2_loop.loop_end") + struct.pack("<II", 4, 15)
+    # Tensor 1: token_embd.weight [2304, 1024] Q8_0 (type 8)
+    out += _pack_gguf_str("token_embd.weight") + struct.pack("<IQQIQ", 2, 2304, 1024, 8, 0)
+    # Tensor 2: blk.6.ffn_gate_up_exps.weight [2304, 2304, 8] NVFP4 (type 40)
+    out += _pack_gguf_str("blk.6.ffn_gate_up_exps.weight") + struct.pack("<IQQQIQ", 3, 2304, 2304, 8, 40, 0)
+    # Tensor 3: blk.0.ffn_down_exps.weight [1152, 2304, 8] NVFP4 (type 40)
+    out += _pack_gguf_str("blk.0.ffn_down_exps.weight") + struct.pack("<IQQQIQ", 3, 1152, 2304, 8, 40, 0)
+
+    p = tmp_path / "mini.gguf"
+    p.write_bytes(bytes(out))
+
+    info = MOD.inspect_gguf(p)
+    assert info["meta"]["architecture"] == "inkling2_loop"
+    assert info["meta"]["loop_start"] == 6
+    assert info["meta"]["loop_end"] == 15
+    assert info["moe_exps_dtypes"] == ["NVFP4"]
+    assert info["bytes_by_region_mib"]["moe_exps_core_6_14"] > 20.0
+    assert info["bytes_by_region_mib"]["moe_exps_prelude_0_5"] > 10.0
+    assert info["est_gpu_weights_default_ot_mib"] == info["bytes_by_region_mib"]["moe_exps_core_6_14"]
+
+
+def test_compute_itl_stats():
+    stats = MOD.compute_itl_stats([10.5, 10.6, 10.75, 10.85, 11.35], t_start=10.0)
+    assert stats["ttft_ms"] == 500.0
+    assert stats["itl_min_ms"] == 100.0
+    assert stats["itl_max_ms"] == 500.0
+    assert stats["n_chunks"] == 5
