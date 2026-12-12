@@ -8,8 +8,9 @@ function chatPath(id) {
   return path.join(CHATS_DIR, `${id}.json`);
 }
 
-/** In-memory metadata index â€” avoids readdir+parse of every chat on each list(). */
+/** In-memory metadata index — avoids readdir+parse of every chat on each list(). */
 let index = null; // Map id -> meta
+let sortedCache = null; // cached sorted array of meta values, invalidated on write/delete
 let indexMtimeHint = 0;
 
 function metaFromChat(data) {
@@ -45,6 +46,7 @@ function rebuildIndex() {
     }
   }
   index = map;
+  sortedCache = null;
   indexMtimeHint = Date.now();
   return index;
 }
@@ -56,6 +58,7 @@ function ensureIndex() {
 
 function invalidate(id, metaOrNull) {
   ensureIndex();
+  sortedCache = null;
   if (!id) {
     index = null;
     return;
@@ -64,24 +67,40 @@ function invalidate(id, metaOrNull) {
   else index.set(id, metaOrNull);
 }
 
-function list({ limit = null, includeEmpty = true } = {}) {
-  const map = ensureIndex();
-  let chats = sortMetas([...map.values()]);
-  if (!includeEmpty) chats = chats.filter((c) => (c.messageCount || 0) > 0 || c.pinned);
-  if (limit != null && Number(limit) > 0) {
-    const pinned = chats.filter((c) => c.pinned);
-    const recents = chats.filter((c) => !c.pinned).slice(0, Number(limit));
-    // keep pinned + capped recents (already sorted within groups)
-    chats = pinned.concat(recents);
+function getSortedMetas() {
+  if (!sortedCache) {
+    sortedCache = sortMetas([...ensureIndex().values()]);
   }
-  return chats;
+  return sortedCache;
+}
+
+function list({ limit = null, includeEmpty = true } = {}) {
+  const base = getSortedMetas();
+  if (includeEmpty && (limit == null || Number(limit) <= 0)) {
+    return base.slice();
+  }
+  const lim = limit != null && Number(limit) > 0 ? Number(limit) : Infinity;
+  const pinned = [];
+  const recents = [];
+  for (let i = 0; i < base.length; i++) {
+    const c = base[i];
+    if (!includeEmpty && (c.messageCount || 0) === 0 && !c.pinned) continue;
+    if (c.pinned) {
+      pinned.push(c);
+    } else if (recents.length < lim) {
+      recents.push(c);
+    }
+  }
+  return pinned.length ? pinned.concat(recents) : recents;
 }
 
 function get(id) {
-  ensureDirs();
-  const p = chatPath(id);
-  if (!fs.existsSync(p)) return null;
-  return JSON.parse(fs.readFileSync(p, 'utf8'));
+  try {
+    return JSON.parse(fs.readFileSync(chatPath(id), 'utf8'));
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
 }
 
 function create(title, { persist = true } = {}) {
@@ -159,8 +178,8 @@ function ensureDurable(chat) {
 function search(q, limit = 100) {
   const query = String(q || '').trim().toLowerCase();
   if (!query) return [];
-  // Title search from index first; content search falls back to file reads for candidates
-  const metas = list();
+  // Title search from cached index first; raw-text prefilter avoids JSON.parse on non-matching files.
+  const metas = getSortedMetas();
   const hits = [];
   const needContent = [];
   for (const m of metas) {
@@ -173,12 +192,14 @@ function search(q, limit = 100) {
   }
   for (const m of needContent) {
     try {
-      const data = get(m.id);
+      const raw = fs.readFileSync(chatPath(m.id), 'utf8');
+      if (!raw.toLowerCase().includes(query)) continue;
+      const data = JSON.parse(raw);
       if (!data || !Array.isArray(data.messages)) continue;
       for (const msg of data.messages) {
         const c = String(msg.content || '');
-        if (c.toLowerCase().includes(query)) {
-          const i = c.toLowerCase().indexOf(query);
+        const i = c.toLowerCase().indexOf(query);
+        if (i >= 0) {
           const snippet = c.slice(Math.max(0, i - 40), i + query.length + 40).replace(/\s+/g, ' ');
           hits.push({ id: data.id, title: data.title || 'New chat', snippet, updatedAt: data.updatedAt || 0, pinned: Boolean(data.pinned) });
           break;
@@ -195,6 +216,7 @@ function search(q, limit = 100) {
 
 function resetIndex() {
   index = null;
+  sortedCache = null;
 }
 
 module.exports = {

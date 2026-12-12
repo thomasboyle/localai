@@ -11,7 +11,7 @@ const chats = require('./chats');
 const models = require('./models');
 const llama = require('./llama');
 const presence = require('./presence');
-const { applyThinkingParams } = require('./reasoning');
+const { applyThinkingParams, budgetFor } = require('./reasoning');
 const compaction = require('./compaction');
 const { buildDatetimeBlock } = require('./datetime');
 const { AgentBridge } = require('./agentBridge');
@@ -69,6 +69,7 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     simulate,
     noThink: s.reasoning === 'off',
     maxTokens: s.max_tokens,
+    thinkBudget: budgetFor(s.thinking_level),
   });
   return agentBridge.status;
 }
@@ -263,10 +264,14 @@ async function handleApi(req, res, url) {
         .filter(([, v]) => v)
         .map(([k]) => k);
       write({ type: 'harness', name: harnessName(), simulate: agentBridge.status.simulate, live: Boolean(agentBridge.status.live) });
+      const thinkBudget = payload.thinking_level != null && String(payload.thinking_level) !== ''
+        ? budgetFor(payload.thinking_level)
+        : undefined;
       const result = await agentBridge.runTurn({
         text: textMsg,
         datetime: buildDatetimeBlock(),
         alwaysAllow,
+        thinkBudget,
         emit: write,
         signal: ac.signal,
       });

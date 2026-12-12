@@ -59,7 +59,7 @@ ROOT = WORKDIR.resolve()
 
 READ_CHARS = int(os.environ.get("AGENT_READ_CHARS", 10000))  # one read_file call never returns more than this
 MAX_OUT = 40000  # hard cap per result; the harness spills large results to disk before they hit the context
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".agent"}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".agent", "llama.cpp", "dist", "models"}
 _RG_EXCLUDE = (
     "models", "llama.cpp", "node_modules", ".git", "__pycache__",
     ".venv", "venv", "dist", ".agent",
@@ -325,45 +325,73 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
 
 @mcp.tool(annotations=READ_ONLY)
 def glob(pattern: str, type: str = "both") -> str:
-    """Find files AND directories by name pattern, e.g. '**/*.py', 'src/*.cpp', 'mcp/*' or '**/downloads'.
-    Use this first to explore the workspace layout, and to check whether a folder exists. Directory
-    matches end with '/'. Returns up to 200 relative paths; pass type='file' or type='dir' to filter.
-    Paths are relative to the workspace root, so 'mcp/*' means the TOP-LEVEL mcp folder.
-    To search INSIDE files, use grep instead."""
+    """Find workspace files/dirs by glob (e.g. '**/*.py', 'mcp/*'). type: both|file|dir. Dirs end with '/'."""
     if type not in ("both", "file", "dir"):
         raise ToolError("type must be 'both', 'file' or 'dir'.")
     want_file = type in ("both", "file")
     want_dir = type in ("both", "dir")
-    # Models habitually append a trailing slash to a directory pattern ("mcp/"); normalise it so that
-    # pattern matches the directory itself instead of returning a confusing empty result.
     pattern = (pattern or "").strip()
     if len(pattern) > 1 and pattern.endswith("/") and not pattern.endswith("*/"):
         pattern = pattern.rstrip("/")
     rx = _glob_to_regex(pattern)
-    # A bare name ("mcp") also matches at any depth; a path pattern is anchored to the workspace root.
     basename_only = "/" not in pattern
+    pat_low = pattern.lower()
+    active_skip = {d for d in SKIP_DIRS if d.lower() not in pat_low}
+
+    # Narrow the walk root if pattern begins with literal directory segments (e.g. "app/*.py")
+    start_dir = ROOT
+    start_prefix = ""
+    if not basename_only:
+        parts = pattern.split("/")
+        lit: list[str] = []
+        for seg in parts[:-1]:
+            if any(ch in seg for ch in ("*", "?", "[")):
+                break
+            lit.append(seg)
+        if lit:
+            cand = (ROOT / "/".join(lit)).resolve()
+            if cand == ROOT or ROOT in cand.parents:
+                if cand.is_dir():
+                    start_dir = cand
+                    start_prefix = "/".join(lit) + "/"
+                else:
+                    return (f"No files or directories matched '{pattern}'. Try '**/*' to list everything, or a narrower "
+                            f"prefix such as 'mcp/*' or '<folder>/*'.")
+
     matches: list[str] = []
     truncated = False
-    for p in ROOT.rglob("*"):
-        rel = _rel(p)
-        if any(part in SKIP_DIRS for part in p.relative_to(ROOT).parts):
+    stack: list[tuple[str, str]] = [(str(start_dir), start_prefix)]
+    while stack and not truncated:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir and name in active_skip:
+                        continue
+                    rel = prefix + name
+                    if is_dir:
+                        stack.append((entry.path, rel + "/"))
+                    if rx.match(rel) or (basename_only and rx.match(name)):
+                        if is_dir:
+                            if want_dir:
+                                matches.append(rel + "/")
+                        elif want_file:
+                            matches.append(rel)
+                        if len(matches) >= 200:
+                            truncated = True
+                            break
+        except OSError:
             continue
-        if not (rx.match(rel) or (basename_only and rx.match(p.name))):
-            continue
-        if p.is_dir():
-            if want_dir:
-                matches.append(rel + "/")
-        elif want_file:
-            matches.append(rel)
-        if len(matches) >= 200:
-            truncated = True
-            break
     if not matches:
         return (f"No files or directories matched '{pattern}'. Try '**/*' to list everything, or a narrower "
                 f"prefix such as 'mcp/*' or '<folder>/*'.")
     out = sorted(matches)
     if truncated:
-        # Keep the notice last: sorting it into the middle hides it behind hundreds of paths.
         out.append("... [200 result limit reached — pass a narrower pattern such as 'mcp/*' or "
                    "'<folder>/*', or type='dir' to list only directories]")
     return "\n".join(out)
@@ -380,12 +408,7 @@ def _human_size(n: int) -> str:
 @mcp.tool(annotations=READ_ONLY)
 def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str = "",
              recursive: bool = False) -> str:
-    """List a folder ANYWHERE on this machine, including outside the workspace (read-only).
-    Use this for host-filesystem questions: "largest file in my Downloads", "what is in ~/Desktop".
-    path accepts '~', '%USERPROFILE%\\Downloads' or an absolute path like 'C:\\Users\\me\\Downloads'.
-    sort: 'name' | 'size' | 'mtime' (size sorts largest-first, so biggest is row 1).
-    recursive=True walks subfolders. pattern filters by glob (e.g. '*.mp4').
-    Returns one row per entry: size, modified date, name (directories end with '/'), plus a total."""
+    """List any host folder read-only (accepts '~', '%USERPROFILE%\\Downloads', absolute paths). sort: name|size|mtime (size=largest first). pattern: glob filter."""
     order = (sort or "name").strip().lower()
     if order not in ("name", "size", "mtime"):
         raise ToolError("sort must be 'name', 'size' or 'mtime'.")
@@ -398,49 +421,62 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
             pass
         raise ToolError(f"'{path}' is a file{size}, not a directory, so there is nothing to list. "
                         f"Use read_file to read it, or list_dir on its parent folder.")
-    depth = 20 if recursive else 1
-    entries: list[Path] = []
+    rx = _glob_to_regex(pattern.strip()) if pattern.strip() else None
+    need_dir_mtime = order == "mtime"
+
+    rows: list[tuple[int, float, str, bool]] = []
+    n_files = 0
+    n_dirs = 0
+    total = 0
+    visited = 0
+    stack: list[tuple[str, str]] = [(str(base), "")]
     try:
-        if recursive:
-            for p in base.rglob("*"):
-                entries.append(p)
-                if len(entries) > 20000:  # safety valve for huge trees
-                    break
-        else:
-            entries = list(base.iterdir())
+        while stack:
+            cur_dir, prefix = stack.pop()
+            try:
+                it = os.scandir(cur_dir)
+            except PermissionError:
+                if not prefix:
+                    raise
+                continue
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    visited += 1
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    rel = prefix + name
+                    if recursive and is_dir:
+                        stack.append((entry.path, rel + "/"))
+                    if rx is None or rx.match(name):
+                        if is_dir:
+                            n_dirs += 1
+                            mtime = 0.0
+                            if need_dir_mtime:
+                                try:
+                                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                                except OSError:
+                                    pass
+                            rows.append((0, mtime, rel + "/", True))
+                        else:
+                            n_files += 1
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                sz, mtime = st.st_size, st.st_mtime
+                            except OSError:
+                                sz, mtime = 0, 0.0
+                            total += sz
+                            rows.append((sz, mtime, rel, False))
+                    if recursive and visited > 20000:
+                        stack.clear()
+                        break
     except PermissionError:
         raise ToolError(f"Permission denied reading '{path}'. Try a folder you own.")
-    rx = _glob_to_regex(pattern.strip()) if pattern.strip() else None
-    if rx is not None:
-        entries = [p for p in entries if rx.match(p.name)]
-    files: list[Path] = []
-    dirs: list[Path] = []
-    for p in entries:
-        try:
-            (p.is_dir() and dirs or files).append(p)
-        except OSError:
-            continue
 
-    def stat_of(p: Path):
-        try:
-            st = p.stat()
-            return st.st_size if p.is_file() else 0, st.st_mtime
-        except OSError:
-            return 0, 0.0
-
-    def label(p: Path) -> str:
-        try:
-            return p.relative_to(base).as_posix() + ("/" if p.is_dir() else "")
-        except ValueError:
-            return p.name + ("/" if p.is_dir() else "")
-
-    rows = []
-    for p in files:
-        size, mtime = stat_of(p)
-        rows.append((size, mtime, label(p), False))
-    for p in dirs:
-        _, mtime = stat_of(p)
-        rows.append((0, mtime, label(p), True))
     if order == "size":
         rows.sort(key=lambda r: (r[3], -r[0]))
     elif order == "mtime":
@@ -448,10 +484,9 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
     else:
         rows.sort(key=lambda r: r[2].lower())
 
-    total = sum(r[0] for r in rows if not r[3])
     shown = rows[: max(1, min(int(limit or 40), 500))]
     lines = [
-        f"{_disp(base)}/  — {len(files)} file(s), {len(dirs)} folder(s), "
+        f"{_disp(base)}/  — {n_files} file(s), {n_dirs} folder(s), "
         f"{_human_size(total)} total — sorted by {order}"
     ]
     for size, mtime, name, is_dir in shown:
@@ -470,11 +505,7 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
 @mcp.tool(annotations=READ_ONLY)
 def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str = "",
          ignore_case: bool = False, context: int = 0) -> str:
-    """Search INSIDE workspace files with ripgrep (regex). For public/current facts (latest vendor
-    releases, prices, news) use web_search instead — do not grep the repo for product names.
-    mode: 'files' = file names with matches (cheapest; use first), 'count' = per-file counts,
-    'content' = file:line:text. A wide search returns at most 15 files, two lines each.
-    Always prefer a subfolder path or glob_filter (e.g. '*.py')."""
+    """Regex search inside workspace files via ripgrep. mode: content|files|count. Prefer a subfolder path or glob_filter (e.g. '*.py')."""
     rg = shutil.which("rg")
     if not rg:
         raise ToolError("ripgrep (rg) is not installed or not on PATH. Install it from github.com/BurntSushi/ripgrep.")
@@ -525,8 +556,7 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
 
 @mcp.tool(annotations=READ_ONLY)
 def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
-    """Read a text file with line numbers. offset = first line (1-based), limit = number of lines (default 200).
-    For big files read the part you need. You must read a file before editing it."""
+    """Read a text file with line numbers (1-based offset, default 200 lines). Read before editing."""
     p = _existing_file(path)
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     total, start = len(lines), max(offset, 1) - 1
@@ -548,8 +578,7 @@ def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
 # ----------------------------------------------------------------------------- changing files
 @mcp.tool(annotations=DESTRUCTIVE)
 def write_file(path: str, content: str) -> str:
-    """Create a NEW file, or fully replace one you have already read. For changing part of an existing
-    file use edit_file instead (safer and cheaper)."""
+    """Create a new file or fully replace a read file. Use edit_file for partial changes."""
     p = _safe(path)
     _check_writable(p)
     _check_fresh(p)
@@ -561,9 +590,7 @@ def write_file(path: str, content: str) -> str:
 
 @mcp.tool(annotations=EDITS)
 def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-    """Change part of an existing file: replaces old_string with new_string. old_string must match the file
-    EXACTLY (copy it from read_file output, without the line-number prefix) and be unique unless
-    replace_all=true. You must read_file the file first."""
+    """Replace exact old_string (without line numbers) with new_string in an existing file. Must be unique unless replace_all=true."""
     p = _existing_file(path)
     _check_writable(p)
     text = p.read_text(encoding="utf-8")
@@ -600,14 +627,7 @@ def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = F
 
 @mcp.tool(annotations=SHELL)
 def run_command(command: str, timeout_seconds: int = 30) -> str:
-    """Run a shell command in the workspace folder. This is cmd.exe on Windows (not bash), so Unix-only
-    flags such as 'mkdir -p' or 'rm -rf' do NOT work: use 'mkdir <path>' (it creates parent folders
-    already), or 'New-Item -ItemType Directory -Force -Path <path>'.
-    Use it to run tests, scripts, builds, git, and for filesystem work with no dedicated tool: create
-    directories, install CLI tooling (pip install ...), and download (curl, Invoke-WebRequest, yt-dlp,
-    ffmpeg). Output ends with the exit code (0 = success). Default timeout 30s, max 300s — raise it for
-    slow work such as downloads or builds, or the command is killed part-way. Do NOT use it to read or
-    search files; use read_file, glob and grep for that."""
+    """Run a Windows cmd.exe command in workspace (builds, tests, git, installs, downloads). No Unix flags (mkdir -p, rm -rf). timeout_seconds: 1-300."""
     timeout = max(1, min(timeout_seconds, 300))
     warn = _unix_flag_warning(command)
     # pc3w: subprocess.run(timeout=) only kills the shell; a child that keeps the pipes open (a GUI app from
@@ -863,9 +883,7 @@ def _exa_parse_hits(text: str, limit: int = 8) -> list[dict]:
 
 @mcp.tool(annotations=READ_ONLY_WEB)
 def web_search(query: str, num_results: int = 5, objective: str = "") -> str:
-    """Search the live web via Exa (keyless hosted MCP). PRIMARY tool for current public facts: vendor
-    model releases, prices, news, weather, people, companies. Prefer official sources. Describe the
-    ideal page (not bare keywords). Do not grep the workspace for this. Then web_fetch if needed."""
+    """Search the live web via Exa for current public facts (releases, news, prices, weather, people). num_results: 1-10."""
     q = (query or "").strip()
     if not q:
         raise ToolError("query is required.")
@@ -889,8 +907,7 @@ def web_search(query: str, num_results: int = 5, objective: str = "") -> str:
 
 @mcp.tool(annotations=READ_ONLY_WEB)
 def web_fetch(url: str, max_chars: int = 6000) -> str:
-    """Fetch clean page text for a known http(s) URL via Exa (keyless hosted MCP).
-    Use after web_search when snippets are thin, or when the user gave an exact URL."""
+    """Fetch clean text for a public http(s) URL via Exa when search snippets are thin."""
     u = (url or "").strip()
     if not re.match(r"^https?://", u, re.I):
         raise ToolError("URL must start with http:// or https://")
@@ -954,10 +971,7 @@ def _run_ro_ps(script: str, timeout: int = 25) -> str:
 
 @mcp.tool(annotations=READ_ONLY)
 def system_info(aspect: str = "overview") -> str:
-    """Read-only snapshot of THIS host (Windows). aspect: overview|network|cpu|memory|storage|processes.
-    For live machine questions (my setup, adapters, disk, RAM). NOT for workspace files (read_file/grep)
-    and NOT for public facts (web_search). Never changes settings, never pings/scans external hosts,
-    never opens routers. Addresses/MACs are redacted."""
+    """Read-only redacted Windows host snapshot. aspect: overview|network|cpu|memory|storage|processes."""
     asp = (aspect or "overview").strip().lower()
     allowed = {"overview", "network", "cpu", "memory", "storage", "processes"}
     if asp not in allowed:

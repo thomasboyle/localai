@@ -373,6 +373,7 @@ async function compactHistory(messages, opts = {}) {
     ...summaryPair,
     ...retained,
   ];
+  const beforeTokens = cleared.estimatedTokens + cleared.freedTokens;
   const afterTokens = estimatePromptTokens(nextMsgs, hasTools, cfg);
 
   return {
@@ -381,7 +382,7 @@ async function compactHistory(messages, opts = {}) {
     evictedCount: evicted.length,
     summaryText,
     clearedCount: cleared.clearedCount,
-    freedTokens: Math.max(0, estimatePromptTokens(messages, hasTools, cfg) - afterTokens),
+    freedTokens: Math.max(0, beforeTokens - afterTokens),
     estimatedTokens: afterTokens,
   };
 }

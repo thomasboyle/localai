@@ -347,7 +347,7 @@ class AgentBridge {
    * Run one user turn. emit(ev) receives harness SSE-shaped events.
    * No silent fallback — failures throw.
    */
-  async runTurn({ text, datetime, alwaysAllow, emit, signal }) {
+  async runTurn({ text, datetime, alwaysAllow, thinkBudget, emit, signal }) {
     if (!this.status.running) throw new Error('agent bridge not running');
     const turnId = randomUUID();
     let done = null;
@@ -385,13 +385,15 @@ class AgentBridge {
     }
     this._turnBusy = true;
     try {
-      this._write({
+      const turnMsg = {
         op: 'turn',
         id: turnId,
         text,
         datetime: datetime || '',
         always_allow: alwaysAllow || [],
-      });
+      };
+      if (thinkBudget != null && thinkBudget !== '') turnMsg.think_budget = thinkBudget;
+      this._write(turnMsg);
       while (!done && !error) {
         if (!this.proc) throw new Error('agent bridge exited during turn');
         if (interrupted && Date.now() - abortAt > 15000) {

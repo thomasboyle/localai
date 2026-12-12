@@ -105,27 +105,27 @@ _VERIFY_CMD = re.compile(
 # pc3o: re-send in-turn reasoning? Off = history grows only by calls/results (no compaction thrash).
 KEEP_REASONING = os.environ.get("LIVE_KEEP_REASONING", "0") == "1"
 
-LIVE_PROMPT = """You are a hands-on agent working next to the user, in real time, on their own computer.
-Answer in British English. Lead with the result. Be brief: the user can interrupt you at any moment and will.
+LIVE_PROMPT = """Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
 
-How to work:
-- You have tools for files/code (glob, grep, read_file, edit_file, write_file, run_command), the live machine (system_info, list_dir) and the public web (web_search, web_fetch). Use them. Never claim something exists, was created or was changed unless a tool result shows it.
-- If the user's message has fewer than 4 words and no clear action verb (fix, add, explain, change, build, and similar), do not call workspace tools. Ask a single clarifying question first.
-- If the user asks you to DO something, call the tool in the same reply. Writing "let me create it" without a tool call does nothing.
-- Several independent calls can go in one reply.
-- Think briefly. Long deliberation wastes the user's time and they may change direction before you finish.
-- Messages marked [user, while you were working] arrived mid-task. They override your current direction: acknowledge in one short line, adapt, carry on.
-- Notes marked [observed] are things you noticed on the user's machine. Only mention them if relevant.
-- If a result is empty or an error, change approach once; if that fails, say what is unknown.
-- Stop as soon as the request is satisfied. Before you finish, every file the change needs must be edited: companion files that share the edited file's name, and any project or manifest settings the feature depends on. Do not grep to verify.
-- Fastest finish: put all independent edits in ONE reply, then the project's build or test command as the LAST call of that same reply, and write your short summary for the user before the calls. If the build or test passes and the change is complete, that summary is your final answer.
-- If a build or test fails, the error lines come first in the result. Fix the cause they point at (often an earlier line in the same file), then run it again.
-- Spend steps like money: every step is a full model round trip. Nothing about the workspace is pre-loaded: list it once to find the project. If a folder name matches the request, work inside that folder: list it, then read_file every file you need in ONE reply. Otherwise grep a distinctive word from the user's request, then read_file the hit. Do not search the same area again.
-- Run commands from the project's folder (cd into it in the same command).
-- Writing is the slowest part. Write compact code that does what was asked, without extras. To replace most of a file use write_file; use edit_file for small changes.
-- Folders such as llama.cpp, node_modules, build-* and *.bak-* are hidden from search results on purpose. Name one in the path only if the task is about it.
-- Do not repeat a search you already made; read a file it cited.
-"""
+Sources:
+- Workspace: glob/grep/read_file/edit_file/write_file/run_command (prefer file tools).
+- Live host (OS/CPU/RAM/net/procs): system_info only; never grep repo. Report measured facts + unknowns (ISP/router/cabling), never "best possible".
+- External folders (~/Downloads, Desktop): list_dir.
+- Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
+- <4 words with no action verb: ask one clarifying question; no workspace tools.
+
+Speed (each step = one full model round-trip):
+- Think briefly. Call tools in the same reply as actions; never claim work succeeded without tool proof.
+- Batch independent calls in one reply (reads, edits, lookups).
+- Locate once: layout is below and <findings> tracks calls. Never root-list/glob or repeat searches — enter the matching folder or grep one distinctive term, then read_file hits together (vendor/build dirs stay hidden unless named).
+- Edit tightly: compact code, no extras. edit_file for small fixes (never full file as old_string); write_file for new/full rewrites. Update needed companion files (same stem) and manifests; don't grep to verify.
+- Fast finish: batch edits + build/test (cd <project> && ...) as the LAST call, with a short summary first; if it passes, that ends the turn.
+- Failures: fix the top error's root cause (often earlier in the file) and re-run. After an empty/failed call, switch approach once or state unknowns.
+
+Runtime:
+- Windows cmd.exe (not bash): dir, where, type, mkdir <path> (no -p), rmdir /s /q.
+- [user, while you were working] overrides direction: 1-line ack, adapt, continue.
+- [observed:...] is passive context: mention only if relevant."""
 
 # Search noise hidden from glob/grep results unless the call itself names the folder.
 DEFAULT_IGNORE = ("node_modules", ".git", "__pycache__", ".venv", "llama.cpp", ".agent", "dist")
@@ -234,11 +234,14 @@ def step_think_budget(base: int | None, retry_streak: int) -> int | None:
     """Full budget on turn 1; 512 then 256 after consecutive tool-error turns."""
     if base is None:
         return None
+    b = int(base)
+    if b < 0:
+        return b
     streak = int(retry_streak or 0)
     if streak <= 0:
-        return int(base)
+        return b
     stepped = _RETRY_THINK_BUDGETS[0] if streak == 1 else _RETRY_THINK_BUDGETS[1]
-    return min(int(base), stepped)
+    return min(b, stepped)
 
 
 def think_head(text: str, n: int = 15) -> list[str]:
@@ -399,13 +402,17 @@ def workspace_manifest(root: Path | None) -> str:
     except OSError:
         folders = []
     top = ", ".join(folders[:12]) or "(empty)"
-    return "\n".join([
-        "Workspace (already known — do not list_dir or grep just to rediscover it):",
-        f"Stack: {'; '.join(stack)}.",
-        f"Models dir: {model_line}.",
+    lines = [
+        f"Workspace root: {root.resolve()} (all relative tool paths resolve here; layout known — do not root-list).",
         f"Top folders: {top}.",
-        "Chat UI is interface/; harness is mcp/. Search inside a named folder when you do need a file.",
-    ])
+    ]
+    if stack != ["see top folders"]:
+        lines.append(f"Stack: {'; '.join(stack)}.")
+    if models:
+        lines.append(f"Models dir: {model_line}.")
+    if iface.is_dir() and (root / "mcp").is_dir():
+        lines.append("Chat UI is interface/; harness is mcp/.")
+    return "\n".join(lines)
 
 
 def matching_workspace_folders(root: Path | None, text: str) -> list[str]:
@@ -1146,6 +1153,7 @@ async def stream_async(
     on_event: Callable[[dict], None],
     iteration: int,
     simulate: bool = False,
+    client: httpx.AsyncClient | None = None,
 ) -> None:
     """Stream one completion into `result` (filled in place, so a cancelled call still leaves the
     partial text behind). Cancelling the awaiting task closes the connection, which makes
@@ -1201,81 +1209,85 @@ async def stream_async(
                 result.content += text
                 on_event({"type": "delta", "content": text, "iteration": iteration})
 
+    owned_client = client is None
+    if owned_client:
+        client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0))
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
-            async with client.stream(
-                "POST", url.rstrip("/") + "/chat/completions", json=payload,
-                headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
-            ) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:800]
-                    result.error = f"LLM HTTP {resp.status_code}: {body}"
-                    return
-                buf = ""
-                async for chunk in resp.aiter_text():
-                    buf += chunk
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        line = line.strip()
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            continue
-                        try:
-                            obj = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        if obj.get("error"):
-                            result.error = str(obj["error"])
-                            return
-                        if obj.get("timings"):
-                            result.timings = dict(obj["timings"])
-                            now = time.monotonic()
-                            if now - last_timings >= 0.2:
-                                last_timings = now
-                                on_event({"type": "timings", "iteration": iteration, "timings": result.timings})
-                        if obj.get("usage"):
-                            result.usage = obj["usage"]
-                        choice = (obj.get("choices") or [None])[0] or {}
-                        if choice.get("finish_reason"):
-                            result.finish = choice["finish_reason"]
-                        delta = choice.get("delta") or {}
-                        if delta.get("reasoning_content"):
-                            push(splitter.push_reasoning(delta["reasoning_content"]))
-                        if delta.get("content"):
-                            push(splitter.push_content(delta["content"]))
-                        for tc in delta.get("tool_calls") or []:
-                            idx = tc.get("index")
-                            if idx is None:
-                                idx = len(result.tool_calls)
-                            while len(result.tool_calls) <= idx:
-                                result.tool_calls.append({"id": "", "type": "function",
-                                                          "function": {"name": "", "arguments": ""}})
-                            slot = result.tool_calls[idx]
-                            if tc.get("id"):
-                                slot["id"] = tc["id"]
-                            fn = tc.get("function") or {}
-                            if fn.get("name"):
-                                slot["function"]["name"] += fn["name"]
-                            if fn.get("arguments"):
-                                slot["function"]["arguments"] += fn["arguments"]
-                                _ga = slot["function"]["arguments"]
-                                if len(_ga) > 6000 and len(_ga) % 1000 < len(fn["arguments"]):
-                                    _tail = _ga[-200:]
-                                    if _tail.strip() and _ga.count(_tail) >= 4:
-                                        on_event({"type": "repetition_cut", "chars": len(_ga), "tail": _tail, "head": _ga[:300]})
-                                        result.finish = "repetition"
-                                        return
-                push(splitter.flush())
-                if result.timings:
-                    on_event({"type": "timings", "iteration": iteration, "timings": result.timings})
+        async with client.stream(
+            "POST", url.rstrip("/") + "/chat/completions", json=payload,
+            headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+        ) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")[:800]
+                result.error = f"LLM HTTP {resp.status_code}: {body}"
+                return
+            buf = ""
+            async for chunk in resp.aiter_text():
+                buf += chunk
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("error"):
+                        result.error = str(obj["error"])
+                        return
+                    if obj.get("timings"):
+                        result.timings = dict(obj["timings"])
+                        now = time.monotonic()
+                        if now - last_timings >= 0.2:
+                            last_timings = now
+                            on_event({"type": "timings", "iteration": iteration, "timings": result.timings})
+                    if obj.get("usage"):
+                        result.usage = obj["usage"]
+                    choice = (obj.get("choices") or [None])[0] or {}
+                    if choice.get("finish_reason"):
+                        result.finish = choice["finish_reason"]
+                    delta = choice.get("delta") or {}
+                    if delta.get("reasoning_content"):
+                        push(splitter.push_reasoning(delta["reasoning_content"]))
+                    if delta.get("content"):
+                        push(splitter.push_content(delta["content"]))
+                    for tc in delta.get("tool_calls") or []:
+                        idx = tc.get("index")
+                        if idx is None:
+                            idx = len(result.tool_calls)
+                        while len(result.tool_calls) <= idx:
+                            result.tool_calls.append({"id": "", "type": "function",
+                                                      "function": {"name": "", "arguments": ""}})
+                        slot = result.tool_calls[idx]
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += fn["arguments"]
+                            _ga = slot["function"]["arguments"]
+                            if len(_ga) > 6000 and len(_ga) % 1000 < len(fn["arguments"]):
+                                _tail = _ga[-200:]
+                                if _tail.strip() and _ga.count(_tail) >= 4:
+                                    on_event({"type": "repetition_cut", "chars": len(_ga), "tail": _tail, "head": _ga[:300]})
+                                    result.finish = "repetition"
+                                    return
+            push(splitter.flush())
+            if result.timings:
+                on_event({"type": "timings", "iteration": iteration, "timings": result.timings})
     except asyncio.CancelledError:
         push(splitter.flush())
         raise
     except Exception as e:  # network, JSON, server went away
         result.error = f"LLM stream failed: {e}"
     finally:
+        if owned_client and client is not None:
+            await client.aclose()
         for c in result.tool_calls:
             c["id"] = c.get("id") or f"call_{uuid.uuid4().hex[:8]}"
             c["function"]["arguments"] = c["function"].get("arguments") or "{}"
@@ -1322,6 +1334,11 @@ class LiveSession:
         self.worker: asyncio.Task | None = None
         self.gen_task: asyncio.Task | None = None
         self.tool_task: asyncio.Task | None = None
+        self._active_tool_tasks: set[asyncio.Task] = set()
+        self._call_digests: dict[str, str] = {}
+        self._http: httpx.AsyncClient | None = None
+        self._log_fp: Any = None
+        self._specs_len_cache: tuple[tuple[str, ...], int] | None = None
         self.running_tool_effectful = False
         self._stop = False                    # explicit interrupt for the current burst
         self._wake = asyncio.Event()
@@ -1342,23 +1359,17 @@ class LiveSession:
 
     # ------------------------------------------------------------------ setup
     def register_local_tools(self) -> None:
-        # update_plan only; no subagent (a delegate call is a blocking round trip that the user cannot hear through)
-        async def update_plan(args: dict) -> tuple[str, bool]:
-            steps = args["steps"]
-            if not 1 <= len(steps) <= 12:
-                return "A plan needs between 1 and 12 steps.", True
-            if sum(s["status"] == "in_progress" for s in steps) > 1:
-                return "Only one step may be in_progress at a time.", True
-            self.ws.save_plan(steps)
-            if args.get("note"):
-                self.ws.add_progress(args["note"])
-            return "Plan updated:\n" + A.render_plan(steps), False
-        if "update_plan" not in self.toolbox.tools:
-            self.toolbox.add(A.Tool("update_plan", "Create or update your task plan for work with 3+ steps. Send the complete list every time, exactly one step in_progress.",
-                                    A.PLAN_SCHEMA, update_plan))
+        # Keep the live toolset minimal: update_plan and memory tools are not used in live mode,
+        # so omitting their schemas saves ~230+ tokens per round trip on low-spec 8K-ctx hosts.
+        return
 
     def reset(self) -> None:
-        head = A.build_session_context(self.ws, light=True, mem_chars=self.cfg.mem_chars)
+        # Workspace layout is already in _system() via workspace_manifest(); only include AGENTS.md if present.
+        parts = [f"Workspace root: {self.ws.root}"]
+        agents = self.ws.root / "AGENTS.md"
+        if agents.is_file():
+            parts.append("Project instructions (AGENTS.md):\n" + agents.read_text(encoding="utf-8", errors="replace")[:2500])
+        head = "<session_context>\n" + "\n\n".join(parts) + "\n</session_context>"
         self.events = [{"role": "user", "content": head}]
         self.pending.clear()
         self._recent_calls.clear()
@@ -1432,18 +1443,25 @@ class LiveSession:
             pass
 
     def _log(self, ev: dict) -> None:
-        """Append one JSON line per significant event, so any failure can be diagnosed afterwards."""
+        """Append one JSON line per significant event via a persistent line-buffered handle."""
         if self.log_path is None:
             return
         try:
+            if self._log_fp is None or self._log_fp.closed:
+                self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
             rec = {"t": round(time.time(), 3), "burst": self._burst_id, **ev}
-            for k, v in list(rec.items()):
+            for k, v in rec.items():
                 if isinstance(v, str) and len(v) > 2000:
                     rec[k] = v[:2000] + f"...[{len(v)} chars]"
-            with open(self.log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, default=str) + "\n")
+            self._log_fp.write(json.dumps(rec, default=str) + "\n")
         except OSError:
             self.log_path = None
+            if self._log_fp is not None:
+                try:
+                    self._log_fp.close()
+                except OSError:
+                    pass
+                self._log_fp = None
 
     def _llama_root(self) -> str:
         url = str(getattr(self.cfg, "url", "") or "").rstrip("/")
@@ -1745,7 +1763,7 @@ class LiveSession:
             return False
         self._stop = True
         self.pending.clear()
-        for t in (self.gen_task, self.tool_task):
+        for t in (self.gen_task, self.tool_task, *list(self._active_tool_tasks)):
             if t is not None and not t.done():
                 t.cancel()
         self._wake.set()
@@ -1753,7 +1771,38 @@ class LiveSession:
 
     async def wait_idle(self) -> None:
         while self.worker is not None and not self.worker.done():
-            await asyncio.sleep(0.02)
+            w = self.worker
+            try:
+                await w
+            except asyncio.CancelledError:
+                pass
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                timeout=httpx.Timeout(600.0, connect=30.0),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=120.0),
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()
+        self._http = None
+        if self._log_fp is not None:
+            try:
+                self._log_fp.close()
+            except OSError:
+                pass
+            self._log_fp = None
+
+    def __del__(self) -> None:
+        fp = getattr(self, "_log_fp", None)
+        if fp is not None and not fp.closed:
+            try:
+                fp.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ internals
     def _append_user(self, text: str) -> None:
@@ -1804,10 +1853,25 @@ class LiveSession:
         return True
 
     def _est_tokens(self, msgs: list[dict]) -> int:
-        n = sum(len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
-                + len(json.dumps(m.get("tool_calls") or "")) for m in msgs)
-        n += len(json.dumps(self.toolbox.specs()))
-        return int(n / 3.2)
+        n = 0
+        for m in msgs:
+            c = m.get("content")
+            if c:
+                n += len(c) if isinstance(c, str) else len(str(c))
+            rc = m.get("reasoning_content")
+            if rc:
+                n += len(rc) if isinstance(rc, str) else len(str(rc))
+            tcs = m.get("tool_calls")
+            if tcs:
+                n += len(json.dumps(tcs))
+        keys = tuple(self.toolbox.tools)
+        cached = self._specs_len_cache
+        if cached is not None and cached[0] == keys:
+            specs_len = cached[1]
+        else:
+            specs_len = len(json.dumps(self.toolbox.specs()))
+            self._specs_len_cache = (keys, specs_len)
+        return int((n + specs_len) / 3.2)
 
     def _view(self) -> list[dict]:
         """Append-only: system prompt + the event log exactly as inserted. Nothing earlier is ever
@@ -1817,21 +1881,23 @@ class LiveSession:
         for m in self.events:
             view.append({k: v for k, v in m.items() if not k.startswith("_")})
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
+        ratio = getattr(self, "_tok_ratio", 1.0)
         _est = self._est_tokens(view)
         self._last_view_est = _est
-        _lim = min(int(ctx * 0.80), ctx - 4096)
+        _lim = min(int(ctx * 0.80), max(int(ctx * 0.65), ctx - 2560))
         _post = getattr(self, "_post_compact_est", 0)
-        if _est * getattr(self, "_tok_ratio", 1.0) <= _lim or (_post and _est < _post + 1500 / max(getattr(self, "_tok_ratio", 1.0), 0.5)
-                                                              and _est * getattr(self, "_tok_ratio", 1.0) <= ctx - 3000):
+        if _est * ratio <= _lim or (_post and _est < _post + 1500 / max(ratio, 0.5)
+                                    and _est * ratio <= ctx - 2048):
             return view
         self._compaction_fallbacks += 1
         self._compact_events_once()
         view = [{"role": "system", "content": self._system()}]
         for m in self.events:
             view.append({k: v for k, v in m.items() if not k.startswith("_")})
-        self._post_compact_est = self._est_tokens(view)
-        self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": self._est_tokens(view)})
-        if self._est_tokens(view) <= int(ctx * 0.92):
+        post_est = self._est_tokens(view)
+        self._post_compact_est = post_est
+        self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": post_est})
+        if post_est * ratio <= int(ctx * 0.92):
             return view
         return self._view_compacted()
 
@@ -1914,10 +1980,6 @@ class LiveSession:
                             f"[harness] Current text of {last_edit} after your edits (no need to re-read it):\n{body}"}
                         budget -= len(txt)
                     break
-        # Old in-turn reasoning is the next biggest block.
-        asst = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("reasoning_content")]
-        for i in asst[:-keep]:
-            m = dict(self.events[i]); m.pop("reasoning_content", None); self.events[i] = m
 
     def _view_compacted(self) -> list[dict]:
         # System prompt must be a stable KV-cache prefix. Live datetime and the findings
@@ -2033,8 +2095,6 @@ class LiveSession:
             "pattern": pat,
             "path": ".",
             "ignore_case": True,
-            # Include native/app sources. The previous js/ts/py-only filter missed .cs/.xaml.
-            "glob_filter": "*.{cs,csproj,xaml,xml,sln,json,md,cpp,h,hpp,cc,py,js,ts,tsx,jsx,mjs,cjs,props,targets,toml,yml,yaml,txt,cmake}",
         }, note
 
     def _feed_errors(self, args: dict, text: str) -> str:
@@ -2073,20 +2133,9 @@ class LiveSession:
             self._verify_out.append(out[:1500])
         return out
 
-    @staticmethod
-    def _text_tool_calls(content: str) -> tuple[list[dict], str]:
-        calls = []
-        for m in _TOOL_CALL_TAG_RE.finditer(content or ""):
-            try:
-                obj = json.loads(m.group(1))
-                name = obj.get("name") or (obj.get("function") or {}).get("name")
-                args = obj.get("arguments", obj.get("parameters", {}))
-                if name:
-                    calls.append({"id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
-                                  "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}})
-            except json.JSONDecodeError:
-                continue
-        return calls, _TOOL_CALL_TAG_RE.sub("", content or "").strip()
+    def _text_tool_calls(self, content: str) -> tuple[list[dict], str]:
+        schemas = {n: t.schema for n, t in self.toolbox.tools.items()}
+        return A.extract_text_calls(content or "", schemas)
 
     async def _run_tool(self, name: str, raw: str, call_id: str) -> tuple[str, bool]:
         tool = self.toolbox.tools.get(name)
@@ -2106,14 +2155,11 @@ class LiveSession:
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": held, "status": "error", "ms": 0})
             return held, True
         exec_name, exec_args, note = self._redirect_explore(name, args)
-        if exec_name == "grep" and not self.ledger.did_grep:
+        if exec_name == "grep" and not self.ledger.did_grep and not str(exec_args.get("pattern") or "").strip():
             req = keywords_from_request(self._last_user_text())
-            user_pat = str(exec_args.get("pattern") or "")
-            missing = [k for k in req.split("|") if k and k.lower() not in user_pat.lower()]
-            if missing:
-                merged = "|".join([user_pat] + missing) if user_pat else req
-                exec_args = {**exec_args, "pattern": merged, "ignore_case": True}
-                extra = f"[harness] grep pattern expanded from the request: {merged!r}."
+            if req:
+                exec_args = {**exec_args, "pattern": req, "ignore_case": True}
+                extra = f"[harness] grep pattern filled from request: {req!r}."
                 note = extra if not note else note + "\n" + extra
         if exec_name != name:
             tool = self.toolbox.tools.get(exec_name)
@@ -2206,18 +2252,30 @@ class LiveSession:
         nudge = getattr(self.ledger, "search_nudge", "") or ""
         self.ledger.search_nudge = ""
         t0 = time.time()
-        ok, why = await asyncio.to_thread(self.perms.check, tool, args)  # may wait for the UI; never blocks the loop
+        # Avoid thread-pool dispatch for instant non-interactive permission checks
+        if (tool.read_only or self.perms.mode == "yolo" or tool.name in self.perms.always
+                or (tool.name == "run_command" and A.command_is_safe(args.get("command", "")))
+                or (self.perms.mode == "auto-edit" and tool.name in A.EDIT_TOOLS)):
+            ok, why = True, ""
+        else:
+            ok, why = await asyncio.to_thread(self.perms.check, tool, args)
         if not ok:
-            self._last_digest = self.ledger.record(name, args, why, True, ran=False)
+            dig = self.ledger.record(name, args, why, True, ran=False)
+            self._last_digest = dig
+            self._call_digests[call_id] = dig
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": why, "status": "denied", "ms": 0})
             return why, False
         self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "running", "risky": risky})
-        self.running_tool_effectful = risky
-        self._tool_started = time.monotonic()
+        if risky:
+            self.running_tool_effectful = True
+        if not self._tool_started:
+            self._tool_started = time.monotonic()
         self._tool_timed_out = False
-        self.tool_task = asyncio.ensure_future(tool.run(args))
+        task = asyncio.ensure_future(tool.run(args))
+        self.tool_task = task
+        self._active_tool_tasks.add(task)
         try:
-            text, is_err = await self.tool_task
+            text, is_err = await task
         except asyncio.CancelledError:
             if self._stop:  # explicit interrupt: abandon the tool
                 text, is_err = "Interrupted by the user before this finished.", True
@@ -2228,11 +2286,12 @@ class LiveSession:
         except Exception as e:
             text, is_err = f"Tool crashed: {e}", True
         finally:
-            self.tool_task = None
-            self._tool_started = 0.0
-            self.running_tool_effectful = False
-        if name == "web_search" and not is_err:
-            self.ledger.note_cited(text)
+            self._active_tool_tasks.discard(task)
+            if self.tool_task is task:
+                self.tool_task = None
+            if not self._active_tool_tasks:
+                self._tool_started = 0.0
+                self.running_tool_effectful = False
         text = self._shape(name, args, text)
         if name == "run_command":
             cmd = str(args.get("command") or "")
@@ -2242,7 +2301,8 @@ class LiveSession:
             text = note + "\n" + text
         if nudge:
             text = nudge + "\n" + text
-        if len(text) > self.cfg.inline_limit and not (name == "web_fetch" and len(text) <= 6400):
+        # read_file is already bounded by AGENT_READ_CHARS with explicit offset pagination in mcp.py
+        if name != "read_file" and len(text) > self.cfg.inline_limit and not (name == "web_fetch" and len(text) <= 6400):
             handle = self.ws.spill(name, text)
             if name == "grep":
                 cut = text.rfind("\n", 0, self.cfg.inline_limit)
@@ -2253,7 +2313,9 @@ class LiveSession:
                 )
             else:
                 text = text[: self.cfg.inline_limit] + f"\n[truncated; full output saved at {handle}]"
-        self._last_digest = self.ledger.record(name, args, text, is_err)
+        dig = self.ledger.record(name, args, text, is_err)
+        self._last_digest = dig
+        self._call_digests[call_id] = dig
         root = getattr(self.ws, "root", None)
         request = self._last_user_text()
         if name == "read_file" and not is_err:
@@ -2317,7 +2379,7 @@ class LiveSession:
                     max_tokens=self.cfg.max_tokens,
                     no_think=self.cfg.no_think,
                     think_budget=think_budget, on_event=self.emit, iteration=self._steps_done,
-                    simulate=self.simulate))
+                    simulate=self.simulate, client=None if self.simulate else self._get_http_client()))
                 try:
                     await self.gen_task
                 except asyncio.CancelledError:
@@ -2426,36 +2488,20 @@ class LiveSession:
                 ran_locate = False
                 step_ok = False
                 step_err = False
-                for c in calls:
-                    if self._stop:
-                        break
-                    name = c["function"]["name"]
-                    raw_args = c["function"]["arguments"]
-                    explore = name in ("grep", "glob", "list_dir")
-                    if name == "run_command":
-                        try:
-                            cmd = json.loads(raw_args if isinstance(raw_args, str) else json.dumps(raw_args)).get("command") or ""
-                        except (json.JSONDecodeError, TypeError, AttributeError):
-                            cmd = ""
-                        explore = is_explore_command(str(cmd))
-                    if explore and ran_locate:
-                        text = ("[harness] Skipped extra search in this reply. "
-                                "read_file a cited path from the first result.")
-                        step_err = True
-                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
-                                            "_meta": {"name": name, "digest": "skipped extra search"}})
-                        continue
-                    if c["id"] in getattr(self, "_bad_calls", set()):
-                        text = (f"[harness] Your {name} call was cut off (finish={result.finish}) before its arguments "
-                                "were complete, so nothing was run or written. Write less per call: keep the code "
-                                "compact, or write the core of the file first and add the rest with edit_file.")
-                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
-                                            "_meta": {"name": name, "digest": "cut-off call"}})
-                        self.emit({"type": "tool_result", "id": c["id"], "name": name, "content": text, "status": "error", "ms": 0})
-                        step_err = True
-                        continue
-                    self.set_state("tool", tool=name)
-                    text, is_err = await self._run_tool(name, raw_args, c["id"])
+                bad_calls = getattr(self, "_bad_calls", set())
+                self._call_digests.clear()
+
+                def _can_parallel_ro(call_obj: dict) -> bool:
+                    if call_obj["id"] in bad_calls:
+                        return False
+                    nm = call_obj["function"]["name"]
+                    if nm in ("grep", "glob", "list_dir", "run_command"):
+                        return False
+                    t_obj = self.toolbox.tools.get(nm)
+                    return t_obj is not None and bool(getattr(t_obj, "read_only", False))
+
+                def _record_tool_event(call_obj: dict, name: str, raw_args: Any, text: str, is_err: bool) -> None:
+                    nonlocal step_ok, step_err, acted
                     if is_err:
                         step_err = True
                     else:
@@ -2474,8 +2520,6 @@ class LiveSession:
                                         "whole file use write_file (half the writing time); to fix errors, edit only the lines named.")
                         except Exception:
                             pass
-                    if explore:
-                        ran_locate = True
                     if not is_err and name in A.EFFECTFUL_TOOLS:
                         acted = True
                     _pth = None
@@ -2485,8 +2529,62 @@ class LiveSession:
                             _pth = _a.get("path") if isinstance(_a, dict) else None
                         except (json.JSONDecodeError, TypeError):
                             _pth = None
-                    self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
-                                        "_meta": {"name": name, "digest": self._last_digest, "path": _pth, "err": bool(is_err)}})
+                    dig = self._call_digests.pop(call_obj["id"], self._last_digest)
+                    self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
+                                        "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
+
+                idx_c = 0
+                while idx_c < len(calls):
+                    if self._stop:
+                        break
+                    # Run contiguous batches of independent read-only calls concurrently.
+                    if _can_parallel_ro(calls[idx_c]):
+                        j = idx_c + 1
+                        while j < len(calls) and _can_parallel_ro(calls[j]):
+                            j += 1
+                        if j - idx_c >= 2:
+                            batch = calls[idx_c:j]
+                            self.set_state("tool", tool=batch[0]["function"]["name"])
+                            batch_res = await asyncio.gather(*(
+                                self._run_tool(bc["function"]["name"], bc["function"]["arguments"], bc["id"])
+                                for bc in batch
+                            ))
+                            for bc, (btxt, berr) in zip(batch, batch_res):
+                                _record_tool_event(bc, bc["function"]["name"], bc["function"]["arguments"], btxt, berr)
+                            idx_c = j
+                            continue
+                    c = calls[idx_c]
+                    idx_c += 1
+                    name = c["function"]["name"]
+                    raw_args = c["function"]["arguments"]
+                    explore = name in ("grep", "glob", "list_dir")
+                    if name == "run_command":
+                        try:
+                            cmd = json.loads(raw_args if isinstance(raw_args, str) else json.dumps(raw_args)).get("command") or ""
+                        except (json.JSONDecodeError, TypeError, AttributeError):
+                            cmd = ""
+                        explore = is_explore_command(str(cmd))
+                    if explore and ran_locate:
+                        text = ("[harness] Skipped extra search in this reply. "
+                                "read_file a cited path from the first result.")
+                        step_err = True
+                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
+                                            "_meta": {"name": name, "digest": "skipped extra search"}})
+                        continue
+                    if c["id"] in bad_calls:
+                        text = (f"[harness] Your {name} call was cut off (finish={result.finish}) before its arguments "
+                                "were complete, so nothing was run or written. Write less per call: keep the code "
+                                "compact, or write the core of the file first and add the rest with edit_file.")
+                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
+                                            "_meta": {"name": name, "digest": "cut-off call"}})
+                        self.emit({"type": "tool_result", "id": c["id"], "name": name, "content": text, "status": "error", "ms": 0})
+                        step_err = True
+                        continue
+                    self.set_state("tool", tool=name)
+                    text, is_err = await self._run_tool(name, raw_args, c["id"])
+                    if explore:
+                        ran_locate = True
+                    _record_tool_event(c, name, raw_args, text, is_err)
                 # Tool results for skipped calls must still exist, or the next request is malformed.
                 answered = {m.get("tool_call_id") for m in self.events if m["role"] == "tool"}
                 for c in calls:
@@ -2684,6 +2782,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
                         live.datetime_block = str(msg["datetime"])
                     if msg.get("always_allow"):
                         perms.always |= set(msg["always_allow"])
+                    if msg.get("think_budget") not in (None, ""):
+                        live.think_budget = int(msg["think_budget"])
                     how = live.feed(msg.get("text") or "", host_id=msg.get("id"))
                     if how == "ignored":
                         emit({"type": "error", "error": "empty input", "turn_id": msg.get("id")})
@@ -2705,6 +2805,7 @@ async def live_bridge_main(simulate: bool = False) -> None:
                 else:
                     emit({"type": "error", "error": f"unknown op {op!r}"})
             reload_task.cancel()
+            await live.aclose()
 
 
 def main() -> None:

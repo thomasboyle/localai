@@ -57,10 +57,19 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
-from jsonschema import Draft202012Validator
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from openai import OpenAI
+try:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+except ImportError:
+    ClientSession = Any  # type: ignore[misc,assignment]
+    StdioServerParameters = None  # type: ignore[assignment]
+    stdio_client = None  # type: ignore[assignment]
+
+
+def _make_openai_client(base_url: str):
+    """Lazy-import openai only for non-live CLI/SDK fallback; live.py uses httpx directly."""
+    from openai import OpenAI
+    return OpenAI(base_url=base_url, api_key="not-needed")
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".agent"}
 EDIT_TOOLS = {"edit_file", "write_file"}
@@ -84,85 +93,26 @@ BRACKET_END_RE = r"\s*(?:</\s*{name}\s*>|\[\s*/\s*{name}\s*\])"
 TAG_CALL_RE = re.compile(r"<\s*(?P<name>[A-Za-z_][\w.]*)(?P<attrs>[^<>]*?)/?>")
 TAG_EMPTY_WRAPPER_RE = re.compile(r"<\s*tools?\s*>\s*</\s*tools?\s*>", re.I)
 
-SYSTEM_PROMPT = """You are a careful agent with tools for: this computer (live OS), the workspace (files/code), and the public web.
-Answer in British English. Lead with the result, then the detail that supports it; summarise tool output in prose rather than pasting raw JSON.
+SYSTEM_PROMPT = """Fast, careful local agent for the workspace, live host, and public web. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)) — use real tool calls or say in one sentence what you cannot do.
 
-<source_selection>
-Decide the evidence source BEFORE tools (the harness may expose only matching tools):
-- Act: the user asked you to DO something (create/download/install/delete/run/convert). Call tools at once; describe the action only in the same step as the call you made. Never state that something exists, is created, or is downloaded unless a tool result shows it.
-- Live host: state of THIS machine right now (OS/hardware/adapters/resources/processes/"my setup"). Use system_info. Do NOT search the workspace for host state. Do NOT claim an optimum from a local snapshot alone — report what was measured and name unknowns (ISP, router QoS, remote peering, physical cabling).
-- Local files outside the project: folders like Downloads, Documents, Desktop. Use list_dir (read-only, accepts ~ and absolute paths). "My downloads folder" means the user's own Downloads, not the project.
-- Workspace: files/code in the project (paths, "this repo", edits, greps). Use glob/grep/read_file/edit_file. Narrow paths.
-- Public/current: news, vendor releases, prices, weather, general published advice. Use web_search (web_fetch if snippets thin). Zero filesystem.
-- Conversation: answer from user-pasted text or prior turns; no tools required.
-- Mixed: combine only the sources the question actually needs (e.g. measured host + public guidance, or repo file vs latest public). Never root-scan the workspace for host/public questions.
-If a tool is missing, use another allowed tool or state the gap — never invent measurements, IPs, or "best possible" rankings.
-</source_selection>
+Sources:
+- Actions (create/download/install/delete/run/convert): call tools in the same reply; never claim success without tool proof.
+- Live host (OS/hardware/net/procs): system_info only; never search workspace. Report measured facts + unknowns (ISP/router/peering/cabling), never "best possible".
+- External host folders (~/Downloads, Desktop): list_dir.
+- Workspace code/files: narrow glob/grep/read_file/edit_file/write_file, run_command (builds/tests/git), delegate (read-only repo research).
+- Public/current facts (news, releases, prices, weather, casts): web_search (web_fetch if thin); zero filesystem calls.
+- Conversation/pasted text: no tools. Combine only needed sources for mixed asks.
 
-<workflow>
-1. Action requests: call the tool in the same step. "Let me create the directory" with no tool call creates nothing.
-2. Pick the evidence source. Host questions → system_info. Code → narrow glob/grep/read. Public → web_search.
-3. After empty or blocked results: change strategy (different source/tool) or answer with uncertainty. Do not widen root scans or repeat the same failing call.
-4. For 3+ workspace steps, update_plan. Skip planning for a single lookup.
-5. edit_file/write_file/run_command need the usual confirmations when applicable.
-6. Stop when evidence answers the ask, or clearly state what cannot be known from available tools.
-</workflow>
+Speed (each step = one full model round-trip):
+- Think briefly; do only what was asked, no extra polish.
+- Batch independent calls in one reply; prefer one complete command over several small ones.
+- Never repeat a <findings> search or a passed check; read a cited path.
+- On empty/blocked results, switch source/tool once; never widen root scans or repeat failing calls.
+- Use update_plan only for 3+ workspace steps. Stop once evidence answers the ask, or state unknowns.
 
-<tool_rules>
-- system_info: read-only host snapshot (overview/network/cpu/memory/storage/processes). No config changes, no pings/scans to third parties, no router logins. Output is redacted.
-- web_search/web_fetch: public facts only.
-- grep/glob/read_file: workspace only; never a substitute for system_info.
-- list_dir: read a folder ANYWHERE on this machine, read-only (workspace or absolute path). This is the tool for "my Downloads"/"largest file"; system_info cannot list files.
-- run_command: builds/tests/git in the workspace, and one-off host commands when list_dir cannot answer. Not a substitute for system_info on hardware/network state.
-- delegate: workspace investigation only; never a privilege/mode bypass.
-</tool_rules>
-
-<efficiency>
-Every tool call is a full model round-trip, so the total time is dominated by the NUMBER of steps, not by the work. Spend steps like money:
-- Batch independent calls in ONE reply: you may emit several tool_calls at once. Need to read three files? Call read_file three times in the same step instead of three steps. Never "check" then "check again" when one call answers both.
-- Verify with the thing you already have. After creating something, confirm with a single glob/dir — do not run a second confirmation step.
-- Do exactly what was asked — no extra unrequested side effects, no broader changes than the request implies.
-- Do not probe for tools you can assume: if a step fails because a tool is missing, install or replace it in the same step, but check the tool once, never twice, and never re-run a check that already succeeded.
-- Prefer one command that does the whole job (a single yt-dlp/ffmpeg invocation) over a sequence of small ones.
-- Stop as soon as the ask is satisfied and you hold evidence. Do not add unrequested polish steps.
-- A <findings> ledger of prior tool calls is kept after raw results are cleared. Do not repeat a listed search; read a cited file.
-</efficiency>
-
-<environment>
-Shell commands run in cmd.exe on Windows, not bash. Use: dir (not ls), where (not which), type (not cat),
-mkdir <path> (no -p), rmdir /s /q (not rm -rf), copy/xcopy/move. Do not use sudo, touch, grep -r or & backgrounding.
-Prefer the dedicated tools for files: glob / grep / read_file / write_file / edit_file.
-</environment>
-
-<example>
-A tool call is a real call in the tool-calling channel, never text. How each request is handled:
-
-user: Look at my networking setup, is it the best possible for low ping gaming?
--> call system_info (aspect network), then report the measured adapters and link state, name the unknowns, and do not claim "best possible". Zero workspace greps.
-
-user: What is the latest model release by Anthropic?
--> call web_search, then answer from the results. Zero filesystem.
-
-user: Where is parse_age defined in this repo?
--> call grep, then read_file, then give path:line.
-
-user: Get me the cast of Iron Man 3
--> call web_search, then answer from the results. Never answer a lookup from memory when the tool exists.
-</example>
-
-<memory>
-You have persistent memory across sessions; its index is in <session_context> (unconfirmed = a theory to test, not a fact).
-- Memory is for what you had to WORK OUT and cannot see again: verified rules, the cause and fix of an error, user preferences, project conventions, traps. Do not store what a tool shows live (file lists, host state, dates, plan progress).
-- Before work that resembles something in the index, recall that note first. If a note proves wrong, replace it with the correction. If the index is empty, skip recall and go straight to glob/grep/read_file/list_dir.
-- When you learn something durable, remember it (recall first to merge; one note per subject). Say how you know. Never store secrets.
-</memory>
-
-<tool_output>
-Your message text is shown to the user verbatim, so it must never contain call markup. Never print
-"[web_search]", "Query: ...", "</web_search>", "web_search(...)", or any bracketed tool name: that is
-displayed as your answer and the tool never runs. Either call the tool, or say in one sentence that
-you cannot. When you have no tool for a fact, say what is unknown rather than inventing it.
-</tool_output>"""
+Memory & shell:
+- <memory_index> lists persistent notes (unconfirmed = theory to test). Skip recall when empty. Store only durable lessons (error cause/fix, preferences, conventions, traps) — never live tool data or secrets; recall before replacing, cite evidence.
+- Windows cmd.exe (not bash): dir, where, type, mkdir <path> (no -p), rmdir /s /q. Prefer file tools over shell."""
 
 SUBAGENT_PROMPT = """You are a read-only research subagent for LOCAL codebases. Use glob, grep and read_file only. Never modify anything. Never use web tools.
 When done, reply with a concise report (under 200 words): the direct answer, relevant file paths with line numbers, and anything uncertain."""
@@ -559,60 +509,36 @@ def source_addendum(mode: str) -> str:
     if mode == "hostfs":
         return (
             "\n<source_mode>hostfs</source_mode>\n"
-            "The user asked about files on THIS machine. Use list_dir to read any local folder — it accepts "
-            "an absolute path, '~/Downloads' (their real Downloads folder) or '%USERPROFILE%\\Downloads'. "
-            "Use list_dir(sort='size') for largest/biggest or total size, pattern='*.ext' to filter by type, "
-            "and recursive=true to search subfolders. Use system_info for disk/volume totals, not file lists. "
-            "'downloads folder' without a path normally means the user's own Downloads, so try '~/Downloads'. "
-            "Cite the path you actually read and the numbers the tool returned; if a folder does not exist, say "
-            "so instead of guessing.\n"
+            "Local host files: use list_dir (accepts ~/Downloads, %USERPROFILE%\\Downloads, absolute paths; "
+            "sort='size' for largest, pattern='*.ext', recursive=true). system_info is for volume totals only. "
+            "Cite the path and numbers returned; say if a folder does not exist.\n"
         )
     if mode == "web":
-        return (
-            "\n<source_mode>web</source_mode>\n"
-            "Public/current evidence only. Tools: web_search, web_fetch. "
-            "Do not search the filesystem or invent host measurements.\n"
-        )
+        return "\n<source_mode>web</source_mode>\nPublic facts only: web_search, web_fetch. No filesystem calls.\n"
     if mode == "live":
         return (
             "\n<source_mode>live</source_mode>\n"
-            "Live host evidence. Call system_info for a read-only snapshot (pick an aspect). "
-            "Optional web_search for published guidance only. "
-            "Do NOT glob/grep the workspace for host state. "
-            "Report measured facts; name unknowns; never claim 'best possible' from a snapshot alone. "
-            "No pings, scans, router logins, or config changes.\n"
+            "Live host: call system_info (pick an aspect); optional web_search for published advice. "
+            "No workspace scans, pings, external scans, router logins, or config changes.\n"
         )
     if mode == "mixed":
         return (
             "\n<source_mode>mixed</source_mode>\n"
-            "Combine only needed sources: system_info for host, web_search for public, "
-            "narrow workspace reads for code/files. No root-wide greps for host/public questions. No delegate.\n"
+            "Combine only needed sources (system_info, web_search, narrow workspace reads). No root greps or delegate.\n"
         )
     if mode == "chat":
         return (
             "\n<source_mode>chat</source_mode>\n"
-            "Answer from the conversation or user-provided text. Only the memory tools (recall/remember/forget) may be exposed this turn. "
-            "If you need host/workspace/public evidence, say which and ask — do not invent it.\n"
+            "Answer from conversation/pasted text (only memory tools may be exposed). If external evidence is needed, say which and ask.\n"
         )
     if mode == "act":
         return (
             "\n<source_mode>act</source_mode>\n"
-            "The user asked you to perform work, not to describe it. Every sentence you spend saying what you "
-            "are 'about to' do must be backed by a tool call in the same step — narrate only alongside a call.\n"
-            "Do it, then report what actually happened: the paths created, the commands run, the output observed. "
-            "Never claim a file exists, a directory was created or a download finished without a tool result showing it. "
-            "run_command creates directories, installs tooling, runs ffmpeg/yt-dlp/curl and can reach the network; "
-            "write_file creates files. If a step fails, report the exact error and try a different approach.\n"
-            "Only ask when the target is genuinely ambiguous: a name or channel is enough to search for, so do that "
-            "rather than asking. Never invent an identifier and never simulate success.\n"
-            "Keep the work minimal: one call per independent action and several calls per step when they do not "
-            "depend on each other.\n"
+            "Execute work now — never narrate without a tool call in the same step. Use run_command (dirs/installs/downloads/builds) "
+            "and write_file/edit_file. Batch independent calls, report actual paths/output, and ask only when genuinely ambiguous "
+            "(search if given a name/channel).\n"
         )
-    return (
-        "\n<source_mode>workspace</source_mode>\n"
-        "Workspace/code evidence. Prefer narrow glob/grep/read_file. "
-        "Use system_info only for true host questions; web only if local evidence is insufficient.\n"
-    )
+    return "\n<source_mode>workspace</source_mode>\nWorkspace/code: narrow glob/grep/read_file; system_info or web only if needed.\n"
 
 # =============================================================================== agent memory
 # Grounded in Anthropic, "The components of agent memory" (Nov 2026). Layers, bottom to top:
@@ -1144,11 +1070,79 @@ def coerce_args(schema: dict, args: dict) -> dict:
     return out
 
 
+_JSON_TYPES = {
+    "string": str,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+    "null": type(None),
+}
+
+
+def _iter_schema_errors(schema: dict, inst: Any, path: list[Any], out: list[tuple[list[Any], str]]) -> None:
+    if not isinstance(schema, dict) or len(out) >= 3:
+        return
+    t = schema.get("type")
+    if isinstance(t, str):
+        if t == "integer":
+            if isinstance(inst, bool) or not isinstance(inst, int):
+                out.append((path, f"{inst!r} is not of type 'integer'"))
+                return
+        elif t == "number":
+            if isinstance(inst, bool) or not isinstance(inst, (int, float)):
+                out.append((path, f"{inst!r} is not of type 'number'"))
+                return
+        elif t in _JSON_TYPES and not isinstance(inst, _JSON_TYPES[t]):
+            out.append((path, f"{inst!r} is not of type '{t}'"))
+            return
+    elif isinstance(t, list):
+        ok = False
+        for one in t:
+            if one == "integer" and not isinstance(inst, bool) and isinstance(inst, int):
+                ok = True; break
+            if one == "number" and not isinstance(inst, bool) and isinstance(inst, (int, float)):
+                ok = True; break
+            if one in _JSON_TYPES and isinstance(inst, _JSON_TYPES[one]):
+                ok = True; break
+        if not ok:
+            out.append((path, f"{inst!r} is not of types {t}"))
+            return
+    if "enum" in schema and inst not in schema["enum"]:
+        out.append((path, f"{inst!r} is not one of {schema['enum']}"))
+    if isinstance(inst, dict):
+        for req in schema.get("required") or ():
+            if req not in inst:
+                out.append((path, f"'{req}' is a required property"))
+                if len(out) >= 3:
+                    return
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for k, v in inst.items():
+                if k in props:
+                    _iter_schema_errors(props[k], v, [*path, k], out)
+                    if len(out) >= 3:
+                        return
+                elif schema.get("additionalProperties") is False:
+                    out.append(([*path, k], f"unexpected property '{k}'"))
+    elif isinstance(inst, list):
+        if "minItems" in schema and len(inst) < schema["minItems"]:
+            out.append((path, f"too short (minItems={schema['minItems']})"))
+        if "maxItems" in schema and len(inst) > schema["maxItems"]:
+            out.append((path, f"too long (maxItems={schema['maxItems']})"))
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for i, v in enumerate(inst):
+                _iter_schema_errors(item_schema, v, [*path, i], out)
+                if len(out) >= 3:
+                    return
+
+
 def validate_args(name: str, schema: dict, args: dict) -> str | None:
-    errs = sorted(Draft202012Validator(schema).iter_errors(args), key=lambda e: list(e.path))
+    errs: list[tuple[list[Any], str]] = []
+    _iter_schema_errors(schema, args, [], errs)
     if not errs:
         return None
-    detail = "; ".join(f"{'.'.join(map(str, e.path)) or 'arguments'}: {e.message}" for e in errs[:3])
+    detail = "; ".join(f"{'.'.join(map(str, p)) or 'arguments'}: {msg}" for p, msg in errs[:3])
     return f"Invalid arguments for {name}: {detail}. Expected parameters: {param_summary(schema)}."
 
 
@@ -2777,7 +2771,7 @@ async def amain(cfg: Config) -> None:
             await session.initialize()
             toolbox = ToolBox()
             await toolbox.load_mcp(session)
-            agent = Agent(cfg, ws, OpenAI(base_url=cfg.url, api_key="not-needed"), toolbox, Permissions(cfg.mode))
+            agent = Agent(cfg, ws, _make_openai_client(cfg.url), toolbox, Permissions(cfg.mode))
             await repl(agent)
 
 
@@ -2963,7 +2957,7 @@ async def bridge_main(simulate: bool = False) -> None:
             await session.initialize()
             toolbox = ToolBox()
             await toolbox.load_mcp(session)
-            llm = SimulatedLLM() if simulate else OpenAI(base_url=cfg.url, api_key="not-needed")
+            llm = SimulatedLLM() if simulate else _make_openai_client(cfg.url)
             perms = Permissions(cfg.mode, ask=ask_ui)
             perms.always |= always
             agent = Agent(

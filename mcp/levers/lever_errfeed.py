@@ -518,51 +518,93 @@ def extract(text: str, *, include_warnings: bool = False) -> list[Diagnostic]:
     return uniq
 
 
-def resolve_source_path(file: Optional[str], workspace: Optional[str], cwd: Optional[str]) -> Optional[str]:
+_WALK_SKIP = frozenset({
+    '.git', 'node_modules', '__pycache__', '.venv', 'venv', '.agent',
+    'llama.cpp', 'models', 'dist', 'target', 'bin', 'obj', '.vs',
+})
+
+
+def _build_basename_index(workspace: str) -> dict[str, Optional[str]]:
+    """Map lowercased basename -> unique absolute path, or None if ambiguous."""
+    index: dict[str, Optional[str]] = {}
+    stack = [workspace]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if e.name not in _WALK_SKIP:
+                                stack.append(e.path)
+                        else:
+                            k = e.name.lower()
+                            if k in index:
+                                index[k] = None
+                            else:
+                                index[k] = os.path.abspath(e.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return index
+
+
+def resolve_source_path(
+    file: Optional[str],
+    workspace: Optional[str],
+    cwd: Optional[str],
+    _basename_index: Optional[dict[str, Optional[str]]] = None,
+) -> Optional[str]:
     if not file:
         return None
     f = file.strip().strip('"').replace('\\', '/')
     f = re.sub(r'^file://', '', f)
-    candidates = []
     if os.path.isabs(f) and os.path.isfile(f):
         return os.path.abspath(f)
     bases = [p for p in (cwd, workspace, os.getcwd()) if p]
-    for base in bases:
-        candidates.append(os.path.join(base, f))
-        candidates.append(os.path.join(base, os.path.basename(f)))
-        # If the recorded path is absolute on another OS, try suffixing under the workspace.
-        parts = [p for p in f.split('/') if p and not re.match(r'^[A-Za-z]:$', p)]
-        for n in range(1, min(5, len(parts) + 1)):
-            candidates.append(os.path.join(base, *parts[-n:]))
+    parts = [p for p in f.split('/') if p and not re.match(r'^[A-Za-z]:$', p)]
     seen = set()
-    for c in candidates:
-        c = os.path.normpath(c)
-        if c in seen:
-            continue
-        seen.add(c)
-        if os.path.isfile(c):
-            return os.path.abspath(c)
-    # Unique basename under the workspace, only if it is unambiguous.
+    for base in bases:
+        cands = [os.path.join(base, f), os.path.join(base, os.path.basename(f))]
+        for n in range(1, min(5, len(parts) + 1)):
+            cands.append(os.path.join(base, *parts[-n:]))
+        for c in cands:
+            c = os.path.normpath(c)
+            if c in seen:
+                continue
+            seen.add(c)
+            if os.path.isfile(c):
+                return os.path.abspath(c)
     if workspace and os.path.isdir(workspace):
         want = os.path.basename(f).lower()
+        if _basename_index is not None:
+            return _basename_index.get(want)
         hits = []
-        for root, _, files in os.walk(workspace):
-            for name in files:
-                if name.lower() == want:
-                    hits.append(os.path.join(root, name))
-                    if len(hits) > 2:
-                        break
+        stack = [workspace]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if e.name not in _WALK_SKIP:
+                                    stack.append(e.path)
+                            elif e.name.lower() == want:
+                                hits.append(e.path)
+                                if len(hits) > 1:
+                                    return None
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         if len(hits) == 1:
             return os.path.abspath(hits[0])
     return None
 
 
-def read_source_line(file: Optional[str], line: Optional[int], workspace=None, cwd=None) -> Optional[str]:
-    if not file or not line or line < 1:
-        return None
-    path = resolve_source_path(file, workspace, cwd)
-    if not path:
-        return None
+def _read_line_from_path(path: str, line: int) -> Optional[str]:
     try:
         with open(path, encoding='utf-8', errors='replace') as fh:
             for i, text in enumerate(fh, 1):
@@ -573,23 +615,52 @@ def read_source_line(file: Optional[str], line: Optional[int], workspace=None, c
     return None
 
 
+def read_source_line(file: Optional[str], line: Optional[int], workspace=None, cwd=None) -> Optional[str]:
+    if not file or not line or line < 1:
+        return None
+    path = resolve_source_path(file, workspace, cwd)
+    if not path:
+        return None
+    return _read_line_from_path(path, line)
+
+
 def failing_source_lines(
     diags: Iterable[Diagnostic], workspace=None, cwd=None, limit: int = MAX_SOURCE_LINES
 ) -> list[tuple[Diagnostic, str]]:
     out: list[tuple[Diagnostic, str]] = []
     seen: set[tuple[str, int]] = set()
+    resolved_cache: dict[str, Optional[str]] = {}
+    bidx: Optional[dict[str, Optional[str]]] = None
+    file_lines_cache: dict[str, list[str]] = {}
+
     for d in diags:
-        if not d.line:
+        if not d.line or d.line < 1 or not d.file:
             continue
-        text = read_source_line(d.file, d.line, workspace, cwd)
-        if text is None:
+        if d.file not in resolved_cache:
+            # Try direct path resolution first; build pruned workspace index at most once if needed
+            p = resolve_source_path(d.file, None, cwd or workspace)
+            if p is None and workspace and os.path.isdir(workspace):
+                if bidx is None:
+                    bidx = _build_basename_index(workspace)
+                p = resolve_source_path(d.file, workspace, cwd, _basename_index=bidx)
+            resolved_cache[d.file] = p
+        path = resolved_cache[d.file]
+        if not path:
             continue
-        path = resolve_source_path(d.file, workspace, cwd) or d.file
-        key = (os.path.abspath(path) if path and os.path.isabs(path) else _basename(d.file), d.line)
+        key = (os.path.abspath(path), d.line)
         if key in seen:
             continue
+        if path not in file_lines_cache:
+            try:
+                with open(path, encoding='utf-8', errors='replace') as fh:
+                    file_lines_cache[path] = fh.read().splitlines()
+            except OSError:
+                file_lines_cache[path] = []
+        lines = file_lines_cache[path]
+        if d.line > len(lines):
+            continue
         seen.add(key)
-        out.append((d, text))
+        out.append((d, lines[d.line - 1]))
         if len(out) >= limit:
             break
     return out
