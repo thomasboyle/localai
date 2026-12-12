@@ -1943,7 +1943,7 @@ function setModelStatusDot(stateName, aria) {
   dot.setAttribute('aria-label', aria || ('Model status: ' + s));
 }
 
-function updateModelPickerTooltip({ file, port, health, phase, percent, adopted, inklingKernel } = {}) {
+function updateModelPickerTooltip({ file, port, health, phase, percent, adopted, inklingKernel, runtime } = {}) {
   const tip = [];
   if (file) tip.push('File: ' + file);
   if (port != null && port !== '') tip.push('Port: ' + port);
@@ -1951,7 +1951,22 @@ function updateModelPickerTooltip({ file, port, health, phase, percent, adopted,
   if (phase) tip.push('Phase: ' + phase + (percent != null ? ' ' + percent + '%' : ''));
   if (adopted) tip.push('Adopted');
   if (inklingKernel && inklingKernel.active) {
-    tip.push(inklingKernel.warning ? 'Kernel: Inkling2 CUDA (rebuild needed)' : 'Kernel: Inkling2 GP104 CUDA');
+    if (inklingKernel.warning) {
+      tip.push('Kernel warning: ' + inklingKernel.warning);
+    } else {
+      tip.push('Kernel: Inkling2 GP104 CUDA');
+    }
+  }
+  if (runtime && (runtime.offloadedLayers != null || runtime.totalCudaMib > 0)) {
+    const parts = [];
+    if (runtime.offloadedLayers != null && runtime.totalLayers != null) {
+      parts.push(`${runtime.offloadedLayers}/${runtime.totalLayers} GPU layers`);
+    }
+    if (runtime.totalCudaMib > 0) {
+      const freePart = runtime.freeVramMib != null ? `/${Math.round(runtime.freeVramMib)} MiB free` : ' MiB CUDA';
+      parts.push(`${Math.round(runtime.totalCudaMib)}${freePart}`);
+    }
+    if (parts.length) tip.push('GPU: ' + parts.join(' · '));
   }
   const text = tip.join(' · ') || 'No model loaded';
   const root = $('model-picker');
@@ -2221,8 +2236,9 @@ async function refreshLlamaStatus() {
       setModelStatusDot('ready', 'Model status: ready');
       updateModelQuantTag(st.modelPath || $('model-select')?.value);
       const errEl = $('model-load-error');
-      if (errEl && st.inklingKernel?.warning) {
-        errEl.textContent = st.inklingKernel.warning;
+      const warnText = st.inklingKernel?.warning || st.runtime?.warning || '';
+      if (errEl && warnText) {
+        errEl.textContent = warnText;
       }
       updateModelPickerTooltip({
         file: name,
@@ -2232,10 +2248,11 @@ async function refreshLlamaStatus() {
         percent: 100,
         adopted: !!st.adopted,
         inklingKernel: st.inklingKernel,
+        runtime: st.runtime,
       });
     } else if (!state.modelReady && !(state.loadAbort && !state.loadAbort.signal.aborted)) {
       setModelStatusDot('idle', 'Model status: idle');
-      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle', inklingKernel: st.inklingKernel });
+      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle', inklingKernel: st.inklingKernel, runtime: st.runtime });
     }
   } catch {
     $('model-status').textContent = 'Model: unreachable';
@@ -2458,9 +2475,10 @@ async function selectModelAuto(modelPath, { reason } = {}) {
           const name = (ev.modelPath || modelPath || '').split(/[/\\]/).pop();
           $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}${ev.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}`;
           updateModelQuantTag(ev.modelPath || modelPath);
-          if (ev.inklingKernel?.warning) {
+          const warnText = ev.inklingKernel?.warning || ev.runtime?.warning || '';
+          if (warnText) {
             const errEl = $('model-load-error');
-            if (errEl) errEl.textContent = ev.inklingKernel.warning;
+            if (errEl) errEl.textContent = warnText;
           }
           updateModelPickerTooltip({
             file: name,
@@ -2470,6 +2488,7 @@ async function selectModelAuto(modelPath, { reason } = {}) {
             percent: 100,
             adopted: !!ev.adopted,
             inklingKernel: ev.inklingKernel,
+            runtime: ev.runtime,
           });
         }
         if (ev.phase === 'error') {

@@ -81,6 +81,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024) {
   const nHead = num(kv[p + 'attention.head_count']);
   const nHeadKv = kv[p + 'attention.head_count_kv'];
   const ctxLen = num(kv[p + 'context_length']);
+  const loopStart = num(kv[p + 'loop_start']);
+  const loopEnd = num(kv[p + 'loop_end']);
+  const loopCount = num(kv[p + 'loop_count']);
   const isMoE = Boolean(expertCount && expertCount > 0);
 
   return {
@@ -100,6 +103,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024) {
     headCount: nHead,
     headCountKv: nHeadKv,
     contextLength: ctxLen,
+    loopStart,
+    loopEnd,
+    loopCount,
     isMoE,
     parameterCount: num(kv['general.parameter_count']),
   };
@@ -133,7 +139,10 @@ function bytesPerWeightFromName(name) {
  */
 function estimateKvMib(meta, ctx, ctk = 'q8_0', ctv = 'q4_0') {
   if (!meta || !meta.layers || !meta.embeddingLength || !meta.headCount) return null;
-  const layers = meta.layers;
+  let layers = meta.layers;
+  if (meta.loopCount && meta.loopCount > 1 && meta.loopStart != null && meta.loopEnd != null && meta.loopEnd > meta.loopStart) {
+    layers += (meta.loopCount - 1) * (meta.loopEnd - meta.loopStart);
+  }
   const nHead = meta.headCount;
   const headDim = Math.max(1, Math.round(meta.embeddingLength / nHead));
   let nKv = meta.headCountKv;

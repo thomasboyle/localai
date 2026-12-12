@@ -8,6 +8,8 @@ const path = require('node:path');
 const compaction = require('../interface/server/compaction');
 const reasoning = require('../interface/server/reasoning');
 const datetime = require('../interface/server/datetime');
+const llama = require('../interface/server/llama');
+const { DEFAULTS } = require('../interface/server/settings');
 const { AgentBridge } = require('../interface/server/agentBridge');
 
 describe('reasoning', () => {
@@ -122,5 +124,118 @@ describe('AgentBridge', () => {
     assert.equal(b.isRisky('edit_file'), true);
     assert.equal(b.isRisky('run_command'), true);
     assert.equal(b.isRisky('read_file'), false);
+  });
+});
+
+describe('llama launch environment & args', () => {
+  it('unsets GGML_CUDA_DISABLE_GRAPHS/FUSION instead of setting "0" and preserves Windows Path', () => {
+    const baseEnv = {
+      Path: 'C:\\Windows\\System32;C:\\Custom\\CUDA\\bin',
+      GGML_CUDA_DISABLE_GRAPHS: '1',
+      ggml_cuda_disable_fusion: '1',
+    };
+    const env = llama.buildChildEnv(baseEnv, 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin', {
+      isInkling: true,
+      platform: 'win32',
+      cudaDirs: ['C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8\\bin'],
+    });
+
+    assert.equal('GGML_CUDA_DISABLE_GRAPHS' in env, false);
+    assert.equal('GGML_CUDA_DISABLE_FUSION' in env, false);
+    assert.equal('ggml_cuda_disable_fusion' in env, false);
+    assert.equal('PATH' in env, false);
+    assert.equal(
+      env.Path,
+      'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8\\bin;C:\\Windows\\System32;C:\\Custom\\CUDA\\bin'
+    );
+  });
+
+  it('uses auto-fit for non-Mini Inkling 2 variants and targeted split for Inkling 2 Mini', () => {
+    const miniArgs = llama.buildArgs(
+      { ...DEFAULTS, extra_args: ['--no-cuda-graph', '--jinja'] },
+      '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
+      null,
+      { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' }
+    );
+    assert.equal(miniArgs[miniArgs.indexOf('-ngl') + 1], '99');
+    assert.equal(miniArgs[miniArgs.indexOf('-fit') + 1], 'off');
+    assert.equal(miniArgs[miniArgs.indexOf('-fa') + 1], 'on');
+    assert.equal(miniArgs.includes('--no-cuda-graph'), false);
+    assert.equal(miniArgs.includes('--jinja'), true);
+    assert.equal(miniArgs[miniArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(9));
+
+    const smallArgs = llama.buildArgs(
+      { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
+      '/models/Inkling-2-Small-UD-Q4_K_M.gguf',
+      null,
+      { isInkling: true, isInkling2Mini: false, architecture: 'inkling2' }
+    );
+    assert.equal(smallArgs[smallArgs.indexOf('-ngl') + 1], 'auto');
+    assert.equal(smallArgs[smallArgs.indexOf('-fit') + 1], 'on');
+    assert.equal(smallArgs[smallArgs.indexOf('-fitc') + 1], '8192');
+    assert.equal(smallArgs[smallArgs.indexOf('-fa') + 1], 'on');
+  });
+
+  it('builds exact Inkling 2 Mini CPU MoE override regexes for 0..9 GPU core layers', () => {
+    assert.equal(
+      llama.buildInkling2MiniMoeOt(9),
+      'blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU'
+    );
+    for (let gpuCore = 0; gpuCore <= 9; gpuCore++) {
+      const ot = llama.buildInkling2MiniMoeOt(gpuCore);
+      const pattern = ot.split(',')[0].split('=')[0];
+      const re = new RegExp(pattern);
+      for (let layer = 0; layer < 24; layer++) {
+        const shouldBeCpu = layer < 6 || layer >= 6 + gpuCore;
+        assert.equal(
+          re.test(`blk.${layer}.ffn_gate_up_exps.weight`),
+          shouldBeCpu,
+          `gpuCore=${gpuCore} layer=${layer} pattern=${pattern}`
+        );
+      }
+    }
+  });
+
+  it('detects silent CPU fallback and WDDM VRAM overflow from llama-server logs', () => {
+    const okRt = llama.createRuntimeState({ freeMib: 7600, totalMib: 8192, name: 'GTX 1080' }, 9);
+    for (const line of [
+      'ggml_cuda_init: found 1 CUDA devices:',
+      '  Device 0: NVIDIA GeForce GTX 1080, compute capability 6.1, VMM: yes',
+      'load_tensors: offloaded 25/25 layers to GPU',
+      'load_tensors:        CUDA0 model buffer size =  6200.00 MiB',
+      'load_tensors:          CPU model buffer size =  7800.00 MiB',
+      'llama_kv_cache:      CUDA0 KV buffer size =   360.00 MiB',
+      'llama_context:      CUDA0 compute buffer size =   420.00 MiB',
+    ]) {
+      llama.updateRuntimeFromLogLine(okRt, line);
+    }
+    const okHealth = llama.evaluateRuntimeHealth(okRt, { isInkling: true, isInkling2Mini: true, gpuCoreCount: 9 });
+    assert.equal(okHealth.cpuFallback, false);
+    assert.equal(okHealth.vramOverflowMib, 0);
+    assert.equal(okHealth.recommendedGpuCoreCount, null);
+    assert.equal(okHealth.warning, null);
+
+    const spillRt = llama.createRuntimeState({ freeMib: 6800, totalMib: 8192, name: 'GTX 1080' }, 9);
+    for (const line of [
+      'load_tensors: offloaded 25/25 layers to GPU',
+      'load_tensors:        CUDA0 model buffer size =  6600.00 MiB',
+      'load_tensors:          CPU model buffer size =  7800.00 MiB',
+      'llama_kv_cache:      CUDA0 KV buffer size =   450.00 MiB',
+      'llama_context:      CUDA0 compute buffer size =   450.00 MiB',
+    ]) {
+      llama.updateRuntimeFromLogLine(spillRt, line);
+    }
+    const spillHealth = llama.evaluateRuntimeHealth(spillRt, { isInkling: true, isInkling2Mini: true, gpuCoreCount: 9 });
+    assert.equal(spillHealth.cpuFallback, false);
+    assert.ok(spillHealth.vramOverflowMib > 0);
+    assert.equal(spillHealth.recommendedGpuCoreCount, 7);
+    assert.match(spillHealth.warning, /VRAM overflow/i);
+
+    const cpuRt = llama.createRuntimeState({ freeMib: 7600, totalMib: 8192, name: 'GTX 1080' }, 9);
+    llama.updateRuntimeFromLogLine(cpuRt, 'load_tensors: offloaded 0/25 layers to GPU');
+    llama.updateRuntimeFromLogLine(cpuRt, 'load_tensors: CPU model buffer size = 14000.00 MiB');
+    const cpuHealth = llama.evaluateRuntimeHealth(cpuRt, { isInkling: true, isInkling2Mini: true, gpuCoreCount: 9 });
+    assert.equal(cpuHealth.cpuFallback, true);
+    assert.match(cpuHealth.warning, /0 layers on CUDA/i);
   });
 });

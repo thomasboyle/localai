@@ -13,6 +13,7 @@ const state = {
   mmprojPath: null,
   serverPath: null,
   inklingKernel: null,
+  runtime: null,
   port: 8081,
   starting: false,
   lastError: null,
@@ -37,6 +38,7 @@ function emit(ev) {
     modelPath: state.modelPath,
     serverPath: state.serverPath,
     inklingKernel: state.inklingKernel,
+    runtime: state.runtime,
     port: state.port,
     ready: state.phase === 'ready',
     ...ev,
@@ -350,6 +352,7 @@ async function adoptIfMatching(settings, modelPath) {
 
     state.child = null;
     state.adopted = true;
+    state.runtime = null;
     state.modelPath = effectiveModel;
     state.port = port;
     state.startedAt = Date.now();
@@ -400,17 +403,28 @@ function extrasHasFlag(extras, names) {
   return extras.some((a) => set.has(String(a)));
 }
 
-function stripExtrasFlags(extras, names, { stripValues = true } = {}) {
+const BOOLEAN_EXTRA_FLAGS = new Set([
+  '--no-cuda-graph',
+  '--no-op-offload',
+  '--op-offload',
+  '-cmoe',
+  '--cpu-moe',
+  '--no-ui',
+  '--metrics',
+  '--jinja',
+]);
+
+function stripExtrasFlags(extras, names, { stripValues = true, dropCpuExpsOt = false } = {}) {
   const set = new Set(names);
   const out = [];
   for (let i = 0; i < extras.length; i++) {
     const a = String(extras[i]);
     if (set.has(a)) {
-      if (stripValues && i + 1 < extras.length && !String(extras[i + 1]).startsWith('-')) i++;
+      if (stripValues && !BOOLEAN_EXTRA_FLAGS.has(a) && i + 1 < extras.length && !String(extras[i + 1]).startsWith('-')) i++;
       continue;
     }
-    // Also drop -ot patterns that pin all MoE experts to CPU (defeats auto packing).
-    if ((a === '-ot' || a === '--override-tensor') && i + 1 < extras.length) {
+    // In auto-fit mode, drop -ot patterns that pin all MoE experts to CPU (defeats auto packing).
+    if (dropCpuExpsOt && (a === '-ot' || a === '--override-tensor') && i + 1 < extras.length) {
       const val = String(extras[i + 1]);
       if (/exps\s*=\s*CPU/i.test(val) || /ffn_.*exps.*=\s*CPU/i.test(val)) {
         i++;
@@ -423,22 +437,335 @@ function stripExtrasFlags(extras, names, { stripValues = true } = {}) {
 }
 
 /**
+ * Build the -ot CPU MoE override regex for Inkling 2 Mini (24 physical layers, loop core [6..14]).
+ * Always offloads prelude [0..5], epilogue [15..23], and token_embd.weight to CPU; keeps the first
+ * `gpuCoreCount` loop-core layers [6 .. 6+gpuCoreCount-1] on GPU so VRAM stays below WDDM spill.
+ */
+function buildInkling2MiniMoeOt(gpuCoreCount = 9) {
+  const n = Math.max(0, Math.min(9, Math.floor(Number.isFinite(Number(gpuCoreCount)) ? Number(gpuCoreCount) : 9)));
+  if (n >= 9) {
+    return 'blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU';
+  }
+  if (n <= 0) {
+    return 'blk\\.\\d+\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU';
+  }
+  const cpuFrom = 6 + n; // 7..14
+  const tail = [];
+  if (cpuFrom <= 9) {
+    tail.push(cpuFrom === 9 ? '9' : `[${cpuFrom}-9]`);
+    tail.push('1[0-9]');
+  } else {
+    tail.push(`1[${cpuFrom - 10}-9]`);
+  }
+  tail.push('2[0-3]');
+  return `blk\\.([0-5]|${tail.join('|')})\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU`;
+}
+
+function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform) {
+  const dirs = [];
+  const seen = new Set();
+  const pushIfDir = (p) => {
+    if (!p) return;
+    const norm = platform === 'win32' ? p.toLowerCase() : p;
+    if (seen.has(norm)) return;
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+        seen.add(norm);
+        dirs.push(p);
+      }
+    } catch { /* ignore */ }
+  };
+
+  if (platform !== 'win32') return dirs;
+
+  const envEntries = Object.entries(baseEnv || {});
+  const cudaEnvDirs = [];
+  for (const [k, v] of envEntries) {
+    if (!v) continue;
+    if (/^CUDA_PATH$/i.test(k)) {
+      cudaEnvDirs.unshift(path.win32.join(String(v), 'bin'));
+    } else if (/^CUDA_PATH_V/i.test(k)) {
+      cudaEnvDirs.push(path.win32.join(String(v), 'bin'));
+    }
+  }
+  for (const d of cudaEnvDirs) pushIfDir(d);
+
+  const cudaRoot = 'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA';
+  try {
+    if (fs.existsSync(cudaRoot)) {
+      const vers = fs.readdirSync(cudaRoot)
+        .filter((name) => /^v\d+(?:\.\d+)?/i.test(name))
+        .sort((a, b) => {
+          const pa = a.slice(1).split('.').map(Number);
+          const pb = b.slice(1).split('.').map(Number);
+          for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+            const diff = (pb[i] || 0) - (pa[i] || 0);
+            if (diff !== 0) return diff;
+          }
+          return 0;
+        });
+      for (const v of vers) pushIfDir(path.win32.join(cudaRoot, v, 'bin'));
+    }
+  } catch { /* ignore */ }
+
+  for (const c of [
+    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin',
+    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin',
+    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4\\bin',
+    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.1\\bin',
+  ]) {
+    pushIfDir(c);
+  }
+  return dirs;
+}
+
+/**
+ * Build the child process environment for llama-server.
+ * - Preserves existing Windows `Path` case-insensitively without creating duplicate `PATH` keys
+ *   that shadow system directories or CUDA toolkit DLLs.
+ * - For Inkling 2, removes GGML_CUDA_DISABLE_GRAPHS and GGML_CUDA_DISABLE_FUSION rather than
+ *   setting them to '0', because llama.cpp's graph.cuh disables CUDA graphs whenever
+ *   `getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr`.
+ */
+function buildChildEnv(baseEnv, binDir, { isInkling = false, platform = process.platform, cudaDirs = null } = {}) {
+  const childEnv = { ...(baseEnv || {}) };
+  const sep = platform === 'win32' ? ';' : ':';
+
+  if (isInkling) {
+    for (const k of Object.keys(childEnv)) {
+      if (/^GGML_CUDA_DISABLE_(GRAPHS|FUSION)$/i.test(k)) {
+        delete childEnv[k];
+      }
+    }
+  }
+
+  let pathKey = platform === 'win32' ? 'Path' : 'PATH';
+  const existingParts = [];
+  for (const k of Object.keys(childEnv)) {
+    if (platform === 'win32' ? /^path$/i.test(k) : k === 'PATH') {
+      pathKey = k;
+      if (childEnv[k]) existingParts.push(String(childEnv[k]));
+      delete childEnv[k];
+    }
+  }
+
+  const extraCuda = Array.isArray(cudaDirs) ? cudaDirs : discoverCudaBinDirs(baseEnv, platform);
+  const prepend = [];
+  if (binDir) prepend.push(binDir);
+  for (const d of extraCuda) {
+    if (d) prepend.push(d);
+  }
+  const merged = [];
+  const seen = new Set();
+  for (const chunk of [...prepend, ...existingParts]) {
+    for (const entry of String(chunk).split(sep)) {
+      const trimmed = entry.trim();
+      if (!trimmed) continue;
+      const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(trimmed);
+    }
+  }
+  childEnv[pathKey] = merged.join(sep);
+  return childEnv;
+}
+
+function queryNvidiaFreeVramMib() {
+  return new Promise((resolve) => {
+    const exe = process.platform === 'win32' ? 'nvidia-smi.exe' : 'nvidia-smi';
+    execFile(
+      exe,
+      ['--query-gpu=memory.free,memory.total,name', '--format=csv,noheader,nounits'],
+      { timeout: 2500, windowsHide: true },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        const first = String(stdout).trim().split(/\r?\n/)[0];
+        if (!first) return resolve(null);
+        const parts = first.split(',').map((s) => s.trim());
+        const freeMib = Number(parts[0]);
+        const totalMib = Number(parts[1]);
+        const name = parts.slice(2).join(', ') || null;
+        if (!Number.isFinite(freeMib) || freeMib <= 0) return resolve(null);
+        resolve({
+          freeMib,
+          totalMib: Number.isFinite(totalMib) && totalMib > 0 ? totalMib : null,
+          name,
+        });
+      }
+    );
+  });
+}
+
+function createRuntimeState(preLaunchVram = null, gpuCoreCount = null, moeOt = null) {
+  return {
+    cudaDevices: null,
+    cudaDeviceName: preLaunchVram?.name || null,
+    vramTotalMib: preLaunchVram?.totalMib || null,
+    vramFreeMib: null,
+    preLaunchVramFreeMib: preLaunchVram?.freeMib || null,
+    offloadedLayers: null,
+    totalLayers: null,
+    cudaModelMib: 0,
+    cpuModelMib: 0,
+    cudaKvMib: 0,
+    cudaComputeMib: 0,
+    cudaOtherMib: 0,
+    totalCudaMib: 0,
+    freeVramMib: preLaunchVram?.freeMib || null,
+    cudaGraphsDisabled: false,
+    gpuCoreCount,
+    moeOt,
+    autoAdjusted: false,
+    warning: null,
+  };
+}
+
+function updateRuntimeFromLogLine(runtime, line) {
+  if (!runtime || !line) return;
+  const s = String(line).trim();
+  if (!s) return;
+
+  let m = s.match(/ggml_cuda_init:\s+found\s+(\d+)\s+CUDA\s+devices?/i);
+  if (m) {
+    runtime.cudaDevices = Number(m[1]);
+    return;
+  }
+
+  m = s.match(/Device\s+0:\s+([^,(]+?)(?:,\s*compute capability|\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB\s+free\))/i);
+  if (m) {
+    runtime.cudaDeviceName = m[1].trim();
+    if (m[2]) runtime.vramTotalMib = Number(m[2]);
+    if (m[3]) {
+      runtime.vramFreeMib = Number(m[3]);
+      runtime.freeVramMib = runtime.vramFreeMib;
+    }
+    return;
+  }
+
+  m = s.match(/CUDA0\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free/i);
+  if (m) {
+    runtime.vramTotalMib = Number(m[1]);
+    runtime.vramFreeMib = Number(m[2]);
+    runtime.freeVramMib = runtime.vramFreeMib;
+    return;
+  }
+
+  m = s.match(/offloaded\s+(\d+)\s*\/\s*(\d+)\s+layers\s+to\s+GPU/i);
+  if (m) {
+    runtime.offloadedLayers = Number(m[1]);
+    runtime.totalLayers = Number(m[2]);
+    return;
+  }
+
+  m = s.match(/\bCUDA0\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  if (m) {
+    runtime.cudaModelMib += Number(m[1]);
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    return;
+  }
+
+  m = s.match(/\bCPU(?:_Mapped)?\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  if (m) {
+    runtime.cpuModelMib += Number(m[1]);
+    return;
+  }
+
+  m = s.match(/\bCUDA0\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  if (m) {
+    runtime.cudaKvMib += Number(m[1]);
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    return;
+  }
+
+  m = s.match(/\bCUDA0\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  if (m) {
+    runtime.cudaComputeMib = Math.max(runtime.cudaComputeMib, Number(m[1]));
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    return;
+  }
+
+  m = s.match(/\bCUDA0\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  if (m) {
+    runtime.cudaOtherMib += Number(m[1]);
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    return;
+  }
+
+  if (/disabling\s+CUDA\s+graphs/i.test(s)) {
+    runtime.cudaGraphsDisabled = true;
+  }
+}
+
+function evaluateRuntimeHealth(runtime, { isInkling = false, isInkling2Mini = false, gpuCoreCount = 9, customMoeOt = false } = {}) {
+  const totalCudaMib = runtime
+    ? (runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib)
+    : 0;
+  const freeMib = runtime ? (runtime.vramFreeMib ?? runtime.preLaunchVramFreeMib) : null;
+  if (runtime) {
+    runtime.totalCudaMib = totalCudaMib;
+    runtime.freeVramMib = freeMib;
+  }
+
+  const cpuFallback = Boolean(
+    runtime && (
+      runtime.cudaDevices === 0 ||
+      runtime.offloadedLayers === 0 ||
+      (runtime.totalLayers != null && runtime.totalLayers > 0 && runtime.cudaModelMib === 0)
+    )
+  );
+
+  let vramOverflowMib = 0;
+  if (freeMib != null && totalCudaMib > 0 && totalCudaMib > freeMib - 128) {
+    vramOverflowMib = Math.round(totalCudaMib - (freeMib - 256));
+  }
+
+  let recommendedGpuCoreCount = null;
+  if (isInkling2Mini && !customMoeOt && vramOverflowMib > 0 && gpuCoreCount > 0) {
+    const cpuMoeLayers = Math.max(1, 24 - gpuCoreCount);
+    const perLayerMib = runtime && runtime.cpuModelMib > 400
+      ? Math.max(150, (runtime.cpuModelMib - 300) / cpuMoeLayers)
+      : 450;
+    const extraOffload = Math.max(1, Math.ceil(vramOverflowMib / perLayerMib));
+    recommendedGpuCoreCount = Math.max(0, gpuCoreCount - extraOffload);
+  }
+
+  let warning = null;
+  if (cpuFallback) {
+    warning = 'GPU offload failed (0 layers on CUDA — running on CPU). Verify ggml-cuda.dll and CUDA toolkit DLLs in data/server.log.';
+  } else if (vramOverflowMib > 0) {
+    warning = `VRAM overflow: CUDA0 allocated ${Math.round(totalCudaMib)} MiB vs ${Math.round(freeMib)} MiB free VRAM (Windows WDDM spills over PCIe, collapsing prefill/decode). Reduce context_size or offload more MoE layers via inkling_moe_ot.`;
+  } else if (isInkling && runtime && runtime.cudaGraphsDisabled) {
+    warning = 'CUDA graphs were disabled by llama-server; check data/server.log.';
+  }
+
+  return {
+    cpuFallback,
+    totalCudaMib,
+    freeMib,
+    vramOverflowMib,
+    recommendedGpuCoreCount,
+    warning,
+  };
+}
+
+/**
  * Auto GPU offload policy:
  * - Default gpu_layers=auto → pass -ngl auto and keep -fit on so llama.cpp packs
  *   dense tensors first, then WHOLE MoE expert layers into remaining VRAM.
- * - Context (-c) is already set to settings.context_size (Thomas uses 32768); fit
- *   budgets KV for that. We also force -fitc >= context so fit will not shrink ctx,
- *   and keep a small -fitt compute/fragmentation margin (not a substitute for 32k KV).
- * - Dense models: same -ngl auto + -fit path.
+ * - Inkling 2 Mini uses a targeted -ngl 99 -fit off -ot split that keeps loop-core
+ *   MoE experts on GPU while offloading prelude/epilogue experts + token_embd to CPU.
+ * - Non-Mini Inkling 2 variants still use the accelerated CUDA binary + flash attn,
+ *   but keep -ngl auto + -fit on so large MoE models never spill into WDDM shared RAM.
  * - Manual numeric gpu_layers: pass -ngl N and turn fit off (fit aborts when ngl is set).
  */
-function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
+function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
   const ctx = Number(settings.context_size) || 32768;
   const info = inklingInfo || detectInklingModel(modelPath);
   const isInkling = Boolean(info.isInkling);
   const isInkling2Mini = Boolean(info.isInkling2Mini);
-  const autoNgl = isGpuLayersAuto(settings.gpu_layers) && !isInkling;
-  const nglArg = isInkling ? '99' : (autoNgl ? 'auto' : String(settings.gpu_layers));
+  const autoNgl = isGpuLayersAuto(settings.gpu_layers) && !isInkling2Mini;
+  const nglArg = isInkling2Mini ? '99' : (autoNgl ? 'auto' : String(settings.gpu_layers));
 
   const args = [
     '-m', modelPath,
@@ -484,13 +811,14 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
 
   let extrasRaw = Array.isArray(settings.extra_args) ? settings.extra_args.slice() : [];
   if (isInkling) {
-    // Strip any flags that could disable GPU execution, CUDA graphs, or override Inkling 2 tuning.
+    // Strip any flags that could disable GPU execution or CUDA graphs.
     extrasRaw = stripExtrasFlags(extrasRaw, ['-dev', '--device', '--no-cuda-graph']);
   }
   if (isInkling2Mini) {
     extrasRaw = stripExtrasFlags(extrasRaw, ['-fit', '--fit', '-fitt', '--fit-target', '-fitc', '--fit-ctx', '-ub', '--ubatch-size', '-tb', '--threads-batch', '-ot', '--override-tensor', '-lm', '--load-mode', '--no-op-offload', '--spec-type', '--spec-ngram-simple-size-n', '--spec-ngram-simple-size-m', '-ctk', '--cache-type-k', '-ctv', '--cache-type-v']);
-    const moeOt = (settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim()) ||
-      'blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU';
+    const moeOt = (opts && opts.moeOtOverride) ||
+      (settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim()) ||
+      buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : 9);
     extrasRaw.push(
       '-fit', 'off',
       '--no-op-offload',
@@ -506,12 +834,9 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
       '--spec-ngram-simple-size-n', '4',
       '--spec-ngram-simple-size-m', '4'
     );
-  } else if (isInkling) {
-    // Non-Mini Inkling 2 variant: keep all layers on GPU with fused CUDA kernels.
-    extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe']);
   } else if (autoNgl) {
-    // Auto mode: let fit pack whole MoE experts. Drop flags that force all experts onto CPU.
-    extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe', '--moe-cache-mib']);
+    // Auto mode (including non-Mini Inkling 2 variants): let fit pack whole MoE experts into VRAM.
+    extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe', '--moe-cache-mib'], { dropCpuExpsOt: true });
     // Fit installs tensor overrides for partial MoE offload; mmap+overrides is slower.
     // load-mode none for MoE auto path.
     try {
@@ -576,10 +901,11 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo) {
   }
   return args;
 }
-function parseServerLine(line, gen) {
+function parseServerLine(line, gen, runtime = null) {
   if (gen !== state.loadGen) return;
   const s = line.trim();
   if (!s) return;
+  if (runtime) updateRuntimeFromLogLine(runtime, s);
   let percent = null;
   const pct = s.match(/(\d{1,3})\s*%/);
   if (pct) percent = Math.min(100, Number(pct[1]));
@@ -689,6 +1015,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
           if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
           state.child = null;
           state.adopted = true;
+          state.runtime = null;
           state.port = port;
           state.modelPath = modelPath;
           state.mmprojPath = mmprojPath || null;
@@ -746,107 +1073,194 @@ async function selectModel(settings, modelPath, mmprojPath) {
       percent: 10,
       message: inklingInfo.isInkling
         ? 'Starting llama-server (Inkling 2 GP104 CUDA kernel)…'
-        : 'Starting llama-serverÃ¢â‚¬Â¦',
+        : 'Starting llama-server…',
       inklingKernel,
     });
-    const args = buildArgs(settings, modelPath, mmprojPath, inklingInfo);
     const binDir = path.dirname(serverPath);
     fs.mkdirSync(DATA, { recursive: true });
     const logPath = state.logPath;
-    const kernelNote = inklingInfo.isInkling
-      ? ` [inkling2-cuda-kernel${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
-      : '';
-    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()}${kernelNote} ====\n${serverPath} ${args.join(' ')}\n`);
-
-    const cudaCandidates = [
-      'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin',
-      'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin',
-      'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4\\bin',
-      'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.1\\bin',
-    ];
-    let pathExtra = '';
-    for (const c of cudaCandidates) {
-      if (fs.existsSync(c)) { pathExtra = c; break; }
-    }
-    const childEnv = { ...process.env };
-    if (inklingInfo.isInkling) {
-      // Guarantee fused Inkling 2 CUDA kernels and Pascal CUDA graphs are never disabled by parent env.
-      childEnv.GGML_CUDA_DISABLE_FUSION = '0';
-      childEnv.GGML_CUDA_DISABLE_GRAPHS = '0';
-    }
-    if (pathExtra) {
-      childEnv.PATH = pathExtra + (process.platform === 'win32' ? ';' : ':') + (childEnv.PATH || '');
-    }
-    childEnv.PATH = binDir + (process.platform === 'win32' ? ';' : ':') + (childEnv.PATH || '');
-
+    const customMoeOt = Boolean(settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim());
+    const childEnv = buildChildEnv(process.env, binDir, { isInkling: inklingInfo.isInkling });
+    const preLaunchVram = await queryNvidiaFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    const child = spawn(serverPath, args, {
-      cwd: binDir,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: childEnv,
-    });
-    state.child = child;
-    state.adopted = false;
-    state.startedAt = Date.now();
+    let gpuCoreCount = 9;
+    let attempt = 0;
+    const maxAttempts = (inklingInfo.isInkling2Mini && !customMoeOt) ? 2 : 1;
 
-    let lineBuf = '';
-    const onChunk = (buf) => {
-      const text = buf.toString('utf8');
-      try { fs.appendFileSync(logPath, text); } catch { /* */ }
-      lineBuf += text;
-      const parts = lineBuf.split(/\r?\n/);
-      lineBuf = parts.pop() || '';
-      for (const line of parts) parseServerLine(line, gen);
-    };
-    child.on('error', (err) => {
-      if (state.child === child) state.child = null;
-      if (gen === state.loadGen && state.phase !== 'ready') {
-        state.lastError = String(err.message || err);
-        state.starting = false;
-        emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
+    while (attempt < maxAttempts) {
+      attempt += 1;
+      const moeOtForAttempt = inklingInfo.isInkling2Mini
+        ? (customMoeOt ? String(settings.inkling_moe_ot).trim() : buildInkling2MiniMoeOt(gpuCoreCount))
+        : null;
+      const args = buildArgs(settings, modelPath, mmprojPath, inklingInfo, {
+        gpuCoreCount,
+        moeOtOverride: moeOtForAttempt,
+      });
+      const runtime = createRuntimeState(preLaunchVram, inklingInfo.isInkling2Mini ? gpuCoreCount : null, moeOtForAttempt);
+      if (attempt > 1) runtime.autoAdjusted = true;
+      state.runtime = runtime;
+
+      const kernelNote = inklingInfo.isInkling
+        ? ` [inkling2-cuda-kernel${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
+        : '';
+      const vramNote = preLaunchVram
+        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB${attempt > 1 ? ` retry_core=${gpuCoreCount}` : ''}]`
+        : '';
+      fs.appendFileSync(logPath, `\n==== start gen=${gen} attempt=${attempt} ${new Date().toISOString()}${kernelNote}${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
+
+      if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+
+      let intentionalStop = false;
+      const child = spawn(serverPath, args, {
+        cwd: binDir,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv,
+      });
+      state.child = child;
+      state.adopted = false;
+      state.startedAt = Date.now();
+
+      let lineBuf = '';
+      const onChunk = (buf) => {
+        const text = buf.toString('utf8');
+        try { fs.appendFileSync(logPath, text); } catch { /* */ }
+        lineBuf += text;
+        const parts = lineBuf.split(/\r?\n/);
+        lineBuf = parts.pop() || '';
+        for (const line of parts) parseServerLine(line, gen, runtime);
+      };
+      child.on('error', (err) => {
+        if (state.child === child) state.child = null;
+        if (!intentionalStop && gen === state.loadGen && state.phase !== 'ready') {
+          state.lastError = String(err.message || err);
+          state.starting = false;
+          emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
+        }
+      });
+      child.stdout.on('data', onChunk);
+      child.stderr.on('data', onChunk);
+
+      child.on('exit', (code, signal) => {
+        try {
+          fs.appendFileSync(path.join(DATA, 'server.exit'), `${code} ${signal || ''} gen=${gen} ${new Date().toISOString()}\n`);
+        } catch { /* */ }
+        if (state.child === child) state.child = null;
+        if (!intentionalStop && gen === state.loadGen && state.phase !== 'ready') {
+          state.lastError = `llama-server exited early code=${code}`;
+          state.starting = false;
+          emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
+        }
+      });
+
+      emit({
+        loadGen: gen,
+        phase: 'loading_weights',
+        percent: 15,
+        message: attempt > 1
+          ? `Retrying with ${gpuCoreCount}/9 core MoE layers on GPU to fit free VRAM…`
+          : 'Process started; loading weights…',
+        pid: child.pid,
+      });
+
+      let healthyProbe = null;
+      const deadline = Date.now() + 300000;
+      while (Date.now() < deadline) {
+        if (gen !== state.loadGen) {
+          intentionalStop = true;
+          try { child.kill(); } catch { /* */ }
+          await killPid(child.pid);
+          return { cancelled: true, loadGen: gen };
+        }
+        if (child.exitCode != null) {
+          throw new Error(`llama-server exited early code=${child.exitCode}; see data/server.log`);
+        }
+        const p = await probe(state.port);
+        if (p.ok) {
+          healthyProbe = p;
+          break;
+        }
+        emit({ loadGen: gen, phase: state.phase === 'warming' ? 'warming' : 'loading_weights', message: state.message || 'Waiting for health…' });
+        await sleep(500);
       }
-    });
-    child.stdout.on('data', onChunk);
-    child.stderr.on('data', onChunk);
-
-    child.on('exit', (code, signal) => {
-      try {
-        fs.appendFileSync(path.join(DATA, 'server.exit'), `${code} ${signal || ''} gen=${gen} ${new Date().toISOString()}\n`);
-      } catch { /* */ }
-      if (state.child === child) state.child = null;
-      if (gen === state.loadGen && state.phase !== 'ready') {
-        state.lastError = `llama-server exited early code=${code}`;
-        state.starting = false;
-        emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
-      }
-    });
-
-    emit({ loadGen: gen, phase: 'loading_weights', percent: 15, message: 'Process started; loading weightsÃ¢â‚¬Â¦', pid: child.pid });
-
-    const deadline = Date.now() + 300000;
-    while (Date.now() < deadline) {
-      if (gen !== state.loadGen) {
+      if (!healthyProbe) {
+        intentionalStop = true;
         try { child.kill(); } catch { /* */ }
         await killPid(child.pid);
-        return { cancelled: true, loadGen: gen };
+        throw new Error('llama-server health timeout');
       }
-      if (child.exitCode != null) {
-        throw new Error(`llama-server exited early code=${child.exitCode}; see data/server.log`);
+      if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+
+      if (lineBuf.trim()) {
+        parseServerLine(lineBuf, gen, runtime);
+        lineBuf = '';
       }
-      const p = await probe(state.port);
-      if (p.ok) {
-        if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
-        state.starting = false;
-        state.phase = 'ready';
-        emit({ loadGen: gen, phase: 'ready', percent: 100, message: 'Health OK', ready: true, props: p.props, pid: child.pid });
-        return { started: true, loadGen: gen, pid: child.pid, port: state.port, props: p.props, args };
+
+      const health = evaluateRuntimeHealth(runtime, {
+        isInkling: inklingInfo.isInkling,
+        isInkling2Mini: inklingInfo.isInkling2Mini,
+        gpuCoreCount,
+        customMoeOt,
+      });
+
+      if (
+        attempt < maxAttempts &&
+        health.recommendedGpuCoreCount != null &&
+        health.recommendedGpuCoreCount < gpuCoreCount
+      ) {
+        const nextCore = health.recommendedGpuCoreCount;
+        const note = `[vram-guard] CUDA0 allocated ${Math.round(health.totalCudaMib)} MiB > ${Math.round(health.freeMib)} MiB free VRAM; restarting with ${nextCore}/9 core MoE layers on GPU to prevent WDDM PCIe thrashing.\n`;
+        try { fs.appendFileSync(logPath, note); } catch { /* */ }
+        emit({
+          loadGen: gen,
+          phase: 'starting',
+          percent: 12,
+          message: `VRAM tight (${Math.round(health.totalCudaMib)}/${Math.round(health.freeMib)} MiB) — moving ${gpuCoreCount - nextCore} core MoE layer(s) to CPU…`,
+        });
+        intentionalStop = true;
+        try { child.kill(); } catch { /* */ }
+        await killPid(child.pid);
+        if (state.child === child) state.child = null;
+        for (let i = 0; i < 30; i++) {
+          if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+          const pr = await probe(state.port);
+          if (!pr.ok) break;
+          await sleep(250);
+        }
+        gpuCoreCount = nextCore;
+        continue;
       }
-      emit({ loadGen: gen, phase: state.phase === 'warming' ? 'warming' : 'loading_weights', message: state.message || 'Waiting for healthÃ¢â‚¬Â¦' });
-      await sleep(500);
+
+      if (health.warning) {
+        runtime.warning = health.warning;
+        if (inklingInfo.isInkling) {
+          const updatedKernel = {
+            ...inklingKernel,
+            accelerated: !health.cpuFallback,
+            warning: inklingKernel.warning ? `${inklingKernel.warning}; ${health.warning}` : health.warning,
+          };
+          state.inklingKernel = updatedKernel;
+        }
+        try { fs.appendFileSync(logPath, `[runtime-warning] ${health.warning}\n`); } catch { /* */ }
+      }
+
+      state.starting = false;
+      state.phase = 'ready';
+      emit({
+        loadGen: gen,
+        phase: 'ready',
+        percent: 100,
+        message: 'Health OK',
+        ready: true,
+        props: healthyProbe.props,
+        pid: child.pid,
+        inklingKernel: state.inklingKernel,
+        runtime,
+      });
+      return { started: true, loadGen: gen, pid: child.pid, port: state.port, props: healthyProbe.props, args, runtime };
     }
-    throw new Error('llama-server health timeout');
+    throw new Error('llama-server failed to start');
   } catch (e) {
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
     state.lastError = String(e.message || e);
@@ -902,6 +1316,7 @@ async function stopServedPort(port) {
   if (state.port === target) {
     state.phase = 'idle';
     state.ready = false;
+    state.runtime = null;
     state.message = 'Unloaded (no UI clients)';
     state.percent = null;
   }
@@ -924,6 +1339,7 @@ function status() {
     mmprojPath: state.mmprojPath,
     serverPath: state.serverPath,
     inklingKernel: state.inklingKernel,
+    runtime: state.runtime,
     port: state.port,
     starting: state.starting,
     lastError: state.lastError,
@@ -956,6 +1372,13 @@ module.exports = {
   resolveServerBinary,
   inspectInklingKernelState,
   isAcceleratedInklingProcess,
+  buildInkling2MiniMoeOt,
+  discoverCudaBinDirs,
+  buildChildEnv,
+  queryNvidiaFreeVramMib,
+  createRuntimeState,
+  updateRuntimeFromLogLine,
+  evaluateRuntimeHealth,
   adoptIfMatching,
   start,
   forceSwap,
