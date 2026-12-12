@@ -10,6 +10,12 @@ ncm
   commit: c70274273f489abc73832b2b98584a8483b6b203
   patch: ncm.patch
 
+Inkling 2 CUDA kernels
+  kernels/inkling2.cu
+  kernels/inkling2.cuh
+  copied from llama.cpp ggml/src/ggml-cuda at the commit above
+  situ, short conv, depth mix, and loop controller
+
 Apply from the project root with:
   git -C llama.cpp apply ..\patches\llama.cpp.patch
   git -C ncm apply ..\patches\ncm.patch
