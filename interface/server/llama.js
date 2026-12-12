@@ -4,7 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { DATA, REPO_ROOT, KERNELS_DIR } = require('./paths');
-const { readGgufMeta } = require('./ggufMeta');
+const { readGgufMeta, readInklingWeightLayout } = require('./ggufMeta');
 
 const state = {
   child: null,
@@ -311,7 +311,6 @@ function isAcceleratedInklingProcess(procInfo, expectedServerPath) {
   const cmd = String(procInfo.CommandLine || '');
   if (/(?:^|\s)(?:-ngl|--n-gpu-layers|--gpu-layers)\s+0(?:\s|$)/i.test(cmd)) return false;
   if (/(?:^|\s)(?:-dev|--device)\s+none(?:\s|$)/i.test(cmd)) return false;
-  if (/(?:^|\s)--no-cuda-graph(?:\s|$)/i.test(cmd)) return false;
   return true;
 }
 
@@ -523,11 +522,12 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
  * Build the child process environment for llama-server.
  * - Preserves existing Windows `Path` case-insensitively without creating duplicate `PATH` keys
  *   that shadow system directories or CUDA toolkit DLLs.
- * - For Inkling 2, removes GGML_CUDA_DISABLE_GRAPHS and GGML_CUDA_DISABLE_FUSION rather than
- *   setting them to '0', because llama.cpp's graph.cuh disables CUDA graphs whenever
- *   `getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr`.
+ * - Keeps Inkling 2 fused CUDA kernels enabled (deletes GGML_CUDA_DISABLE_FUSION).
+ * - When `disableCudaGraphs` is true (Pascal GP104 / cc < 7.0 with hybrid CPU/GPU MoE, where
+ *   profiling showed +35% faster decode with graphs off), sets GGML_CUDA_DISABLE_GRAPHS='1';
+ *   otherwise removes the variable (because llama.cpp checks `getenv(...) != nullptr`).
  */
-function buildChildEnv(baseEnv, binDir, { isInkling = false, platform = process.platform, cudaDirs = null } = {}) {
+function buildChildEnv(baseEnv, binDir, { isInkling = false, disableCudaGraphs = false, platform = process.platform, cudaDirs = null } = {}) {
   const childEnv = { ...(baseEnv || {}) };
   const sep = platform === 'win32' ? ';' : ':';
 
@@ -536,6 +536,9 @@ function buildChildEnv(baseEnv, binDir, { isInkling = false, platform = process.
       if (/^GGML_CUDA_DISABLE_(GRAPHS|FUSION)$/i.test(k)) {
         delete childEnv[k];
       }
+    }
+    if (disableCudaGraphs) {
+      childEnv.GGML_CUDA_DISABLE_GRAPHS = '1';
     }
   }
 
@@ -571,12 +574,87 @@ function buildChildEnv(baseEnv, binDir, { isInkling = false, platform = process.
   return childEnv;
 }
 
+function isPascalOrOlderGpu(vramInfo) {
+  if (!vramInfo) return false;
+  if (vramInfo.computeCap != null && Number.isFinite(vramInfo.computeCap)) {
+    return vramInfo.computeCap < 7.0;
+  }
+  const name = String(vramInfo.name || '');
+  return /\bGTX\s*10\d{2}\b|\bGP10\d\b|\bTITAN\s*X[p]?\b|\bP[12456]000\b/i.test(name);
+}
+
+/**
+ * Choose a WDDM-safe GPU core MoE layer count and KV cache dtype for Inkling 2 Mini.
+ * Calibrated from GTX 1070 Ti profiling:
+ * - Reserving ~1.4 GiB free VRAM (and >=2.6 GiB total desktop/browser margin on Windows WDDM)
+ *   prevents active browser UI compositing (e.g. Dia/Chrome) from evicting GPU tensors over PCIe.
+ * - F16 KV cache is ~10% faster than Q4_0 on GP104 and avoids KV quant loss; falls back to q4_0
+ *   when context_size is large enough that F16 KV would drop GPU core layers below 4.
+ */
+function chooseInkling2MiniGpuPlan({
+  freeVramMib = null,
+  totalVramMib = null,
+  ctx = 8192,
+  layout = null,
+  platform = process.platform,
+} = {}) {
+  const nonMoeGpuMib = layout?.nonMoeGpuMib > 0 ? layout.nonMoeGpuMib : 1266;
+  const coreLayerMib = layout?.coreMoeLayerMib > 0 ? layout.coreMoeLayerMib : 547;
+  const maxCore = layout?.coreLayers > 0 ? Math.min(9, layout.coreLayers) : 9;
+  const runtimeOverheadMib = 420;
+  const ctxScale = Math.max(0.25, (Number(ctx) || 8192) / 8192);
+  const kvMibFor = (kvType) => Math.round((kvType === 'f16' ? 620 : 160) * ctxScale);
+  const estTotalMib = (coreCount, kvType) =>
+    Math.round(nonMoeGpuMib + coreCount * coreLayerMib + kvMibFor(kvType) + runtimeOverheadMib);
+
+  if (freeVramMib == null || !Number.isFinite(freeVramMib) || freeVramMib <= 0) {
+    const kvType = (Number(ctx) || 8192) <= 8192 ? 'f16' : 'q4_0';
+    const gpuCoreCount = Math.min(maxCore, 5);
+    return {
+      gpuCoreCount,
+      kvType,
+      estCudaMib: estTotalMib(gpuCoreCount, kvType),
+      budgetMib: null,
+      moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
+    };
+  }
+
+  const reserveFree = platform === 'win32' ? 1400 : 512;
+  let budgetMib = Math.max(1500, freeVramMib - reserveFree);
+  if (platform === 'win32' && totalVramMib != null && Number.isFinite(totalVramMib) && totalVramMib > 0) {
+    // Keep >=2.6 GiB of total VRAM outside llama-server on Windows WDDM so foreground browser
+    // compositing (Dia/Chrome/Edge + DWM) cannot reclaim VRAM and trigger 0.4 t/s PCIe thrashing.
+    budgetMib = Math.min(budgetMib, Math.max(1500, totalVramMib - 2600));
+  }
+
+  const fitCores = (kvType) => {
+    const avail = budgetMib - nonMoeGpuMib - kvMibFor(kvType) - runtimeOverheadMib;
+    if (avail <= 0) return 0;
+    return Math.max(0, Math.min(maxCore, Math.floor(avail / coreLayerMib)));
+  };
+
+  const coresF16 = fitCores('f16');
+  const coresQ4 = fitCores('q4_0');
+  // Prefer F16 KV (+10% decode on GP104, zero KV quant loss) unless it drops below 4 core layers
+  // while Q4_0 KV can keep more core layers on GPU.
+  const kvType = (coresF16 >= 4 || coresF16 >= coresQ4) ? 'f16' : 'q4_0';
+  const gpuCoreCount = kvType === 'f16' ? coresF16 : coresQ4;
+
+  return {
+    gpuCoreCount,
+    kvType,
+    estCudaMib: estTotalMib(gpuCoreCount, kvType),
+    budgetMib: Math.round(budgetMib),
+    moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
+  };
+}
+
 function queryNvidiaFreeVramMib() {
   return new Promise((resolve) => {
     const exe = process.platform === 'win32' ? 'nvidia-smi.exe' : 'nvidia-smi';
     execFile(
       exe,
-      ['--query-gpu=memory.free,memory.total,name', '--format=csv,noheader,nounits'],
+      ['--query-gpu=memory.free,memory.total,compute_cap,name', '--format=csv,noheader,nounits'],
       { timeout: 2500, windowsHide: true },
       (err, stdout) => {
         if (err || !stdout) return resolve(null);
@@ -585,11 +663,13 @@ function queryNvidiaFreeVramMib() {
         const parts = first.split(',').map((s) => s.trim());
         const freeMib = Number(parts[0]);
         const totalMib = Number(parts[1]);
-        const name = parts.slice(2).join(', ') || null;
+        const computeCap = Number(parts[2]);
+        const name = parts.slice(3).join(', ') || null;
         if (!Number.isFinite(freeMib) || freeMib <= 0) return resolve(null);
         resolve({
           freeMib,
           totalMib: Number.isFinite(totalMib) && totalMib > 0 ? totalMib : null,
+          computeCap: Number.isFinite(computeCap) ? computeCap : null,
           name,
         });
       }
@@ -597,10 +677,11 @@ function queryNvidiaFreeVramMib() {
   });
 }
 
-function createRuntimeState(preLaunchVram = null, gpuCoreCount = null, moeOt = null) {
+function createRuntimeState(preLaunchVram = null, gpuCoreCount = null, moeOt = null, { kvType = null, estCudaMib = 0, disableCudaGraphs = false } = {}) {
   return {
     cudaDevices: null,
     cudaDeviceName: preLaunchVram?.name || null,
+    computeCap: preLaunchVram?.computeCap ?? null,
     vramTotalMib: preLaunchVram?.totalMib || null,
     vramFreeMib: null,
     preLaunchVramFreeMib: preLaunchVram?.freeMib || null,
@@ -612,9 +693,11 @@ function createRuntimeState(preLaunchVram = null, gpuCoreCount = null, moeOt = n
     cudaComputeMib: 0,
     cudaOtherMib: 0,
     totalCudaMib: 0,
+    estCudaMib,
     freeVramMib: preLaunchVram?.freeMib || null,
-    cudaGraphsDisabled: false,
+    cudaGraphsDisabled: Boolean(disableCudaGraphs),
     gpuCoreCount,
+    kvType,
     moeOt,
     autoAdjusted: false,
     warning: null,
@@ -735,8 +818,6 @@ function evaluateRuntimeHealth(runtime, { isInkling = false, isInkling2Mini = fa
     warning = 'GPU offload failed (0 layers on CUDA — running on CPU). Verify ggml-cuda.dll and CUDA toolkit DLLs in data/server.log.';
   } else if (vramOverflowMib > 0) {
     warning = `VRAM overflow: CUDA0 allocated ${Math.round(totalCudaMib)} MiB vs ${Math.round(freeMib)} MiB free VRAM (Windows WDDM spills over PCIe, collapsing prefill/decode). Reduce context_size or offload more MoE layers via inkling_moe_ot.`;
-  } else if (isInkling && runtime && runtime.cudaGraphsDisabled) {
-    warning = 'CUDA graphs were disabled by llama-server; check data/server.log.';
   }
 
   return {
@@ -811,28 +892,26 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
 
   let extrasRaw = Array.isArray(settings.extra_args) ? settings.extra_args.slice() : [];
   if (isInkling) {
-    // Strip any flags that could disable GPU execution or CUDA graphs.
-    extrasRaw = stripExtrasFlags(extrasRaw, ['-dev', '--device', '--no-cuda-graph']);
+    // Strip any flags that could disable GPU execution.
+    extrasRaw = stripExtrasFlags(extrasRaw, ['-dev', '--device']);
   }
   if (isInkling2Mini) {
     extrasRaw = stripExtrasFlags(extrasRaw, ['-fit', '--fit', '-fitt', '--fit-target', '-fitc', '--fit-ctx', '-ub', '--ubatch-size', '-tb', '--threads-batch', '-ot', '--override-tensor', '-lm', '--load-mode', '--no-op-offload', '--spec-type', '--spec-ngram-simple-size-n', '--spec-ngram-simple-size-m', '-ctk', '--cache-type-k', '-ctv', '--cache-type-v']);
+    const kvType = (opts && opts.kvType) || 'f16';
     const moeOt = (opts && opts.moeOtOverride) ||
       (settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim()) ||
-      buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : 9);
+      buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : 5);
+    // GP104 profiling showed F16 KV (+10% decode) and no ngram-simple (+2.5x prefill/TTFT)
+    // beat Q4_0 KV + ngram-4 on both prefill and decode.
     extrasRaw.push(
       '-fit', 'off',
       '--no-op-offload',
       '--load-mode', 'none',
       '-tb', '16',
       '-ub', '512',
-      '-ctk', 'q4_0',
-      '-ctv', 'q4_0',
-      '-ot', moeOt,
-      // size_m must be >= size_n or ngram-simple never emits a draft. 48-token
-      // verifies stall a ~15 t/s model for several seconds on a miss.
-      '--spec-type', 'ngram-simple',
-      '--spec-ngram-simple-size-n', '4',
-      '--spec-ngram-simple-size-m', '4'
+      '-ctk', kvType,
+      '-ctv', kvType,
+      '-ot', moeOt
     );
   } else if (autoNgl) {
     // Auto mode (including non-Mini Inkling 2 variants): let fit pack whole MoE experts into VRAM.
@@ -1080,11 +1159,29 @@ async function selectModel(settings, modelPath, mmprojPath) {
     fs.mkdirSync(DATA, { recursive: true });
     const logPath = state.logPath;
     const customMoeOt = Boolean(settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim());
-    const childEnv = buildChildEnv(process.env, binDir, { isInkling: inklingInfo.isInkling });
     const preLaunchVram = await queryNvidiaFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    let gpuCoreCount = 9;
+    // GP104 (Pascal, cc < 7.0) + hybrid CPU/GPU MoE decodes ~35% faster with CUDA graphs off.
+    const disableCudaGraphs = inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
+    const childEnv = buildChildEnv(process.env, binDir, {
+      isInkling: inklingInfo.isInkling,
+      disableCudaGraphs,
+    });
+
+    const ctx = Number(settings.context_size) || 8192;
+    const inklingLayout = inklingInfo.isInkling2Mini ? readInklingWeightLayout(modelPath) : null;
+    const gpuPlan = inklingInfo.isInkling2Mini
+      ? chooseInkling2MiniGpuPlan({
+          freeVramMib: preLaunchVram?.freeMib ?? null,
+          totalVramMib: preLaunchVram?.totalMib ?? null,
+          ctx,
+          layout: inklingLayout,
+        })
+      : null;
+
+    let gpuCoreCount = gpuPlan ? gpuPlan.gpuCoreCount : 5;
+    const kvType = gpuPlan ? gpuPlan.kvType : 'f16';
     let attempt = 0;
     const maxAttempts = (inklingInfo.isInkling2Mini && !customMoeOt) ? 2 : 1;
 
@@ -1095,17 +1192,26 @@ async function selectModel(settings, modelPath, mmprojPath) {
         : null;
       const args = buildArgs(settings, modelPath, mmprojPath, inklingInfo, {
         gpuCoreCount,
+        kvType,
         moeOtOverride: moeOtForAttempt,
       });
-      const runtime = createRuntimeState(preLaunchVram, inklingInfo.isInkling2Mini ? gpuCoreCount : null, moeOtForAttempt);
+      const estCudaMib = inklingInfo.isInkling2Mini && gpuPlan
+        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + Math.round((kvType === 'f16' ? 620 : 160) * Math.max(0.25, ctx / 8192)) + 420)
+        : 0;
+      const runtime = createRuntimeState(
+        preLaunchVram,
+        inklingInfo.isInkling2Mini ? gpuCoreCount : null,
+        moeOtForAttempt,
+        { kvType: inklingInfo.isInkling2Mini ? kvType : null, estCudaMib, disableCudaGraphs }
+      );
       if (attempt > 1) runtime.autoAdjusted = true;
       state.runtime = runtime;
 
       const kernelNote = inklingInfo.isInkling
-        ? ` [inkling2-cuda-kernel${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
+        ? ` [inkling2-cuda-kernel${disableCudaGraphs ? ' pascal-no-graphs' : ''}${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
         : '';
       const vramNote = preLaunchVram
-        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB${attempt > 1 ? ` retry_core=${gpuCoreCount}` : ''}]`
+        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}${inklingInfo.isInkling2Mini ? ` core=${gpuCoreCount}/9 kv=${kvType} est=${estCudaMib}MiB` : ''}]`
         : '';
       fs.appendFileSync(logPath, `\n==== start gen=${gen} attempt=${attempt} ${new Date().toISOString()}${kernelNote}${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
@@ -1373,6 +1479,8 @@ module.exports = {
   inspectInklingKernelState,
   isAcceleratedInklingProcess,
   buildInkling2MiniMoeOt,
+  isPascalOrOlderGpu,
+  chooseInkling2MiniGpuPlan,
   discoverCudaBinDirs,
   buildChildEnv,
   queryNvidiaFreeVramMib,

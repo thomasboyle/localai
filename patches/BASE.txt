@@ -13,8 +13,8 @@ Inkling 2 CUDA kernels & GP104 patches
     - ggml/src/ggml-cuda/fattn.cu & fattn-vec.cuh (in-place Q4_0 KV vec attention for T<=8 indexed-bias spec decode)
     - ggml/src/ggml-cuda/norm.cu (single-pass register-resident float4 l2_clip_f32_reg128)
     - ggml/src/ggml-cuda/mmvq.cu (GP104 NVFP4 MoE MMVQ batch cap 4->5 for ngram-4 spec verify)
-    - ggml/src/ggml-cuda/ggml-cuda.cu (Pascal CUDA graphs enabled)
     - ggml/src/ggml-cpu/* (AVX2 NVFP4 & Q8_0 multi-row/multi-col CPU MoE offload with prefetch & 2-3 col strips)
+    - Note: Pascal CUDA graphs remain disabled (upstream < VOLTA gate); GP104 profiling showed +35% faster decode with CUDA graphs off on hybrid CPU/GPU MoE.
 
 Apply from the project root with:
   git -C llama.cpp apply ..\patches\llama.cpp.patch

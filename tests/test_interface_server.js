@@ -9,6 +9,7 @@ const compaction = require('../interface/server/compaction');
 const reasoning = require('../interface/server/reasoning');
 const datetime = require('../interface/server/datetime');
 const llama = require('../interface/server/llama');
+const ggufMeta = require('../interface/server/ggufMeta');
 const { DEFAULTS } = require('../interface/server/settings');
 const { AgentBridge } = require('../interface/server/agentBridge');
 
@@ -128,41 +129,56 @@ describe('AgentBridge', () => {
 });
 
 describe('llama launch environment & args', () => {
-  it('unsets GGML_CUDA_DISABLE_GRAPHS/FUSION instead of setting "0" and preserves Windows Path', () => {
+  it('handles CUDA graph/fusion env vars for Pascal vs Volta+ and preserves Windows Path', () => {
     const baseEnv = {
       Path: 'C:\\Windows\\System32;C:\\Custom\\CUDA\\bin',
       GGML_CUDA_DISABLE_GRAPHS: '1',
       ggml_cuda_disable_fusion: '1',
     };
-    const env = llama.buildChildEnv(baseEnv, 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin', {
+    const voltaEnv = llama.buildChildEnv(baseEnv, 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin', {
       isInkling: true,
+      disableCudaGraphs: false,
       platform: 'win32',
       cudaDirs: ['C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8\\bin'],
     });
-
-    assert.equal('GGML_CUDA_DISABLE_GRAPHS' in env, false);
-    assert.equal('GGML_CUDA_DISABLE_FUSION' in env, false);
-    assert.equal('ggml_cuda_disable_fusion' in env, false);
-    assert.equal('PATH' in env, false);
+    assert.equal('GGML_CUDA_DISABLE_GRAPHS' in voltaEnv, false);
+    assert.equal('GGML_CUDA_DISABLE_FUSION' in voltaEnv, false);
+    assert.equal('ggml_cuda_disable_fusion' in voltaEnv, false);
+    assert.equal('PATH' in voltaEnv, false);
     assert.equal(
-      env.Path,
+      voltaEnv.Path,
       'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8\\bin;C:\\Windows\\System32;C:\\Custom\\CUDA\\bin'
     );
+
+    const pascalEnv = llama.buildChildEnv(baseEnv, 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin', {
+      isInkling: true,
+      disableCudaGraphs: true,
+      platform: 'win32',
+      cudaDirs: [],
+    });
+    assert.equal(pascalEnv.GGML_CUDA_DISABLE_GRAPHS, '1');
+    assert.equal('GGML_CUDA_DISABLE_FUSION' in pascalEnv, false);
+    assert.equal(llama.isPascalOrOlderGpu({ computeCap: 6.1, name: 'GTX 1070 Ti' }), true);
+    assert.equal(llama.isPascalOrOlderGpu({ computeCap: 8.6, name: 'RTX 3070' }), false);
   });
 
-  it('uses auto-fit for non-Mini Inkling 2 variants and targeted split for Inkling 2 Mini', () => {
+  it('uses F16 KV without ngram-simple for Inkling 2 Mini and auto-fit for non-Mini Inkling 2', () => {
     const miniArgs = llama.buildArgs(
-      { ...DEFAULTS, extra_args: ['--no-cuda-graph', '--jinja'] },
+      { ...DEFAULTS, extra_args: ['-dev', 'none', '--jinja'] },
       '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
       null,
-      { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' }
+      { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' },
+      { gpuCoreCount: 4, kvType: 'f16' }
     );
     assert.equal(miniArgs[miniArgs.indexOf('-ngl') + 1], '99');
     assert.equal(miniArgs[miniArgs.indexOf('-fit') + 1], 'off');
     assert.equal(miniArgs[miniArgs.indexOf('-fa') + 1], 'on');
-    assert.equal(miniArgs.includes('--no-cuda-graph'), false);
+    assert.equal(miniArgs[miniArgs.indexOf('-ctk') + 1], 'f16');
+    assert.equal(miniArgs[miniArgs.indexOf('-ctv') + 1], 'f16');
+    assert.equal(miniArgs.includes('--spec-type'), false);
+    assert.equal(miniArgs.includes('-dev'), false);
     assert.equal(miniArgs.includes('--jinja'), true);
-    assert.equal(miniArgs[miniArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(9));
+    assert.equal(miniArgs[miniArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(4));
 
     const smallArgs = llama.buildArgs(
       { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
@@ -174,6 +190,86 @@ describe('llama launch environment & args', () => {
     assert.equal(smallArgs[smallArgs.indexOf('-fit') + 1], 'on');
     assert.equal(smallArgs[smallArgs.indexOf('-fitc') + 1], '8192');
     assert.equal(smallArgs[smallArgs.indexOf('-fa') + 1], 'on');
+  });
+
+  it('sizes Inkling 2 Mini GPU core layers with WDDM browser headroom and falls back to q4_0 KV at high ctx', () => {
+    const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 9 };
+    // Real GTX 1070 Ti desktop state from profile_report.json: 6378 free / 8192 total
+    const winPlan = llama.chooseInkling2MiniGpuPlan({
+      freeVramMib: 6378,
+      totalVramMib: 8192,
+      ctx: 8192,
+      layout,
+      platform: 'win32',
+    });
+    assert.equal(winPlan.kvType, 'f16');
+    assert.equal(winPlan.gpuCoreCount, 4);
+    assert.ok(winPlan.estCudaMib <= 4978, `expected <=4978 MiB, got ${winPlan.estCudaMib}`);
+
+    // 16 GiB GPU fits all 9 core layers + F16 KV
+    const bigPlan = llama.chooseInkling2MiniGpuPlan({
+      freeVramMib: 14000,
+      totalVramMib: 16384,
+      ctx: 8192,
+      layout,
+      platform: 'win32',
+    });
+    assert.equal(bigPlan.kvType, 'f16');
+    assert.equal(bigPlan.gpuCoreCount, 9);
+
+    // 32k ctx on 8 GiB desktop falls back to q4_0 KV so core layers stay >= 4
+    const bigCtxPlan = llama.chooseInkling2MiniGpuPlan({
+      freeVramMib: 6378,
+      totalVramMib: 8192,
+      ctx: 32768,
+      layout,
+      platform: 'win32',
+    });
+    assert.equal(bigCtxPlan.kvType, 'q4_0');
+    assert.ok(bigCtxPlan.gpuCoreCount >= 4);
+  });
+
+  it('reads Inkling 2 GGUF tensor layout and array-valued head_count while skipping tokenizer arrays', () => {
+    const packStr = (s) => {
+      const b = Buffer.from(s, 'utf8');
+      const len = Buffer.alloc(8);
+      len.writeBigUInt64LE(BigInt(b.length), 0);
+      return Buffer.concat([len, b]);
+    };
+    const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); return b; };
+    const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); return b; };
+
+    const chunks = [
+      Buffer.from('GGUF', 'utf8'),
+      u32(3), u64(3), u64(3), // version=3, 3 tensors, 3 KVs
+      // KV 1: general.architecture = inkling2_loop
+      packStr('general.architecture'), u32(8), packStr('inkling2_loop'),
+      // KV 2: inkling2_loop.attention.head_count = [24, 24]
+      packStr('inkling2_loop.attention.head_count'), u32(9), u32(4), u64(2), u32(24), u32(24),
+      // KV 3: tokenizer.ggml.tokens = ["a", "b"] (skipped)
+      packStr('tokenizer.ggml.tokens'), u32(9), u32(8), u64(2), packStr('a'), packStr('b'),
+      // Tensor 1: token_embd.weight [2304, 1024] Q8_0 (8)
+      packStr('token_embd.weight'), u32(2), u64(2304), u64(1024), u32(8), u64(0),
+      // Tensor 2: blk.6.ffn_gate_up_exps.weight [2304, 2304, 8] NVFP4 (40)
+      packStr('blk.6.ffn_gate_up_exps.weight'), u32(3), u64(2304), u64(2304), u64(8), u32(40), u64(0),
+      // Tensor 3: output.weight [2304, 1024] Q8_0 (8)
+      packStr('output.weight'), u32(2), u64(2304), u64(1024), u32(8), u64(0),
+    ];
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-gguf-'));
+    try {
+      const f = path.join(tmp, 'mini.gguf');
+      fs.writeFileSync(f, Buffer.concat(chunks));
+      const meta = ggufMeta.readGgufMeta(f, 1024 * 1024, { includeTensorLayout: true });
+      assert.equal(meta.architecture, 'inkling2_loop');
+      assert.equal(meta.headCount, 24);
+      assert.ok(meta.inklingLayout);
+      assert.ok(meta.inklingLayout.coreMoeLayerMib > 20);
+      assert.ok(meta.inklingLayout.nonMoeGpuMib > 2);
+      assert.ok(meta.inklingLayout.cpuBaseMib > 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('builds exact Inkling 2 Mini CPU MoE override regexes for 0..9 GPU core layers', () => {

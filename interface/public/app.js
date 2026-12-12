@@ -1957,14 +1957,21 @@ function updateModelPickerTooltip({ file, port, health, phase, percent, adopted,
       tip.push('Kernel: Inkling2 GP104 CUDA');
     }
   }
-  if (runtime && (runtime.offloadedLayers != null || runtime.totalCudaMib > 0)) {
+  if (runtime && (runtime.offloadedLayers != null || runtime.totalCudaMib > 0 || runtime.gpuCoreCount != null)) {
     const parts = [];
     if (runtime.offloadedLayers != null && runtime.totalLayers != null) {
       parts.push(`${runtime.offloadedLayers}/${runtime.totalLayers} GPU layers`);
+    } else if (runtime.gpuCoreCount != null) {
+      parts.push(`${runtime.gpuCoreCount}/9 core MoE`);
     }
-    if (runtime.totalCudaMib > 0) {
+    if (runtime.kvType) {
+      parts.push(`${runtime.kvType.toUpperCase()} KV`);
+    }
+    const usedMib = runtime.totalCudaMib > 0 ? runtime.totalCudaMib : runtime.estCudaMib;
+    if (usedMib > 0) {
+      const prefix = runtime.totalCudaMib > 0 ? '' : '~';
       const freePart = runtime.freeVramMib != null ? `/${Math.round(runtime.freeVramMib)} MiB free` : ' MiB CUDA';
-      parts.push(`${Math.round(runtime.totalCudaMib)}${freePart}`);
+      parts.push(`${prefix}${Math.round(usedMib)}${freePart}`);
     }
     if (parts.length) tip.push('GPU: ' + parts.join(' · '));
   }
