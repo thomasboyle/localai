@@ -15,6 +15,7 @@ const { AgentBridge } = require('../interface/server/agentBridge');
 const presence = require('../interface/server/presence');
 const Markdown = require('../interface/public/markdown');
 const { ThinkSplitter } = require('../interface/public/think-split');
+const { ModelReadyGate } = require('../interface/public/model-ready');
 const { spawn } = require('node:child_process');
 const http = require('node:http');
 
@@ -597,6 +598,105 @@ describe('streaming markdown & think-split equivalence', () => {
     sp.flush();
     assert.equal(sp.totals().reasoning, 'checking parameter value\n\n');
     assert.equal(sp.totals().content, 'Final answer');
+  });
+});
+
+describe('model ready gate (pre-send during load)', () => {
+  it('allows pre-sending while loading and resolves waiters on ready', async () => {
+    const gate = new ModelReadyGate();
+    assert.equal(gate.canSend(), false);
+
+    const t1 = gate.beginLoad({ message: 'default' });
+    assert.equal(gate.canSend(), true);
+    assert.equal(gate.ready, false);
+    assert.equal(gate.loading, true);
+    assert.equal(gate.waitingLabel(), 'Waiting for model to load…');
+
+    let resolved = false;
+    const waiting = gate.waitUntilReady().then(() => { resolved = true; });
+    assert.equal(gate.hasWaiters(), true);
+
+    gate.onPhase(t1, { phase: 'loading_weights', percent: 45 });
+    assert.equal(gate.waitingLabel(), 'Waiting for model to load… 45%');
+    assert.equal(resolved, false);
+
+    gate.onPhase(t1, { phase: 'warming', percent: 95 });
+    assert.equal(gate.waitingLabel(), 'Warming up model…');
+
+    gate.onPhase(t1, { phase: 'ready', percent: 100 });
+    await waiting;
+    assert.equal(resolved, true);
+    assert.equal(gate.ready, true);
+    assert.equal(gate.loading, false);
+    assert.equal(gate.canSend(), true);
+    assert.equal(gate.hasWaiters(), false);
+  });
+
+  it('keeps pre-sent waiters alive across a model switch and ignores stale load errors', async () => {
+    const gate = new ModelReadyGate();
+    const t1 = gate.beginLoad({ message: 'model A' });
+    const waiter = gate.waitUntilReady();
+
+    const t2 = gate.beginLoad({ message: 'model B' });
+    assert.notEqual(t2, t1);
+    assert.equal(gate.canSend(), true);
+
+    // Late error from superseded model A must be ignored.
+    assert.equal(gate.onPhase(t1, { phase: 'error', error: 'killed' }), false);
+    assert.equal(gate.loading, true);
+    assert.equal(gate.hasWaiters(), true);
+
+    gate.onPhase(t2, { phase: 'ready', percent: 100 });
+    await waiter;
+    assert.equal(gate.ready, true);
+  });
+
+  it('rejects waiters on load error or AbortSignal cancellation', async () => {
+    const gate = new ModelReadyGate();
+    const t1 = gate.beginLoad();
+    const ac = new AbortController();
+    const abortedWaiter = gate.waitUntilReady(ac.signal);
+    const errorWaiter = gate.waitUntilReady();
+
+    ac.abort();
+    await assert.rejects(abortedWaiter, (err) => err.name === 'AbortError');
+    assert.equal(gate.hasWaiters(), true);
+
+    gate.onPhase(t1, { phase: 'error', error: 'OOM' });
+    await assert.rejects(errorWaiter, /Model failed to load: OOM/);
+    assert.equal(gate.canSend(), false);
+    assert.equal(gate.hasWaiters(), false);
+  });
+
+  it('reconciles status polls without letting an old server falsely resolve an active local switch', async () => {
+    const gate = new ModelReadyGate();
+    const t1 = gate.beginLoad({ message: 'switching to B' });
+    let resolved = false;
+    const waiter = gate.waitUntilReady().then(() => { resolved = true; });
+
+    // Old server A is still healthy during stopping_old while local SSE load is active.
+    assert.equal(
+      gate.syncFromStatus({ probe: { ok: true }, phase: 'ready', starting: false }, { hasActiveLocalLoad: true }),
+      false
+    );
+    await Promise.resolve();
+    assert.equal(resolved, false);
+    assert.equal(gate.ready, false);
+
+    // After local load finishes or in another tab observing a server-side load:
+    const tab2 = new ModelReadyGate();
+    tab2.syncFromStatus({ probe: { ok: false }, phase: 'loading_weights', percent: 60, starting: true }, { hasActiveLocalLoad: false });
+    assert.equal(tab2.canSend(), true);
+    assert.equal(tab2.waitingLabel(), 'Waiting for model to load… 60%');
+    const tab2Wait = tab2.waitUntilReady();
+
+    tab2.syncFromStatus({ probe: { ok: true }, phase: 'ready', starting: false }, { hasActiveLocalLoad: false });
+    await tab2Wait;
+    assert.equal(tab2.ready, true);
+
+    gate.onPhase(t1, { phase: 'ready', percent: 100 });
+    await waiter;
+    assert.equal(resolved, true);
   });
 });
 

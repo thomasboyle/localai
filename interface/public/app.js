@@ -7,14 +7,19 @@ const state = {
   settings: null,
   models: [],
   streaming: false,
+  waitingForModel: false,
   streamAsst: null,
+  streamChatId: null,
   abort: null,
   attachments: [],
+  queuedSends: [],
   metrics: null,
   vision: false,
   modelReady: false,
+  modelLoading: false,
   loadAbort: null,
   loadToken: 0,
+  waiterPollTimer: null,
   presenceEs: null,
   presenceId: null,
   presenceCleanup: null,
@@ -42,6 +47,7 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+const modelGate = new ModelReady.ModelReadyGate();
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -378,10 +384,53 @@ function updateCompactionNode(note, seg) {
   if (text.textContent !== label) text.textContent = label;
 }
 
+function buildStatusNode() {
+  const note = document.createElement('div');
+  note.className = 'model-wait-note';
+  note.setAttribute('role', 'status');
+  const dots = document.createElement('span');
+  dots.className = 'thinking-dots';
+  dots.innerHTML = '<i></i><i></i><i></i>';
+  const text = document.createElement('span');
+  text.className = 'model-wait-text';
+  note.append(dots, text);
+  return note;
+}
+
+function updateStatusNode(note, seg) {
+  const text = note.querySelector('.model-wait-text');
+  const label = seg.text || 'Waiting for model to load…';
+  if (text.textContent !== label) text.textContent = label;
+}
+
+function setModelWaitNote(item, text) {
+  const segs = ensureSegments(item);
+  let seg = segs.find((s) => s.kind === 'status');
+  if (!seg) {
+    seg = { id: `${item.id}:model-wait`, kind: 'status', text: '' };
+    segs.push(seg);
+  }
+  if (seg.text !== text) {
+    seg.text = text;
+    touchSegment(item, seg);
+  }
+  return seg;
+}
+
+function dropModelWaitNote(item) {
+  if (!item || !Array.isArray(item.segments)) return;
+  const idx = item.segments.findIndex((s) => s.kind === 'status');
+  if (idx >= 0) {
+    item.segments.splice(idx, 1);
+    item._segRev = (item._segRev || 0) + 1;
+  }
+}
+
 function updateSegmentNode(node, seg) {
   if (seg.kind === 'thinking') return updateThinkingNode(node, seg);
   if (seg.kind === 'tool') return updateToolNode(node, seg);
   if (seg.kind === 'compaction') return updateCompactionNode(node, seg);
+  if (seg.kind === 'status') return updateStatusNode(node, seg);
   return Markdown.render(node, seg.text || '');
 }
 
@@ -390,6 +439,7 @@ function buildSegmentNode(seg) {
   if (seg.kind === 'thinking') node = buildThinkingNode(seg);
   else if (seg.kind === 'tool') node = buildToolNode();
   else if (seg.kind === 'compaction') node = buildCompactionNode();
+  else if (seg.kind === 'status') node = buildStatusNode();
   else {
     node = document.createElement('div');
     node.className = 'body';
@@ -481,6 +531,11 @@ const vlist = new VirtualList($('messages'), {
   getKey: (m) => m.id,
 });
 
+function updateVisibleMessage(item) {
+  if (!item || !state.messages.includes(item)) return;
+  vlist.updateItem(item);
+}
+
 const PREFILL_NOTE = 'Reading the prompt…';
 
 function dropPrefillNote(asst, remove) {
@@ -501,6 +556,7 @@ function setMetrics(m) {
   const el = $('metrics');
   if (!m) { el.textContent = ''; return; }
   const parts = [];
+  if (m.phase === 'loading_model') parts.push('waiting for model');
   if (m.phase === 'prefill') parts.push('reading prompt');
   if (m.prompt_n != null) parts.push(`prompt ${m.prompt_n}`);
   if (m.predicted_n != null) parts.push(`out ${m.predicted_n}`);
@@ -661,8 +717,8 @@ async function streamFromResponse(res, asst, tSend) {
       else appendCompaction(asst, chunk.ev);
     }
     pending = [];
-    vlist.updateItem(asst);
-    if (vlist._nearBottom()) vlist.scrollToBottom();
+    updateVisibleMessage(asst);
+    if (state.messages.includes(asst) && vlist._nearBottom()) vlist.scrollToBottom();
     const writeMs = performance.now() - tWrite0;
     // Measure chunk→paint without an extra double-rAF (that was ~2 frames of bench overhead).
     // Prefer post-paint callback of THIS frame; else record immediately after DOM write in the flush rAF.
@@ -771,7 +827,7 @@ async function streamFromResponse(res, asst, tSend) {
     });
   }
   endThinking(asst);
-  vlist.updateItem(asst);
+  updateVisibleMessage(asst);
   asst.timings = liveTimings;
   if (liveTimings) {
     setMetrics({
@@ -1137,6 +1193,13 @@ function updateSelectToolbar() {
 
 async function deleteChats(ids) {
   if (!ids || !ids.length) return;
+  if (state.streamChatId && ids.includes(state.streamChatId)) {
+    state.abort?.abort();
+  }
+  if (state.queuedSends.length) {
+    state.queuedSends = state.queuedSends.filter((q) => !ids.includes(q.chatId));
+    renderQueuedPreview();
+  }
   await api('/api/chats/delete', { method: 'POST', body: JSON.stringify({ ids }) });
   for (const id of ids) state.selectedChatIds.delete(id);
   if (ids.includes(state.activeId)) {
@@ -1325,9 +1388,13 @@ async function selectChat(id) {
   const t0 = performance.now();
   const chat = await api('/api/chats/' + id);
   state.messages = chat.messages || [];
+  if (state.streaming && state.streamChatId === id && state.streamAsst && !state.messages.some((m) => m.id === state.streamAsst.id)) {
+    state.messages.push(state.streamAsst);
+  }
   state.draftChat = null;
   $('chat-title').textContent = chat.title || 'Chat';
   vlist.setItems(state.messages, { stickToBottom: true });
+  renderQueuedPreview();
   updateEmptyState();
   // Do not re-list all chats on every switch — that was the multi-second hitch.
   updatePerfHud();
@@ -1351,7 +1418,8 @@ async function newChat() {
   state.messages = [];
   $('chat-title').textContent = 'New chat';
   vlist.setItems(state.messages, { stickToBottom: true });
-  setSendEnabled(!!state.modelReady);
+  renderQueuedPreview();
+  syncSendEnabled();
   updateEmptyState();
   updatePerfHud();
   const inputEl = $('input');
@@ -1363,24 +1431,28 @@ async function newChat() {
 
 /** Strips render-only bookkeeping so stored chats only carry durable fields. */
 function persistableMessage(msg) {
-  const { _segRev, answerFrom, ...rest } = msg;
+  const { _segRev, answerFrom, _prefillNote, ...rest } = msg;
   if (!Array.isArray(rest.segments)) return rest;
   return {
     ...rest,
-    segments: rest.segments.map(({ rev, startedAt, ...seg }) => (seg.kind === 'thinking' ? { ...seg, live: false } : seg)),
+    segments: rest.segments
+      .filter((seg) => seg.kind !== 'status')
+      .map(({ rev, startedAt, ...seg }) => (seg.kind === 'thinking' ? { ...seg, live: false } : seg)),
   };
 }
 
-async function persistMessage(msg) {
-  if (!state.activeId) return;
+async function persistMessage(msg, targetChatId = state.activeId) {
+  let chatId = targetChatId;
+  if (!chatId) return null;
   const payloadMsg = persistableMessage(msg);
-  if (state.draftChat && state.draftChat.id === state.activeId) {
+  if (state.draftChat && state.draftChat.id === chatId) {
     const saved = await api('/api/chats/ensure', {
       method: 'POST',
       body: JSON.stringify({ chat: { ...state.draftChat, _draft: undefined } }),
     });
     state.draftChat = null;
-    state.activeId = saved.id;
+    if (state.activeId === chatId) state.activeId = saved.id;
+    chatId = saved.id;
     // Insert into local list without full reload
     const meta = {
       id: saved.id,
@@ -1395,8 +1467,9 @@ async function persistMessage(msg) {
   }
   await api('/api/chats/message', {
     method: 'POST',
-    body: JSON.stringify({ chatId: state.activeId, message: payloadMsg }),
+    body: JSON.stringify({ chatId, message: payloadMsg }),
   });
+  return chatId;
 }
 
 function fileToAttachment(file) {
@@ -1492,11 +1565,11 @@ function buildUserContent(text, attachments) {
 }
 
 
-async function streamAgent(apiMessages, asst, tSend, signal) {
+async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = state.thinkingLevel) {
   const res = await fetch('/api/v1/agent', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({ messages: apiMessages, thinking_level: state.thinkingLevel }),
+    body: JSON.stringify({ messages: apiMessages, thinking_level: thinkingLevel }),
     signal,
   });
   if (!res.ok) throw new Error(await res.text());
@@ -1521,8 +1594,8 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
       else appendText(asst, chunk.text);
     }
     pending = [];
-    vlist.updateItem(asst);
-    if (vlist._nearBottom()) vlist.scrollToBottom();
+    updateVisibleMessage(asst);
+    if (state.messages.includes(asst) && vlist._nearBottom()) vlist.scrollToBottom();
     const ws = flushWaiters.splice(0);
     ws.forEach((fn) => fn());
   };
@@ -1548,19 +1621,19 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
         flushDom();
         endThinking(asst);
         upsertToolSegment(asst, ev);
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
         if (ev.type === 'tool_confirm') showToolConfirm(ev);
       } else if (ev.type === 'compaction') {
         flushDom();
         appendCompaction(asst, ev);
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       } else if (ev.type === 'text_replace') {
         // The model wrote a tool call as prose; the harness parsed it into a real call.
         // Flush what already streamed, then drop just that answer text so only the tool
         // block remains (thinking traces are untouched).
         flushDom();
         replaceStreamedText(asst, ev.content || '');
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       } else if (ev.type === 'turn_reset') {
         // The text streamed so far is the preamble for the tool calls that follow; it
         // stays in place so the turn reads in the order it happened, but the answer is
@@ -1570,13 +1643,13 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
         asst.answerFrom = ensureSegments(asst).length;
         asst.content = '';
         firstAnswerAt = null;
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       } else if (ev.type === 'heartbeat') {
         if (firstTokenAt == null && ev.state === 'thinking' && !asst._prefillNote) {
           appendThinking(asst, PREFILL_NOTE, 0);
           asst._prefillNote = true;
           setMetrics({ phase: 'prefill' });
-          vlist.updateItem(asst);
+          updateVisibleMessage(asst);
         }
       } else if (ev.type === 'delta') {
         dropPrefillNote(asst, true);
@@ -1610,7 +1683,7 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
             iteration: ev.iteration,
           };
           ensureSegments(asst).push(touchSegment(asst, seg));
-          vlist.updateItem(asst);
+          updateVisibleMessage(asst);
         }
       } else if (ev.type === 'timings') {
         // Live decode telemetry while tokens stream (throttled server-side). Values are
@@ -1654,11 +1727,11 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
             toolTimings: ev.toolTimings,
           });
         }
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       } else if (ev.type === 'interrupted') {
         flushDom();
         endThinking(asst);
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       } else if (ev.type === 'done') {
         flushDom();
         if (ev.content && !answerText(asst).trim()) {
@@ -1666,10 +1739,10 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
           appendText(asst, ev.content);
         }
         endThinking(asst);
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       } else if (ev.type === 'error') {
         appendText(asst, `\n\n[agent error] ${typeof ev.error === 'string' ? ev.error : JSON.stringify(ev.error)}`);
-        vlist.updateItem(asst);
+        updateVisibleMessage(asst);
       }
     }
   }
@@ -1681,7 +1754,7 @@ async function streamAgent(apiMessages, asst, tSend, signal) {
     });
   }
   endThinking(asst);
-  vlist.updateItem(asst);
+  updateVisibleMessage(asst);
 }
 
 function showToolConfirm(ev) {
@@ -1750,57 +1823,46 @@ async function bargeIn(text, atts) {
   await api('/api/v1/agent/input', { method: 'POST', body: JSON.stringify({ text: plain }) });
 }
 
-async function sendMessage() {
-  if (!state.modelReady) return;
-  const text = $('input').value.trim();
-  if (!text && !state.attachments.length) return;
-  if (!state.activeId) await newChat();
-
-  const atts = state.attachments.slice();
-  state.attachments = [];
-  renderAttachPreview();
-  $('input').value = '';
-
-  if (state.streaming && state.settings?.mcp_enabled && state.streamAsst) {
-    try {
-      await bargeIn(text, atts);
-    } catch (e) {
-      appendText(state.streamAsst, `\n\n[agent error] ${e.message}`);
-      vlist.updateItem(state.streamAsst);
-    }
-    return;
+function renderQueuedPreview() {
+  const box = $('queued-preview');
+  if (!box) return;
+  box.replaceChildren();
+  const visible = state.queuedSends.filter((q) => !q.chatId || q.chatId === state.activeId);
+  for (const q of visible) {
+    const chip = document.createElement('div');
+    chip.className = 'queued-chip';
+    const tag = document.createElement('span');
+    tag.className = 'queued-chip-tag';
+    tag.textContent = 'Queued';
+    const text = document.createElement('span');
+    text.className = 'queued-chip-text';
+    text.textContent = q.text || (q.atts.length ? `(${q.atts.length} attachment${q.atts.length === 1 ? '' : 's'})` : '');
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.title = 'Remove queued message';
+    x.setAttribute('aria-label', 'Remove queued message');
+    x.textContent = '×';
+    x.onclick = () => {
+      state.queuedSends = state.queuedSends.filter((item) => item.id !== q.id);
+      renderQueuedPreview();
+    };
+    chip.append(tag, text, x);
+    box.appendChild(chip);
   }
-  if (state.streaming) return;
+}
 
-  const userMsg = composerUserMessage(text, atts);
-  state.messages.push(userMsg);
-  vlist.updateItem(userMsg);
-  vlist.scrollToBottom();
-  await persistMessage(userMsg);
-
-  const asst = {
-    id: uid(),
-    role: 'assistant',
-    content: '',
-    createdAt: Date.now(),
-    timings: null,
-    segments: [],
-  };
-  state.messages.push(asst);
-  vlist.updateItem(asst);
-
-  // Build OpenAI messages from history (exclude huge dataUrls duplication carefully)
+function buildApiMessages(history, { currentUserMsgId, currentAtts, excludeId } = {}) {
   const apiMessages = [];
-  for (const m of state.messages) {
-    if (m.id === asst.id) continue;
+  for (const m of history) {
+    if (excludeId && m.id === excludeId) continue;
     if (m.role === 'user' && m.attachments && m.attachments.some((a) => a.type === 'image' || a.type === 'text')) {
       // Re-hydrate from last user message only (current turn) — older image dataUrls stay in stored msg
-      const fullAtts = m.id === userMsg.id ? atts : (m.attachments || []);
+      const fullAtts = m.id === currentUserMsgId ? currentAtts : (m.attachments || []);
       // For older messages, text files aren't re-inlined (content already has text); images need dataUrl from store
-      apiMessages.push({ role: 'user', content: buildUserContent(m.content === '(attachment)' ? '' : m.content, fullAtts.map((a) => {
-        if (a.type === 'image') return a;
-        return a;
-      })) });
+      apiMessages.push({
+        role: 'user',
+        content: buildUserContent(m.content === '(attachment)' ? '' : m.content, fullAtts),
+      });
     } else if (m.role === 'assistant' && messageSegments(m).some((s) => s.kind === 'tool')) {
       // Include a 1-line tool summary on prior assistant turns so inter-turn compaction
       // and the model know which tools/files were already created or run in earlier turns
@@ -1820,18 +1882,125 @@ async function sendMessage() {
       apiMessages.push({ role: m.role, content: m.content });
     }
   }
+  return apiMessages;
+}
+
+function ensureWaiterStatusPoll() {
+  if (state.waiterPollTimer) return;
+  state.waiterPollTimer = setInterval(() => {
+    if (!modelGate.hasWaiters()) {
+      clearInterval(state.waiterPollTimer);
+      state.waiterPollTimer = null;
+      return;
+    }
+    const hasActiveLocalLoad = Boolean(state.loadAbort && !state.loadAbort.signal.aborted);
+    if (!hasActiveLocalLoad) refreshLlamaStatus();
+  }, 500);
+}
+
+async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null }) {
+  let targetChatId = chatId || state.activeId;
+  if (!targetChatId) {
+    await newChat();
+    targetChatId = state.activeId;
+  }
+
+  const userMsg = composerUserMessage(text, atts);
+  let history;
+  if (state.activeId === targetChatId) {
+    state.messages.push(userMsg);
+    updateEmptyState();
+    vlist.updateItem(userMsg);
+    vlist.scrollToBottom();
+    history = state.messages.slice();
+  } else {
+    if (draftChat && draftChat.id === targetChatId) {
+      const saved = await api('/api/chats/ensure', {
+        method: 'POST',
+        body: JSON.stringify({ chat: draftChat }),
+      });
+      targetChatId = saved.id;
+      await refreshChats();
+      history = [...(saved.messages || []), userMsg];
+    } else {
+      try {
+        const chat = await api('/api/chats/' + targetChatId);
+        history = [...(chat.messages || []), userMsg];
+      } catch {
+        return;
+      }
+    }
+  }
+
+  const persistedChatId = await persistMessage(userMsg, targetChatId);
+  const turnChatId = persistedChatId || targetChatId;
+
+  const asst = {
+    id: uid(),
+    role: 'assistant',
+    content: '',
+    createdAt: Date.now(),
+    timings: null,
+    segments: [],
+  };
+  if (state.activeId === turnChatId) {
+    state.messages.push(asst);
+    vlist.updateItem(asst);
+    vlist.scrollToBottom();
+  }
+
+  // Snapshot conversation history before waiting so switching chats mid-load never mixes histories.
+  const apiMessages = buildApiMessages(history, {
+    currentUserMsgId: userMsg.id,
+    currentAtts: atts,
+    excludeId: asst.id,
+  });
 
   state.streaming = true;
+  state.waitingForModel = false;
   state.streamAsst = asst;
+  state.streamChatId = turnChatId;
   $('btn-stop').classList.remove('hidden');
-  setMetrics({ ttft_ms: null });
-  const tSend = performance.now();
   const ac = new AbortController();
   state.abort = ac;
 
+  let unsubGate = null;
+  let aborted = false;
+  let waitFailed = false;
+
   try {
+    if (!modelGate.ready) {
+      state.waitingForModel = true;
+      setModelWaitNote(asst, modelGate.waitingLabel());
+      updateVisibleMessage(asst);
+      if (state.messages.includes(asst)) vlist.scrollToBottom();
+      setMetrics({ phase: 'loading_model' });
+      unsubGate = modelGate.subscribe(() => {
+        if (!state.waitingForModel) return;
+        setModelWaitNote(asst, modelGate.waitingLabel());
+        updateVisibleMessage(asst);
+      });
+      ensureWaiterStatusPoll();
+      try {
+        await modelGate.waitUntilReady(ac.signal);
+      } catch (err) {
+        if (err.name !== 'AbortError') waitFailed = true;
+        throw err;
+      } finally {
+        state.waitingForModel = false;
+        if (unsubGate) {
+          unsubGate();
+          unsubGate = null;
+        }
+        dropModelWaitNote(asst);
+        updateVisibleMessage(asst);
+      }
+    }
+
+    setMetrics({ ttft_ms: null });
+    const tSend = performance.now();
     if (state.settings?.mcp_enabled) {
-      await streamAgent(apiMessages, asst, tSend, ac.signal);
+      await streamAgent(apiMessages, asst, tSend, ac.signal, thinkingLevel);
     } else {
       const res = await fetch('/api/v1/chat/completions', {
         method: 'POST',
@@ -1839,32 +2008,104 @@ async function sendMessage() {
         body: JSON.stringify({
           messages: apiMessages,
           stream: true,
-          thinking_level: state.thinkingLevel,
+          thinking_level: thinkingLevel,
           compaction_notice: true,
         }),
         signal: ac.signal,
       });
       await streamFromResponse(res, asst, tSend);
     }
-    await persistMessage(asst);
+    await persistMessage(asst, turnChatId);
     await refreshChats();
   } catch (e) {
+    dropModelWaitNote(asst);
     if (e.name !== 'AbortError') {
       appendText(asst, `\n\n[error] ${e.message}`);
-      vlist.updateItem(asst);
-      await persistMessage(asst);
+      updateVisibleMessage(asst);
+      await persistMessage(asst, turnChatId);
     } else {
-      await persistMessage(asst);
+      aborted = true;
+      const hasOutput = Boolean(asst.content) || (Array.isArray(asst.segments) && asst.segments.length > 0);
+      if (hasOutput) {
+        await persistMessage(asst, turnChatId);
+      } else if (state.activeId === turnChatId) {
+        const idx = state.messages.indexOf(asst);
+        if (idx >= 0) {
+          state.messages.splice(idx, 1);
+          vlist.setItems(state.messages, { stickToBottom: true });
+        }
+      }
     }
   } finally {
+    if (unsubGate) unsubGate();
+    state.waitingForModel = false;
     state.streaming = false;
     state.streamAsst = null;
+    state.streamChatId = null;
     state.abort = null;
     endThinking(asst);
-    vlist.updateItem(asst);
+    updateVisibleMessage(asst);
     $('btn-stop').classList.add('hidden');
     updatePerfHud();
+    if (!aborted && !waitFailed && state.queuedSends.length && canSendNow()) {
+      const next = state.queuedSends.shift();
+      renderQueuedPreview();
+      executeTurn(next);
+    }
   }
+}
+
+async function sendMessage() {
+  if (!canSendNow()) return;
+  const text = $('input').value.trim();
+  if (!text && !state.attachments.length) return;
+  if (!state.activeId) await newChat();
+
+  if (state.streaming) {
+    if (!state.waitingForModel && state.settings?.mcp_enabled && state.streamAsst) {
+      const atts = state.attachments.slice();
+      state.attachments = [];
+      renderAttachPreview();
+      $('input').value = '';
+      try {
+        await bargeIn(text, atts);
+      } catch (e) {
+        appendText(state.streamAsst, `\n\n[agent error] ${e.message}`);
+        updateVisibleMessage(state.streamAsst);
+      }
+      return;
+    }
+    if (state.waitingForModel) {
+      const atts = state.attachments.slice();
+      state.attachments = [];
+      renderAttachPreview();
+      $('input').value = '';
+      state.queuedSends.push({
+        id: uid(),
+        chatId: state.activeId,
+        text,
+        atts,
+        thinkingLevel: state.thinkingLevel,
+        draftChat: (state.draftChat && state.draftChat.id === state.activeId)
+          ? { ...state.draftChat, _draft: undefined }
+          : null,
+      });
+      renderQueuedPreview();
+    }
+    return;
+  }
+
+  const atts = state.attachments.slice();
+  state.attachments = [];
+  renderAttachPreview();
+  $('input').value = '';
+
+  await executeTurn({
+    chatId: state.activeId,
+    text,
+    atts,
+    thinkingLevel: state.thinkingLevel,
+  });
 }
 
 
@@ -2231,18 +2472,17 @@ async function refreshLlamaStatus() {
     const st = await api('/api/llama/status');
     state.vision = Boolean(st.vision);
     const name = st.modelPath ? st.modelPath.split(/[/\\]/).pop() : 'none';
-    const ready = Boolean(st.probe?.ok && st.ready !== false && (st.phase === 'ready' || st.probe?.ok));
-    // Don't fight an in-flight picker load
-    if (!state.loadAbort || state.loadAbort.signal.aborted || state.modelReady) {
-      if (st.probe?.ok && (st.phase === 'ready' || !st.starting)) {
-        state.modelReady = true;
-        setSendEnabled(true);
-      }
-    }
+    const hasActiveLocalLoad = Boolean(state.loadAbort && !state.loadAbort.signal.aborted);
+    const wasLoading = modelGate.loading;
+    modelGate.syncFromStatus(st, { hasActiveLocalLoad });
+    syncModelGateState();
     $('model-status').textContent = st.probe?.ok
       ? `Model: ${name} · :${st.port}${st.adopted ? ' (adopted)' : ''}${st.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}${st.vision ? ' · vision' : ''}${st.phase && st.phase !== 'ready' ? ' · ' + st.phase : ''}`
-      : 'Model: not running';
-    if (st.probe?.ok && (st.phase === 'ready' || !st.starting)) {
+      : (state.modelLoading ? `Model: loading ${name}` : 'Model: not running');
+    if (st.probe?.ok && (st.phase === 'ready' || !st.starting) && (!hasActiveLocalLoad || state.modelReady)) {
+      if (wasLoading && !hasActiveLocalLoad) {
+        setLoadUi({ phase: 'ready', percent: 100, message: '', error: '' });
+      }
       setModelStatusDot('ready', 'Model status: ready');
       updateModelQuantTag(st.modelPath || $('model-select')?.value);
       const errEl = $('model-load-error');
@@ -2260,8 +2500,19 @@ async function refreshLlamaStatus() {
         inklingKernel: st.inklingKernel,
         runtime: st.runtime,
       });
-    } else if (!state.modelReady && !(state.loadAbort && !state.loadAbort.signal.aborted)) {
-      setModelStatusDot('idle', 'Model status: idle');
+    } else if (!hasActiveLocalLoad && state.modelLoading) {
+      setLoadUi({
+        phase: modelGate.phase,
+        percent: modelGate.percent,
+        message: modelGate.message,
+        error: '',
+      });
+    } else if (!state.modelReady && !hasActiveLocalLoad) {
+      if (modelGate.phase === 'error') {
+        setModelStatusDot('error', 'Model status: error' + (modelGate.error ? ' — ' + modelGate.error : ''));
+      } else {
+        setModelStatusDot('idle', 'Model status: idle');
+      }
       updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle', inklingKernel: st.inklingKernel, runtime: st.runtime });
     }
   } catch {
@@ -2273,10 +2524,33 @@ async function refreshLlamaStatus() {
   }
 }
 
+function canSendNow() {
+  return modelGate.canSend();
+}
+
 function setSendEnabled(on) {
   const btn = $('btn-send');
   btn.disabled = !on;
   btn.classList.toggle('disabled', !on);
+}
+
+function syncSendEnabled() {
+  const on = canSendNow();
+  setSendEnabled(on);
+  const btn = $('btn-send');
+  if (btn) {
+    const waiting = !modelGate.ready && modelGate.loading;
+    const label = waiting ? 'Send (will run once model finishes loading)' : 'Send';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+}
+
+function syncModelGateState() {
+  state.modelReady = modelGate.ready;
+  state.modelLoading = modelGate.loading;
+  state.loadToken = modelGate.loadToken;
+  syncSendEnabled();
 }
 
 /** Thinking level control under the composer: low 512 / medium 1024 / high 2048 / ultra unlimited. */
@@ -2428,21 +2702,22 @@ function setLoadUi({ phase, percent, message, error }) {
 
 async function selectModelAuto(modelPath, { reason } = {}) {
   const mod = state.models.find((m) => m.path === modelPath);
-  const myToken = ++state.loadToken;
+  const myToken = modelGate.beginLoad({ message: reason || 'Selecting…' });
+  syncModelGateState();
+  setLoadUi({ phase: 'queued', percent: 0, message: reason || 'Selecting…', error: '' });
+  $('model-status').textContent = 'Loading model…';
 
   // Cancel prior client stream + tell server to bump gen
   try { state.loadAbort?.abort(); } catch { /* */ }
-  try {
-    await fetch('/api/llama/cancel', { method: 'POST' });
-  } catch { /* */ }
-
-  state.modelReady = false;
-  setSendEnabled(false);
-  setLoadUi({ phase: 'queued', percent: 0, message: reason || 'Selecting…', error: '' });
-  $('model-status').textContent = 'Loading ascii art…';
-
   const ac = new AbortController();
   state.loadAbort = ac;
+
+  try {
+    await fetch('/api/llama/cancel', { method: 'POST', signal: ac.signal });
+  } catch (e) {
+    if (e.name === 'AbortError' || myToken !== modelGate.loadToken) return;
+  }
+  if (myToken !== modelGate.loadToken) return;
 
   try {
     const res = await fetch('/api/llama/select', {
@@ -2457,7 +2732,7 @@ async function selectModelAuto(modelPath, { reason } = {}) {
     let buffer = '';
     let lastGen = null;
     while (true) {
-      if (myToken !== state.loadToken) return; // superseded
+      if (myToken !== modelGate.loadToken) return; // superseded
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -2468,20 +2743,26 @@ async function selectModelAuto(modelPath, { reason } = {}) {
         if (!trimmed.startsWith('data:')) continue;
         let ev;
         try { ev = JSON.parse(trimmed.slice(5).trim()); } catch { continue; }
-        if (myToken !== state.loadToken) return;
+        if (myToken !== modelGate.loadToken) return;
         if (ev.loadGen != null) {
           if (lastGen != null && ev.loadGen < lastGen) continue; // stale
           lastGen = ev.loadGen;
         }
+        const errText = ev.error || (ev.phase === 'error' ? ev.message : '');
         setLoadUi({
           phase: ev.phase,
           percent: ev.percent,
           message: ev.message,
-          error: ev.error || (ev.phase === 'error' ? ev.message : ''),
+          error: errText,
         });
+        modelGate.onPhase(myToken, {
+          phase: ev.phase,
+          percent: ev.percent,
+          message: ev.message,
+          error: errText,
+        });
+        syncModelGateState();
         if (ev.phase === 'ready') {
-          state.modelReady = true;
-          setSendEnabled(true);
           const name = (ev.modelPath || modelPath || '').split(/[/\\]/).pop();
           $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}${ev.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}`;
           updateModelQuantTag(ev.modelPath || modelPath);
@@ -2502,21 +2783,22 @@ async function selectModelAuto(modelPath, { reason } = {}) {
           });
         }
         if (ev.phase === 'error') {
-          state.modelReady = false;
-          setSendEnabled(false);
           $('model-status').textContent = 'Load failed';
         }
       }
     }
   } catch (e) {
     if (e.name === 'AbortError') return;
-    if (myToken !== state.loadToken) return;
-    state.modelReady = false;
-    setSendEnabled(false);
+    if (myToken !== modelGate.loadToken) return;
+    modelGate.onPhase(myToken, { phase: 'error', error: e.message, message: e.message });
+    syncModelGateState();
     setLoadUi({ phase: 'error', error: e.message, message: e.message });
     $('model-status').textContent = 'Load failed';
   } finally {
-    if (myToken === state.loadToken) await refreshLlamaStatus();
+    if (myToken === modelGate.loadToken) {
+      if (state.loadAbort === ac) state.loadAbort = null;
+      await refreshLlamaStatus();
+    }
   }
 }
 
@@ -2559,7 +2841,14 @@ function wire() {
     updateModelQuantTag(path);
     if (path) selectModelAuto(path, { reason: 'picker' });
   };
-  $('btn-stop').onclick = () => state.abort?.abort();
+  $('btn-stop').onclick = () => {
+    if (state.queuedSends.length) {
+      const chatId = state.streamChatId || state.activeId;
+      state.queuedSends = state.queuedSends.filter((q) => q.chatId && q.chatId !== chatId);
+      renderQueuedPreview();
+    }
+    state.abort?.abort();
+  };
   $('think-levels')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-level]');
     if (!btn) return;
@@ -2712,7 +3001,7 @@ async function boot() {
   state.settings = await api('/api/settings');
   initThinkingLevel();
   await loadModels();
-  setSendEnabled(false);
+  syncSendEnabled();
   setLoadUi({ phase: 'idle', percent: 0, message: '', error: '' });
   const sessionPick = getSessionModelPick();
   let toLoad = null;
