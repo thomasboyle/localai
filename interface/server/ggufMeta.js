@@ -40,210 +40,361 @@ const GGML_TYPE_SIZES = {
 
 const GGUF_FIXED_SIZES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
+const META_CACHE_MAX = 64;
+const metaCache = new Map(); // resolvedPath -> { size, mtimeMs, withLayout, tensorTableOffset, meta }
+const RE_BLK_EXPS = /^blk\.(\d+)\.ffn_.*_exps\./;
+
+function clearCache() {
+  metaCache.clear();
+}
+
+function readU64LE(buf, off) {
+  return buf.readUInt32LE(off) + buf.readUInt32LE(off + 4) * 4294967296;
+}
+
+function parseTensorLayout(fd, fileSize, maxBytes, startOffset, nTensors, loopStart, loopEnd, existingBuf = null, existingLen = 0) {
+  const coreStart = loopStart != null ? loopStart : 6;
+  const coreEnd = loopEnd != null ? loopEnd : 15;
+  let buf;
+  let n;
+  let o;
+  let baseFileOffset;
+  let readCap;
+
+  if (existingBuf) {
+    buf = existingBuf;
+    n = existingLen;
+    o = startOffset;
+    baseFileOffset = 0;
+    readCap = Math.min(maxBytes, fileSize);
+  } else {
+    baseFileOffset = startOffset;
+    readCap = Math.max(0, Math.min(maxBytes, fileSize) - baseFileOffset);
+    const initCap = Math.min(Math.max(64 * 1024, nTensors * 96), readCap);
+    buf = Buffer.allocUnsafe(initCap);
+    n = 0;
+    o = 0;
+  }
+
+  function ensure(extra) {
+    const req = o + extra;
+    if (req <= n) return;
+    if (req > readCap) throw new Error('GGUF header truncated (increase read window)');
+    if (req > buf.length) {
+      let nextCap = buf.length || 64 * 1024;
+      while (nextCap < req) nextCap = Math.min(readCap, nextCap * 2);
+      const nextBuf = Buffer.allocUnsafe(nextCap);
+      if (n > 0) buf.copy(nextBuf, 0, 0, n);
+      buf = nextBuf;
+    }
+    while (n < req) {
+      const r = fs.readSync(fd, buf, n, buf.length - n, baseFileOffset + n);
+      if (r <= 0) break;
+      n += r;
+    }
+    if (n < req) throw new Error('GGUF header truncated (increase read window)');
+  }
+
+  let nonMoeGpuBytes = 0;
+  let cpuBaseBytes = 0;
+  let coreMoeBytes = 0;
+  const coreLayerBytes = {};
+  for (let i = 0; i < nTensors; i++) {
+    if (o + 8 > n) ensure(8);
+    const nameLen = readU64LE(buf, o); o += 8;
+    if (o + nameLen + 4 > n) ensure(nameLen + 4);
+    const tname = buf.toString('utf8', o, o + nameLen);
+    o += nameLen;
+    const ndims = buf.readUInt32LE(o); o += 4;
+    const tailBytes = ndims * 8 + 12;
+    if (o + tailBytes > n) ensure(tailBytes);
+    let ne = 1;
+    for (let d = 0; d < ndims; d++) {
+      ne *= readU64LE(buf, o); o += 8;
+    }
+    const ttype = buf.readUInt32LE(o); o += 4;
+    o += 8; // tensor data offset
+    const entry = GGML_TYPE_SIZES[ttype];
+    const blkSz = entry ? entry[0] : 1;
+    const blkBytes = entry ? entry[1] : 2;
+    const tbytes = Math.ceil(ne / blkSz) * blkBytes;
+
+    if (tname.startsWith('token_embd.')) {
+      cpuBaseBytes += tbytes;
+    } else if (tname.includes('_exps.')) {
+      const m = RE_BLK_EXPS.exec(tname);
+      if (m) {
+        const layer = Number(m[1]);
+        if (layer >= coreStart && layer < coreEnd) {
+          coreMoeBytes += tbytes;
+          coreLayerBytes[layer] = (coreLayerBytes[layer] || 0) + tbytes;
+        } else {
+          cpuBaseBytes += tbytes;
+        }
+      } else {
+        nonMoeGpuBytes += tbytes;
+      }
+    } else {
+      nonMoeGpuBytes += tbytes;
+    }
+  }
+  const coreLayerCount = Math.max(1, Object.keys(coreLayerBytes).length || (coreEnd - coreStart));
+  return {
+    coreStart,
+    coreEnd,
+    coreLayers: coreLayerCount,
+    nonMoeGpuMib: Math.round((nonMoeGpuBytes / (1024 * 1024)) * 10) / 10,
+    totalCoreMoeMib: Math.round((coreMoeBytes / (1024 * 1024)) * 10) / 10,
+    coreMoeLayerMib: Math.round((coreMoeBytes / coreLayerCount / (1024 * 1024)) * 10) / 10,
+    cpuBaseMib: Math.round((cpuBaseBytes / (1024 * 1024)) * 10) / 10,
+  };
+}
+
 /**
  * Lightweight GGUF KV reader (header only). Used for layer/expert counts in the UI
  * and for auto GPU offload decisions — does not load tensors.
+ * Reads incrementally from the file header instead of allocating 64 MiB upfront,
+ * and caches parsed results keyed by (path, size, mtimeMs).
  * When `includeTensorLayout` is true, also walks the tensor table for exact region MiB.
  */
-function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayout = false } = {}) {
-  const st = fs.statSync(filePath);
+function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayout = false, stat = null } = {}) {
+  const st = stat || fs.statSync(filePath);
+  const cacheKey = path.resolve(filePath);
+  const cached = metaCache.get(cacheKey);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+    if (!includeTensorLayout || cached.withLayout) {
+      return cached.meta;
+    }
+    // Fast-path upgrade: seek directly to the cached tensor table offset without
+    // re-reading or re-skipping the multi-MiB tokenizer KV section.
+    if (cached.tensorTableOffset != null) {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const inklingLayout = parseTensorLayout(
+          fd,
+          st.size,
+          maxBytes,
+          cached.tensorTableOffset,
+          cached.meta.nTensors,
+          cached.meta.loopStart,
+          cached.meta.loopEnd
+        );
+        const upgraded = { ...cached.meta, inklingLayout };
+        cached.meta = upgraded;
+        cached.withLayout = true;
+        return upgraded;
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+
+  const readCap = Math.min(maxBytes, st.size);
   const fd = fs.openSync(filePath, 'r');
-  const buf = Buffer.alloc(Math.min(maxBytes, st.size));
+  let buf = Buffer.allocUnsafe(Math.min(256 * 1024, readCap));
   let n = 0;
+
+  function ensure(extra) {
+    const req = o + extra;
+    if (req <= n) return;
+    if (req > readCap) throw new Error('GGUF header truncated (increase read window)');
+    if (req > buf.length) {
+      let nextCap = buf.length || 256 * 1024;
+      while (nextCap < req) nextCap = Math.min(readCap, nextCap * 2);
+      const nextBuf = Buffer.allocUnsafe(nextCap);
+      if (n > 0) buf.copy(nextBuf, 0, 0, n);
+      buf = nextBuf;
+    }
+    while (n < req) {
+      const r = fs.readSync(fd, buf, n, buf.length - n, n);
+      if (r <= 0) break;
+      n += r;
+    }
+    if (n < req) throw new Error('GGUF header truncated (increase read window)');
+  }
+
+  let o = 0;
   try {
-    n = fs.readSync(fd, buf, 0, buf.length, 0);
+    ensure(24);
+    if (buf.toString('utf8', 0, 4) !== 'GGUF') {
+      throw new Error('not a GGUF file');
+    }
+    o = 4;
+    const version = buf.readUInt32LE(o); o += 4;
+    const nTensors = readU64LE(buf, o); o += 8;
+    const nKV = readU64LE(buf, o); o += 8;
+
+    function readStr() {
+      if (o + 8 > n) ensure(8);
+      const len = readU64LE(buf, o); o += 8;
+      if (o + len > n) ensure(len);
+      const s = buf.toString('utf8', o, o + len);
+      o += len;
+      return s;
+    }
+    function skipStrArray(al) {
+      // Pre-size read window once for large tokenizer arrays instead of multiple grow+copy cycles.
+      if (al > 1024) {
+        const est = Math.min(readCap - o, al * 16);
+        if (o + est > n) ensure(est);
+      }
+      for (let i = 0; i < al; i++) {
+        if (o + 8 > n) ensure(8);
+        const lo = (buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24)) >>> 0;
+        const hi = buf[o + 4] | buf[o + 5] | buf[o + 6] | buf[o + 7];
+        o += 8 + (hi === 0 ? lo : lo + buf.readUInt32LE(o + 4) * 4294967296);
+      }
+      if (o > n) ensure(0);
+    }
+    function skipVal(t) {
+      const fixed = GGUF_FIXED_SIZES[t];
+      if (fixed) {
+        if (o + fixed > n) ensure(fixed);
+        o += fixed;
+        return;
+      }
+      if (t === 8) {
+        if (o + 8 > n) ensure(8);
+        const len = readU64LE(buf, o); o += 8;
+        if (o + len > n) ensure(len);
+        o += len;
+        return;
+      }
+      if (t === 9) {
+        if (o + 12 > n) ensure(12);
+        const at = buf.readUInt32LE(o); o += 4;
+        const al = readU64LE(buf, o); o += 8;
+        const afixed = GGUF_FIXED_SIZES[at];
+        if (afixed) {
+          const bytes = al * afixed;
+          if (o + bytes > n) ensure(bytes);
+          o += bytes;
+          return;
+        }
+        if (at === 8) {
+          skipStrArray(al);
+          return;
+        }
+        for (let i = 0; i < al; i++) skipVal(at);
+        return;
+      }
+      throw new Error('unsupported GGUF type ' + t);
+    }
+    function readVal(t) {
+      switch (t) {
+        case 0: if (o + 1 > n) ensure(1); { const v = buf.readUInt8(o); o += 1; return v; }
+        case 1: if (o + 1 > n) ensure(1); { const v = buf.readInt8(o); o += 1; return v; }
+        case 2: if (o + 2 > n) ensure(2); { const v = buf.readUInt16LE(o); o += 2; return v; }
+        case 3: if (o + 2 > n) ensure(2); { const v = buf.readInt16LE(o); o += 2; return v; }
+        case 4: if (o + 4 > n) ensure(4); { const v = buf.readUInt32LE(o); o += 4; return v; }
+        case 5: if (o + 4 > n) ensure(4); { const v = buf.readInt32LE(o); o += 4; return v; }
+        case 6: if (o + 4 > n) ensure(4); { const v = buf.readFloatLE(o); o += 4; return v; }
+        case 7: if (o + 1 > n) ensure(1); { const v = buf.readUInt8(o); o += 1; return !!v; }
+        case 8: return readStr();
+        case 9: {
+          if (o + 12 > n) ensure(12);
+          const at = buf.readUInt32LE(o); o += 4;
+          const al = readU64LE(buf, o); o += 8;
+          if (al > 256) {
+            const afixed = GGUF_FIXED_SIZES[at];
+            if (afixed) {
+              const bytes = al * afixed;
+              if (o + bytes > n) ensure(bytes);
+              o += bytes;
+              return null;
+            }
+            if (at === 8) {
+              skipStrArray(al);
+              return null;
+            }
+            for (let i = 0; i < al; i++) skipVal(at);
+            return null;
+          }
+          const arr = new Array(al);
+          for (let i = 0; i < al; i++) arr[i] = readVal(at);
+          return arr;
+        }
+        case 10: if (o + 8 > n) ensure(8); { const v = readU64LE(buf, o); o += 8; return v; }
+        case 11: if (o + 8 > n) ensure(8); { const v = buf.readBigInt64LE(o); o += 8; return Number(v); }
+        case 12: if (o + 8 > n) ensure(8); { const v = buf.readDoubleLE(o); o += 8; return v; }
+        default: throw new Error('unsupported GGUF type ' + t);
+      }
+    }
+
+    const kv = {};
+    for (let i = 0; i < nKV; i++) {
+      const key = readStr();
+      if (o + 4 > n) ensure(4);
+      const t = buf.readUInt32LE(o); o += 4;
+      if (key.startsWith('tokenizer.')) {
+        skipVal(t);
+      } else {
+        kv[key] = readVal(t);
+      }
+    }
+    const tensorTableOffset = o;
+
+    const arch = kv['general.architecture'] || '';
+    const p = arch ? arch + '.' : '';
+    const blockCount = num(kv[p + 'block_count'] ?? kv['block_count']);
+    const expertCount = num(kv[p + 'expert_count'] ?? kv['expert_count']);
+    const expertUsed = num(kv[p + 'expert_used_count'] ?? kv['expert_used_count']);
+    const emb = num(kv[p + 'embedding_length']);
+    const ffn = num(kv[p + 'feed_forward_length']);
+    const expertFfn = num(kv[p + 'expert_feed_forward_length']);
+    const sharedExpertFfn = num(kv[p + 'expert_shared_feed_forward_length']);
+    const nHead = num(kv[p + 'attention.head_count']);
+    const nHeadKv = kv[p + 'attention.head_count_kv'];
+    const ctxLen = num(kv[p + 'context_length']);
+    const loopStart = num(kv[p + 'loop_start']);
+    const loopEnd = num(kv[p + 'loop_end']);
+    const loopCount = num(kv[p + 'loop_count']);
+    const isMoE = Boolean(expertCount && expertCount > 0);
+
+    let inklingLayout = null;
+    if (includeTensorLayout) {
+      inklingLayout = parseTensorLayout(fd, st.size, maxBytes, tensorTableOffset, nTensors, loopStart, loopEnd, buf, n);
+    }
+
+    const result = {
+      version,
+      nTensors,
+      architecture: arch,
+      name: kv['general.name'] || path.basename(filePath),
+      sizeLabel: kv['general.size_label'] || null,
+      blockCount,
+      layers: blockCount,
+      expertCount: expertCount || 0,
+      expertUsed: expertUsed || 0,
+      embeddingLength: emb,
+      feedForwardLength: ffn,
+      expertFeedForwardLength: expertFfn,
+      expertSharedFeedForwardLength: sharedExpertFfn,
+      headCount: nHead,
+      headCountKv: nHeadKv,
+      contextLength: ctxLen,
+      loopStart,
+      loopEnd,
+      loopCount,
+      isMoE,
+      parameterCount: num(kv['general.parameter_count']),
+      inklingLayout,
+    };
+
+    if (metaCache.size >= META_CACHE_MAX) {
+      metaCache.delete(metaCache.keys().next().value);
+    }
+    metaCache.set(cacheKey, {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      withLayout: includeTensorLayout,
+      tensorTableOffset,
+      meta: result,
+    });
+    return result;
   } finally {
     fs.closeSync(fd);
   }
-  if (n < 24 || buf.toString('utf8', 0, 4) !== 'GGUF') {
-    throw new Error('not a GGUF file');
-  }
-  let o = 4;
-  const version = buf.readUInt32LE(o); o += 4;
-  const nTensors = Number(buf.readBigUInt64LE(o)); o += 8;
-  const nKV = Number(buf.readBigUInt64LE(o)); o += 8;
-
-  function need(extra) {
-    if (o + extra > n) throw new Error('GGUF header truncated (increase read window)');
-  }
-  function readStr() {
-    need(8);
-    const len = Number(buf.readBigUInt64LE(o)); o += 8;
-    need(len);
-    const s = buf.toString('utf8', o, o + len);
-    o += len;
-    return s;
-  }
-  function skipVal(t) {
-    if (GGUF_FIXED_SIZES[t]) {
-      const sz = GGUF_FIXED_SIZES[t];
-      need(sz);
-      o += sz;
-      return;
-    }
-    if (t === 8) {
-      need(8);
-      const len = Number(buf.readBigUInt64LE(o)); o += 8;
-      need(len);
-      o += len;
-      return;
-    }
-    if (t === 9) {
-      need(12);
-      const at = buf.readUInt32LE(o); o += 4;
-      const al = Number(buf.readBigUInt64LE(o)); o += 8;
-      if (GGUF_FIXED_SIZES[at]) {
-        const bytes = al * GGUF_FIXED_SIZES[at];
-        need(bytes);
-        o += bytes;
-        return;
-      }
-      for (let i = 0; i < al; i++) skipVal(at);
-      return;
-    }
-    throw new Error('unsupported GGUF type ' + t);
-  }
-  function readVal(t) {
-    switch (t) {
-      case 0: need(1); { const v = buf.readUInt8(o); o += 1; return v; }
-      case 1: need(1); { const v = buf.readInt8(o); o += 1; return v; }
-      case 2: need(2); { const v = buf.readUInt16LE(o); o += 2; return v; }
-      case 3: need(2); { const v = buf.readInt16LE(o); o += 2; return v; }
-      case 4: need(4); { const v = buf.readUInt32LE(o); o += 4; return v; }
-      case 5: need(4); { const v = buf.readInt32LE(o); o += 4; return v; }
-      case 6: need(4); { const v = buf.readFloatLE(o); o += 4; return v; }
-      case 7: need(1); { const v = buf.readUInt8(o); o += 1; return !!v; }
-      case 8: return readStr();
-      case 9: {
-        need(12);
-        const at = buf.readUInt32LE(o); o += 4;
-        const al = Number(buf.readBigUInt64LE(o)); o += 8;
-        if (al > 256) {
-          if (GGUF_FIXED_SIZES[at]) {
-            const bytes = al * GGUF_FIXED_SIZES[at];
-            need(bytes);
-            o += bytes;
-            return null;
-          }
-          for (let i = 0; i < al; i++) skipVal(at);
-          return null;
-        }
-        const arr = new Array(al);
-        for (let i = 0; i < al; i++) arr[i] = readVal(at);
-        return arr;
-      }
-      case 10: need(8); { const v = buf.readBigUInt64LE(o); o += 8; return Number(v); }
-      case 11: need(8); { const v = buf.readBigInt64LE(o); o += 8; return Number(v); }
-      case 12: need(8); { const v = buf.readDoubleLE(o); o += 8; return v; }
-      default: throw new Error('unsupported GGUF type ' + t);
-    }
-  }
-
-  const kv = {};
-  for (let i = 0; i < nKV; i++) {
-    const key = readStr();
-    need(4);
-    const t = buf.readUInt32LE(o); o += 4;
-    if (key.startsWith('tokenizer.')) {
-      skipVal(t);
-    } else {
-      kv[key] = readVal(t);
-    }
-  }
-
-  const arch = kv['general.architecture'] || '';
-  const p = arch ? arch + '.' : '';
-  const blockCount = num(kv[p + 'block_count'] ?? kv['block_count']);
-  const expertCount = num(kv[p + 'expert_count'] ?? kv['expert_count']);
-  const expertUsed = num(kv[p + 'expert_used_count'] ?? kv['expert_used_count']);
-  const emb = num(kv[p + 'embedding_length']);
-  const ffn = num(kv[p + 'feed_forward_length']);
-  const expertFfn = num(kv[p + 'expert_feed_forward_length']);
-  const sharedExpertFfn = num(kv[p + 'expert_shared_feed_forward_length']);
-  const nHead = num(kv[p + 'attention.head_count']);
-  const nHeadKv = kv[p + 'attention.head_count_kv'];
-  const ctxLen = num(kv[p + 'context_length']);
-  const loopStart = num(kv[p + 'loop_start']);
-  const loopEnd = num(kv[p + 'loop_end']);
-  const loopCount = num(kv[p + 'loop_count']);
-  const isMoE = Boolean(expertCount && expertCount > 0);
-
-  let inklingLayout = null;
-  if (includeTensorLayout) {
-    const coreStart = loopStart != null ? loopStart : 6;
-    const coreEnd = loopEnd != null ? loopEnd : 15;
-    let nonMoeGpuBytes = 0;
-    let cpuBaseBytes = 0;
-    let coreMoeBytes = 0;
-    const coreLayerBytes = {};
-    for (let i = 0; i < nTensors; i++) {
-      const tname = readStr();
-      need(4);
-      const ndims = buf.readUInt32LE(o); o += 4;
-      let ne = 1;
-      for (let d = 0; d < ndims; d++) {
-        need(8);
-        ne *= Number(buf.readBigUInt64LE(o)); o += 8;
-      }
-      need(12);
-      const ttype = buf.readUInt32LE(o); o += 4;
-      o += 8; // tensor data offset
-      const [blkSz, blkBytes] = GGML_TYPE_SIZES[ttype] || [1, 2];
-      const tbytes = Math.ceil(ne / blkSz) * blkBytes;
-
-      if (tname.startsWith('token_embd.')) {
-        cpuBaseBytes += tbytes;
-      } else {
-        const m = tname.match(/^blk\.(\d+)\.ffn_.*_exps\./);
-        if (m) {
-          const layer = Number(m[1]);
-          if (layer >= coreStart && layer < coreEnd) {
-            coreMoeBytes += tbytes;
-            coreLayerBytes[layer] = (coreLayerBytes[layer] || 0) + tbytes;
-          } else {
-            cpuBaseBytes += tbytes;
-          }
-        } else {
-          nonMoeGpuBytes += tbytes;
-        }
-      }
-    }
-    const coreLayerCount = Math.max(1, Object.keys(coreLayerBytes).length || (coreEnd - coreStart));
-    inklingLayout = {
-      coreStart,
-      coreEnd,
-      coreLayers: coreLayerCount,
-      nonMoeGpuMib: Math.round((nonMoeGpuBytes / (1024 * 1024)) * 10) / 10,
-      totalCoreMoeMib: Math.round((coreMoeBytes / (1024 * 1024)) * 10) / 10,
-      coreMoeLayerMib: Math.round((coreMoeBytes / coreLayerCount / (1024 * 1024)) * 10) / 10,
-      cpuBaseMib: Math.round((cpuBaseBytes / (1024 * 1024)) * 10) / 10,
-    };
-  }
-
-  return {
-    version,
-    nTensors,
-    architecture: arch,
-    name: kv['general.name'] || path.basename(filePath),
-    sizeLabel: kv['general.size_label'] || null,
-    blockCount,
-    layers: blockCount,
-    expertCount: expertCount || 0,
-    expertUsed: expertUsed || 0,
-    embeddingLength: emb,
-    feedForwardLength: ffn,
-    expertFeedForwardLength: expertFfn,
-    expertSharedFeedForwardLength: sharedExpertFfn,
-    headCount: nHead,
-    headCountKv: nHeadKv,
-    contextLength: ctxLen,
-    loopStart,
-    loopEnd,
-    loopCount,
-    isMoE,
-    parameterCount: num(kv['general.parameter_count']),
-    inklingLayout,
-  };
 }
 
 function readInklingWeightLayout(filePath) {
@@ -357,11 +508,11 @@ function estimateMoeGpuFit(meta, fileSizeBytes, opts = {}) {
   };
 }
 
-function summarizeModel(filePath, fileSize, fileName) {
+function summarizeModel(filePath, fileSize, fileName, stat = null) {
   let meta = null;
   let error = null;
   try {
-    meta = readGgufMeta(filePath);
+    meta = readGgufMeta(filePath, 64 * 1024 * 1024, { stat });
   } catch (e) {
     error = String(e.message || e);
   }
@@ -376,4 +527,5 @@ module.exports = {
   estimateMoeGpuFit,
   summarizeModel,
   bytesPerWeightFromName,
+  clearCache,
 };

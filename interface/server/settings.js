@@ -38,29 +38,61 @@ const DEFAULTS = {
   mcp_always_allow: {},
 };
 
-function load() {
+let dirsEnsured = false;
+let cache = null; // { path, mtimeMs, size, data }
+
+function ensureDirsOnce() {
+  if (dirsEnsured) return;
   ensureDirs();
-  if (!fs.existsSync(SETTINGS_PATH)) {
-    save(DEFAULTS);
-    return { ...DEFAULTS };
-  }
+  dirsEnsured = true;
+}
+
+function load() {
   try {
+    const st = fs.statSync(SETTINGS_PATH);
+    if (cache && cache.path === SETTINGS_PATH && cache.mtimeMs === st.mtimeMs && cache.size === st.size) {
+      return { ...cache.data };
+    }
     const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
     const merged = { ...DEFAULTS, ...raw };
     delete merged.thinking;
-    return merged;
-  } catch {
+    cache = { path: SETTINGS_PATH, mtimeMs: st.mtimeMs, size: st.size, data: merged };
+    return { ...merged };
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      dirsEnsured = false;
+      ensureDirsOnce();
+      save(DEFAULTS);
+      return { ...DEFAULTS };
+    }
     return { ...DEFAULTS };
   }
 }
 
 function save(settings) {
-  ensureDirs();
+  ensureDirsOnce();
   const merged = { ...DEFAULTS, ...settings };
   // Thinking levels are server-owned; never persist the derived descriptor
   delete merged.thinking;
-  fs.writeFileSync(SETTINGS_PATH, JSON.stringify(merged, null, 2), 'utf8');
-  return merged;
+  const serialized = JSON.stringify(merged, null, 2);
+  try {
+    fs.writeFileSync(SETTINGS_PATH, serialized, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      dirsEnsured = false;
+      ensureDirsOnce();
+      fs.writeFileSync(SETTINGS_PATH, serialized, 'utf8');
+    } else {
+      throw e;
+    }
+  }
+  try {
+    const st = fs.statSync(SETTINGS_PATH);
+    cache = { path: SETTINGS_PATH, mtimeMs: st.mtimeMs, size: st.size, data: merged };
+  } catch {
+    cache = null;
+  }
+  return { ...merged };
 }
 
 module.exports = { DEFAULTS, THINKING, load, save };

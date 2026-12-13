@@ -12,6 +12,11 @@ const llama = require('../interface/server/llama');
 const ggufMeta = require('../interface/server/ggufMeta');
 const { DEFAULTS } = require('../interface/server/settings');
 const { AgentBridge } = require('../interface/server/agentBridge');
+const presence = require('../interface/server/presence');
+const Markdown = require('../interface/public/markdown');
+const { ThinkSplitter } = require('../interface/public/think-split');
+const { spawn } = require('node:child_process');
+const http = require('node:http');
 
 describe('reasoning', () => {
   it('maps thinking levels and mutates payload cleanly', () => {
@@ -353,5 +358,267 @@ describe('llama launch environment & args', () => {
     const cpuHealth = llama.evaluateRuntimeHealth(cpuRt, { isInkling: true, isInkling2Mini: true, gpuCoreCount: 9 });
     assert.equal(cpuHealth.cpuFallback, true);
     assert.match(cpuHealth.warning, /0 layers on CUDA/i);
+  });
+
+  it('parses llama-server port flags without false-matching -np and parses POSIX ps output', () => {
+    assert.equal(llama.parsePortFromCmd('llama-server -m foo.gguf --port 8081 -np 1'), 8081);
+    assert.equal(llama.parsePortFromCmd('llama-server -m foo.gguf --port=8082 -np 1'), 8082);
+    assert.equal(llama.parsePortFromCmd('llama-server -m foo.gguf -p 8083 -np 1'), 8083);
+    assert.equal(llama.parsePortFromCmd('llama-server -m foo.gguf -p=8084 -np 1'), 8084);
+    assert.equal(llama.parsePortFromCmd('llama-server -m foo.gguf -np 1 --jinja'), null);
+
+    const psOut = [
+      '  101 /Users/a b/Personal Development/LocalAI/llama.cpp/bin/llama-server -m foo.gguf --port 8081',
+      '  102 llama-server --port=8082',
+      '  103 grep llama-server',
+      '  104 node /tmp/llama-server.js --port 8081',
+      `  ${process.pid} llama-server --port 8081`,
+    ].join('\n');
+    const parsed = llama.parsePosixPsOutput(psOut);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].ProcessId, 101);
+    assert.equal(parsed[0].ExecutablePath, '/Users/a b/Personal Development/LocalAI/llama.cpp/bin/llama-server');
+    assert.equal(parsed[1].ProcessId, 102);
+  });
+
+  it('stopServedPort stops adopted server via listening port and cancels in-flight selectModel', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-unload-'));
+    const serverScript = path.join(tmp, 'fake-llama.js');
+    fs.writeFileSync(serverScript, `
+      const http = require('http');
+      const port = Number(process.argv[2]);
+      const srv = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (req.url === '/health') return res.end(JSON.stringify({ status: 'ok' }));
+        if (req.url === '/props') return res.end(JSON.stringify({ model_path: '/tmp/m.gguf' }));
+        res.end('{}');
+      });
+      srv.listen(port, '127.0.0.1', () => process.stdout.write('READY\\n'));
+    `, 'utf8');
+
+    const getFreePort = () => new Promise((resolve, reject) => {
+      const s = http.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+      s.on('error', reject);
+    });
+
+    const servedPort = await getFreePort();
+    const unrelatedPort = await getFreePort();
+    const spawnFake = (port) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [serverScript, String(port)], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child.once('error', reject);
+      child.stdout.on('data', (d) => {
+        if (String(d).includes('READY')) resolve(child);
+      });
+    });
+
+    const adoptedProc = await spawnFake(servedPort);
+    const unrelatedProc = await spawnFake(unrelatedPort);
+    const prevState = { ...llama.state };
+    try {
+      // Simulate an adopted server whose PID was NOT stored in state.child or state.adoptedPid.
+      llama.state.child = null;
+      llama.state.adopted = true;
+      llama.state.adoptedPid = null;
+      llama.state.port = servedPort;
+      llama.state.phase = 'ready';
+      const genBefore = llama.state.loadGen;
+
+      const res = await llama.stopServedPort(servedPort);
+      assert.ok(llama.state.loadGen > genBefore, 'stopServedPort should bump loadGen to cancel in-flight loads');
+      assert.ok(res.killed.includes(adoptedProc.pid), `expected ${adoptedProc.pid} in ${JSON.stringify(res.killed)}`);
+      assert.equal((await llama.probe(servedPort)).ok, false);
+      assert.equal((await llama.probe(unrelatedPort)).ok, true, 'must not kill unrelated server on another port');
+    } finally {
+      try { adoptedProc.kill('SIGKILL'); } catch { /* */ }
+      try { unrelatedProc.kill('SIGKILL'); } catch { /* */ }
+      Object.assign(llama.state, prevState);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('presence tab-close unload', () => {
+  afterEach(() => {
+    presence.reset();
+  });
+
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  it('honors unload_grace_ms=0 and only unloads after the last tab closes', async () => {
+    const unloaded = [];
+    presence.configure({
+      getSettings: () => ({ unload_on_tab_close: true, unload_grace_ms: 0, llama_port: 8081 }),
+      unloadServer: async (port) => { unloaded.push(port); return { port }; },
+    });
+    assert.equal(presence.snapshot().graceMs, 0);
+
+    presence.connect('tab-1', { end() {} });
+    presence.connect('tab-2', { end() {} });
+    presence.disconnect('tab-1', 'sse-close');
+    await wait(30);
+    assert.deepEqual(unloaded, [], 'must not unload while second tab is open');
+
+    presence.disconnect('tab-2', 'sse-close');
+    await wait(30);
+    assert.deepEqual(unloaded, [8081]);
+  });
+
+  it('handles beacon-leave before SSE connect and prevents late SSE/cancel-unload from blocking unload', async () => {
+    const unloaded = [];
+    presence.configure({
+      getSettings: () => ({ unload_on_tab_close: true, unload_grace_ms: 40, llama_port: 8081 }),
+      unloadServer: async (port) => { unloaded.push(port); return { port }; },
+    });
+
+    // Tab closes before its SSE stream even registers.
+    presence.disconnect('fast-tab', 'beacon-leave');
+    assert.equal(presence.snapshot().unloadScheduled, true);
+    // Late SSE stream and late cancel-unload from the already-closed tab are rejected/ignored.
+    assert.equal(presence.connect('fast-tab', { end() {} }), null);
+    presence.cancelUnload('api', { id: 'fast-tab' });
+    assert.equal(presence.clientCount(), 0);
+
+    await wait(80);
+    assert.deepEqual(unloaded, [8081]);
+  });
+
+  it('extends rather than permanently disarming unload on cancel-unload at zero clients, and ignores stale res close', async () => {
+    const unloaded = [];
+    presence.configure({
+      getSettings: () => ({ unload_on_tab_close: true, unload_grace_ms: 40, llama_port: 8081 }),
+      unloadServer: async (port) => { unloaded.push(port); return { port }; },
+    });
+
+    const res1 = { end() {} };
+    const res2 = { end() {} };
+    presence.connect('same-id', res1);
+    presence.connect('same-id', res2);
+    // Stale close from res1 must NOT disconnect active res2.
+    presence.disconnect('same-id', 'sse-close', res1);
+    assert.equal(presence.clientCount(), 1);
+
+    // Active res2 disconnects -> schedules unload.
+    presence.disconnect('same-id', 'sse-close', res2);
+    assert.equal(presence.snapshot().unloadScheduled, true);
+
+    // A booting tab calls cancel-unload but closes before SSE connects -> unload still fires.
+    presence.cancelUnload('api', { id: 'booting-tab' });
+    assert.equal(presence.snapshot().unloadScheduled, true);
+    await wait(80);
+    assert.deepEqual(unloaded, [8081]);
+  });
+});
+
+describe('streaming markdown & think-split equivalence', () => {
+  it('incremental streaming Markdown.render matches single-shot full render byte-for-byte', () => {
+    const makeNode = () => ({
+      className: '',
+      children: [],
+      innerHTML: '',
+      textContent: '',
+      appendChild(n) { this.children.push(n); return n; },
+      replaceChildren() { this.children.length = 0; },
+    });
+    const prevDoc = global.document;
+    global.document = { createElement: () => makeNode() };
+    try {
+      const sample = [
+        '# Title',
+        '',
+        'Intro **bold** and `code` with [link](https://example.com) and $\\alpha^2$.',
+        '',
+        '- item 1',
+        '- item 2',
+        '',
+        '- item 3 after blank line',
+        '',
+        '```js',
+        'const x = 42;',
+        'return x * 2;',
+        '```',
+        '',
+        '| A | B |',
+        '|---|---|',
+        '| 1 | `two` |',
+        '| 3 | *four* |',
+        '',
+        '> quote line 1',
+        '>',
+        '> quote line 2',
+        '',
+        'Setext Heading',
+        '==============',
+        '',
+        'Final paragraph.',
+      ].join('\n');
+
+      const streamed = makeNode();
+      for (let i = 1; i <= sample.length; i += 7) {
+        Markdown.render(streamed, sample.slice(0, i));
+      }
+      Markdown.render(streamed, sample);
+
+      const single = makeNode();
+      Markdown.render(single, sample);
+
+      assert.deepEqual(
+        streamed.children.map((c) => c.innerHTML),
+        single.children.map((c) => c.innerHTML)
+      );
+    } finally {
+      global.document = prevDoc;
+    }
+  });
+
+  it('ThinkSplitter produces identical output for 1-char and multi-char streaming including split tags and sticky heal', () => {
+    const src = '<think>plan step 1</think>answer with a < b and <|channel>thought more thought<channel|>done';
+    const run = (step) => {
+      const sp = new ThinkSplitter();
+      for (let i = 0; i < src.length; i += step) sp.pushContent(src.slice(i, i + step));
+      sp.flush();
+      return sp.totals();
+    };
+    const by1 = run(1);
+    const by4 = run(4);
+    const all = run(src.length);
+    assert.deepEqual(by1, all);
+    assert.deepEqual(by4, all);
+    assert.equal(all.reasoning, 'plan step 1 more thought');
+    assert.equal(all.content, 'answer with a < b and done');
+
+    // Sticky mid-word heal
+    const sp = new ThinkSplitter();
+    sp.pushReasoning('checking param');
+    sp.pushContent('eter value\n\nFinal answer');
+    sp.flush();
+    assert.equal(sp.totals().reasoning, 'checking parameter value\n\n');
+    assert.equal(sp.totals().content, 'Final answer');
+  });
+});
+
+describe('settings cache freshness', () => {
+  it('reloads when settings.json changes externally on disk', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-settings-'));
+    process.env.DATA_DIR = tmpDir;
+    delete require.cache[require.resolve('../interface/server/paths')];
+    delete require.cache[require.resolve('../interface/server/settings')];
+    const settingsStore = require('../interface/server/settings');
+    try {
+      settingsStore.save({ ...settingsStore.DEFAULTS, llama_port: 8081 });
+      assert.equal(settingsStore.load().llama_port, 8081);
+      const settingsPath = path.join(tmpDir, 'settings.json');
+      const next = JSON.stringify({ ...settingsStore.DEFAULTS, llama_port: 9099 }, null, 2);
+      fs.writeFileSync(settingsPath, next, 'utf8');
+      const future = new Date(Date.now() + 2000);
+      fs.utimesSync(settingsPath, future, future);
+      assert.equal(settingsStore.load().llama_port, 9099);
+    } finally {
+      delete process.env.DATA_DIR;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

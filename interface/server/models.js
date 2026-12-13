@@ -29,13 +29,13 @@ function walkGguf(dir, out = []) {
       if (ent.name === 'node_modules' || ent.name === '.git') continue;
       walkGguf(full, out);
     } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.gguf')) {
-      let size = 0;
+      let st;
       try {
-        size = fs.statSync(full).size;
+        st = fs.statSync(full);
       } catch {
         continue;
       }
-      out.push({ path: full, name: ent.name, size, dir: path.dirname(full) });
+      out.push({ path: full, name: ent.name, size: st.size, mtimeMs: st.mtimeMs, dir: path.dirname(full) });
     }
   }
   return out;
@@ -54,7 +54,7 @@ function pairMmproj(files, opts = {}) {
     // Prefer mmproj in same folder whose name shares a token with the model
     let paired = mmprojs.find((p) => p.dir === m.dir && p.name.toLowerCase().includes(base.slice(0, 12)));
     if (!paired) paired = mmprojs.find((p) => p.dir === m.dir);
-    const summary = summarizeModel(m.path, m.size, m.name);
+    const summary = summarizeModel(m.path, m.size, m.name, m.mtimeMs != null ? { size: m.size, mtimeMs: m.mtimeMs } : null);
     const meta = summary.meta;
     let fit = null;
     if (meta && meta.isMoE) {

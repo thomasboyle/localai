@@ -140,16 +140,60 @@ def file_info(path: Path | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # GGUF header & tensor layout analyzer
 # ---------------------------------------------------------------------------
-def _gguf_read_str(buf: bytes, off: int) -> tuple[str, int]:
-    (length,) = struct.unpack_from("<Q", buf, off)
+_UNPACK_U64 = struct.Struct("<Q").unpack_from
+_UNPACK_U32 = struct.Struct("<I").unpack_from
+_UNPACK_U32_U64 = struct.Struct("<IQ").unpack_from
+_GGUF_FIXED_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_RE_EXPS_LAYER = re.compile(r"blk\.(\d+)\.ffn_.*_exps\.")
+
+
+class _GgufBuf:
+    """Incrementally reads GGUF header bytes on demand instead of reading 96 MiB upfront."""
+
+    __slots__ = ("_f", "_cap", "buf")
+
+    def __init__(self, f, cap: int, initial: int = 256 * 1024) -> None:
+        self._f = f
+        self._cap = cap
+        self.buf = bytearray(f.read(min(cap, initial)))
+
+    def ensure(self, end: int) -> None:
+        cur = len(self.buf)
+        if end <= cur:
+            return
+        if end > self._cap:
+            raise ValueError("truncated gguf header")
+        target = cur or 256 * 1024
+        while target < end:
+            target = min(self._cap, target * 2)
+        chunk = self._f.read(target - cur)
+        if chunk:
+            self.buf.extend(chunk)
+        if len(self.buf) < end:
+            raise ValueError("truncated gguf header")
+
+
+def _gguf_read_str(buf: bytes | bytearray, off: int, reader: _GgufBuf | None = None) -> tuple[str, int]:
+    if reader is not None:
+        reader.ensure(off + 8)
+        buf = reader.buf
+    (length,) = _UNPACK_U64(buf, off)
     off += 8
     end = off + length
-    if end > len(buf):
+    if reader is not None:
+        reader.ensure(end)
+        buf = reader.buf
+    elif end > len(buf):
         raise ValueError("truncated gguf string")
-    return buf[off:end].decode("utf-8", errors="replace"), end
+    return bytes(buf[off:end]).decode("utf-8", errors="replace"), end
 
 
-def _gguf_read_val(buf: bytes, off: int, vtype: int) -> tuple[Any, int]:
+def _gguf_read_val(buf: bytes | bytearray, off: int, vtype: int, reader: _GgufBuf | None = None) -> tuple[Any, int]:
+    if reader is not None:
+        fixed = _GGUF_FIXED_SIZES.get(vtype)
+        if fixed is not None:
+            reader.ensure(off + fixed)
+            buf = reader.buf
     if vtype == 0:
         return buf[off], off + 1
     if vtype == 1:
@@ -159,7 +203,7 @@ def _gguf_read_val(buf: bytes, off: int, vtype: int) -> tuple[Any, int]:
     if vtype == 3:
         return struct.unpack_from("<h", buf, off)[0], off + 2
     if vtype == 4:
-        return struct.unpack_from("<I", buf, off)[0], off + 4
+        return _UNPACK_U32(buf, off)[0], off + 4
     if vtype == 5:
         return struct.unpack_from("<i", buf, off)[0], off + 4
     if vtype == 6:
@@ -167,28 +211,47 @@ def _gguf_read_val(buf: bytes, off: int, vtype: int) -> tuple[Any, int]:
     if vtype == 7:
         return bool(buf[off]), off + 1
     if vtype == 8:
-        return _gguf_read_str(buf, off)
+        return _gguf_read_str(buf, off, reader)
     if vtype == 9:
-        atype, alen = struct.unpack_from("<IQ", buf, off)
+        if reader is not None:
+            reader.ensure(off + 12)
+            buf = reader.buf
+        atype, alen = _UNPACK_U32_U64(buf, off)
         off += 12
         # Skip huge vocab arrays quickly without materializing Python lists of 150k strings
         if alen > 256:
-            fixed_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-            if atype in fixed_sizes:
-                off += alen * fixed_sizes[atype]
+            fixed_sz = _GGUF_FIXED_SIZES.get(atype)
+            if fixed_sz is not None:
+                off += alen * fixed_sz
+                if reader is not None:
+                    reader.ensure(off)
                 return f"<array len={alen} type={atype}>", off
             if atype == 8:
-                for _ in range(alen):
-                    (slen,) = struct.unpack_from("<Q", buf, off)
-                    off += 8 + slen
+                unpack_u64 = _UNPACK_U64
+                if reader is not None:
+                    ensure = reader.ensure
+                    buf_len = len(buf)
+                    for _ in range(alen):
+                        if off + 8 > buf_len:
+                            ensure(off + 8)
+                            buf = reader.buf
+                            buf_len = len(buf)
+                        (slen,) = unpack_u64(buf, off)
+                        off += 8 + slen
+                    if off > buf_len:
+                        ensure(off)
+                else:
+                    for _ in range(alen):
+                        (slen,) = unpack_u64(buf, off)
+                        off += 8 + slen
                 return f"<str_array len={alen}>", off
         arr = []
         for _ in range(alen):
-            val, off = _gguf_read_val(buf, off, atype)
+            val, off = _gguf_read_val(reader.buf if reader is not None else buf, off, atype, reader)
             arr.append(val)
         return arr, off
     if vtype == 10:
-        return struct.unpack_from("<Q", buf, off)[0], off + 8
+        return _UNPACK_U64(buf, off)[0], off + 8
     if vtype == 11:
         return struct.unpack_from("<q", buf, off)[0], off + 8
     if vtype == 12:
@@ -205,99 +268,105 @@ def inspect_gguf(model_path: Path) -> dict[str, Any]:
     read_cap = min(fsize, 96 * 1024 * 1024)
     try:
         with model_path.open("rb") as f:
-            buf = f.read(read_cap)
-        if len(buf) < 24 or buf[:4] != b"GGUF":
-            out["error"] = "not a GGUF file"
-            return out
-        version, n_tensors, n_kv = struct.unpack_from("<IQQ", buf, 4)
-        off = 24
-        kv: dict[str, Any] = {}
-        for _ in range(n_kv):
-            k, off = _gguf_read_str(buf, off)
-            (vtype,) = struct.unpack_from("<I", buf, off)
-            off += 4
-            v, off = _gguf_read_val(buf, off, vtype)
-            if not k.startswith("tokenizer."):
-                kv[k] = v
+            reader = _GgufBuf(f, read_cap)
+            if len(reader.buf) < 24 or reader.buf[:4] != b"GGUF":
+                out["error"] = "not a GGUF file"
+                return out
+            version, n_tensors, n_kv = struct.unpack_from("<IQQ", reader.buf, 4)
+            off = 24
+            kv: dict[str, Any] = {}
+            for _ in range(n_kv):
+                k, off = _gguf_read_str(reader.buf, off, reader)
+                reader.ensure(off + 4)
+                (vtype,) = _UNPACK_U32(reader.buf, off)
+                off += 4
+                v, off = _gguf_read_val(reader.buf, off, vtype, reader)
+                if not k.startswith("tokenizer."):
+                    kv[k] = v
 
-        arch = str(kv.get("general.architecture", ""))
-        p = f"{arch}." if arch else ""
-        meta = {
-            "version": version,
-            "n_tensors": n_tensors,
-            "architecture": arch,
-            "name": kv.get("general.name"),
-            "file_type": kv.get("general.file_type"),
-            "quantization_version": kv.get("general.quantization_version"),
-            "block_count": kv.get(p + "block_count"),
-            "embedding_length": kv.get(p + "embedding_length"),
-            "feed_forward_length": kv.get(p + "feed_forward_length"),
-            "expert_count": kv.get(p + "expert_count"),
-            "expert_used_count": kv.get(p + "expert_used_count"),
-            "expert_feed_forward_length": kv.get(p + "expert_feed_forward_length"),
-            "head_count": kv.get(p + "attention.head_count"),
-            "head_count_kv": kv.get(p + "attention.head_count_kv"),
-            "context_length": kv.get(p + "context_length"),
-            "loop_start": kv.get(p + "loop_start"),
-            "loop_end": kv.get(p + "loop_end"),
-            "loop_count": kv.get(p + "loop_count"),
-            "loop_gate_rank": kv.get(p + "loop_gate_rank"),
-        }
-        out["meta"] = meta
+            arch = str(kv.get("general.architecture", ""))
+            p = f"{arch}." if arch else ""
+            meta = {
+                "version": version,
+                "n_tensors": n_tensors,
+                "architecture": arch,
+                "name": kv.get("general.name"),
+                "file_type": kv.get("general.file_type"),
+                "quantization_version": kv.get("general.quantization_version"),
+                "block_count": kv.get(p + "block_count"),
+                "embedding_length": kv.get(p + "embedding_length"),
+                "feed_forward_length": kv.get(p + "feed_forward_length"),
+                "expert_count": kv.get(p + "expert_count"),
+                "expert_used_count": kv.get(p + "expert_used_count"),
+                "expert_feed_forward_length": kv.get(p + "expert_feed_forward_length"),
+                "head_count": kv.get(p + "attention.head_count"),
+                "head_count_kv": kv.get(p + "attention.head_count_kv"),
+                "context_length": kv.get(p + "context_length"),
+                "loop_start": kv.get(p + "loop_start"),
+                "loop_end": kv.get(p + "loop_end"),
+                "loop_count": kv.get(p + "loop_count"),
+                "loop_gate_rank": kv.get(p + "loop_gate_rank"),
+            }
+            out["meta"] = meta
 
-        # Parse tensor table to measure exact byte sizes by region and dtype
-        by_dtype: dict[str, int] = {}
-        by_region: dict[str, int] = {
-            "token_embd": 0,
-            "output_head": 0,
-            "loop_ctrl": 0,
-            "dense_non_exps": 0,
-            "moe_exps_prelude_0_5": 0,
-            "moe_exps_core_6_14": 0,
-            "moe_exps_epilogue_15_23": 0,
-            "moe_exps_other": 0,
-        }
-        loop_start = int(meta["loop_start"] if meta["loop_start"] is not None else 6)
-        loop_end = int(meta["loop_end"] if meta["loop_end"] is not None else 15)
-        loop_ctrl_types: set[str] = set()
-        exps_types: set[str] = set()
+            # Parse tensor table to measure exact byte sizes by region and dtype
+            by_dtype: dict[str, int] = {}
+            by_region: dict[str, int] = {
+                "token_embd": 0,
+                "output_head": 0,
+                "loop_ctrl": 0,
+                "dense_non_exps": 0,
+                "moe_exps_prelude_0_5": 0,
+                "moe_exps_core_6_14": 0,
+                "moe_exps_epilogue_15_23": 0,
+                "moe_exps_other": 0,
+            }
+            loop_start = int(meta["loop_start"] if meta["loop_start"] is not None else 6)
+            loop_end = int(meta["loop_end"] if meta["loop_end"] is not None else 15)
+            loop_ctrl_types: set[str] = set()
+            exps_types: set[str] = set()
 
-        for _ in range(n_tensors):
-            tname, off = _gguf_read_str(buf, off)
-            (ndims,) = struct.unpack_from("<I", buf, off)
-            off += 4
-            ne = 1
-            for _d in range(ndims):
-                (dim,) = struct.unpack_from("<Q", buf, off)
-                off += 8
-                ne *= dim
-            ttype, _toff = struct.unpack_from("<IQ", buf, off)
-            off += 12
+            for _ in range(n_tensors):
+                tname, off = _gguf_read_str(reader.buf, off, reader)
+                reader.ensure(off + 4)
+                (ndims,) = _UNPACK_U32(reader.buf, off)
+                off += 4
+                reader.ensure(off + ndims * 8 + 12)
+                buf = reader.buf
+                ne = 1
+                for _d in range(ndims):
+                    (dim,) = _UNPACK_U64(buf, off)
+                    off += 8
+                    ne *= dim
+                ttype, _toff = _UNPACK_U32_U64(buf, off)
+                off += 12
 
-            tlabel, blk_sz, blk_bytes = GGML_TYPES.get(ttype, (f"TYPE_{ttype}", 1, 2))
-            nbytes = ((ne + blk_sz - 1) // blk_sz) * blk_bytes
-            by_dtype[tlabel] = by_dtype.get(tlabel, 0) + nbytes
+                tlabel, blk_sz, blk_bytes = GGML_TYPES.get(ttype, (f"TYPE_{ttype}", 1, 2))
+                nbytes = ((ne + blk_sz - 1) // blk_sz) * blk_bytes
+                by_dtype[tlabel] = by_dtype.get(tlabel, 0) + nbytes
 
-            if tname.startswith("token_embd."):
-                by_region["token_embd"] += nbytes
-            elif tname.startswith("output.") or tname.startswith("output_norm.") or tname.startswith("output_res"):
-                by_region["output_head"] += nbytes
-            elif "_ctrl_" in tname or "loop_" in tname:
-                by_region["loop_ctrl"] += nbytes
-                loop_ctrl_types.add(tlabel)
-            elif re.search(r"blk\.(\d+)\.ffn_.*_exps\.", tname):
-                exps_types.add(tlabel)
-                layer = int(re.search(r"blk\.(\d+)\.", tname).group(1))
-                if layer < loop_start:
-                    by_region["moe_exps_prelude_0_5"] += nbytes
-                elif layer < loop_end:
-                    by_region["moe_exps_core_6_14"] += nbytes
-                elif layer < 24:
-                    by_region["moe_exps_epilogue_15_23"] += nbytes
+                if tname.startswith("token_embd."):
+                    by_region["token_embd"] += nbytes
+                elif tname.startswith("output.") or tname.startswith("output_norm.") or tname.startswith("output_res"):
+                    by_region["output_head"] += nbytes
+                elif "_ctrl_" in tname or "loop_" in tname:
+                    by_region["loop_ctrl"] += nbytes
+                    loop_ctrl_types.add(tlabel)
                 else:
-                    by_region["moe_exps_other"] += nbytes
-            else:
-                by_region["dense_non_exps"] += nbytes
+                    m_exp = _RE_EXPS_LAYER.search(tname) if "_exps." in tname else None
+                    if m_exp:
+                        exps_types.add(tlabel)
+                        layer = int(m_exp.group(1))
+                        if layer < loop_start:
+                            by_region["moe_exps_prelude_0_5"] += nbytes
+                        elif layer < loop_end:
+                            by_region["moe_exps_core_6_14"] += nbytes
+                        elif layer < 24:
+                            by_region["moe_exps_epilogue_15_23"] += nbytes
+                        else:
+                            by_region["moe_exps_other"] += nbytes
+                    else:
+                        by_region["dense_non_exps"] += nbytes
 
         out["bytes_by_dtype_mib"] = {
             k: round(v / (1024 * 1024), 2)
@@ -613,6 +682,22 @@ class TelemetrySampler:
 # ---------------------------------------------------------------------------
 # llama-server log parsing
 # ---------------------------------------------------------------------------
+_RE_CUDA_INIT = re.compile(r"ggml_cuda_init:\s+found\s+(\d+)\s+CUDA\s+devices?", re.I)
+_RE_DEVICE_LINE = re.compile(r"Device\s+\d+:|ggml_cuda_init:", re.I)
+_RE_CPU_FEATURES = re.compile(r"system_info:|AVX2\s*=")
+_RE_OFFLOADED = re.compile(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers\s+to\s+GPU", re.I)
+_RE_BUF_CUDA_MODEL = re.compile(r"\bCUDA0\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", re.I)
+_RE_BUF_CPU_MODEL = re.compile(r"\bCPU(?:_Mapped)?\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", re.I)
+_RE_BUF_CUDA_KV = re.compile(r"\bCUDA0\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", re.I)
+_RE_BUF_CUDA_COMPUTE = re.compile(r"\bCUDA0\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", re.I)
+_RE_BUF_CUDA_OTHER = re.compile(r"\bCUDA0\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", re.I)
+_RE_GRAPHS_DISABLED = re.compile(r"disabling\s+CUDA\s+graphs", re.I)
+_RE_GRAPHS_CAPTURE = re.compile(r"captur(e|ing)\s+CUDA\s+graph|graph_launch_chunk", re.I)
+_RE_GRAPHS_UPDATE_FAIL = re.compile(r"re-instantiat|cannot be updated|cudaGraphExecUpdate", re.I)
+_RE_GRAPHS_PROPS_CHANGED = re.compile(r"properties_changed|graph.*mismatch|node.*changed", re.I)
+_RE_WARN_ERR = re.compile(r"\b(?:WARN|ERROR|WARNING|FAIL|OOM|failed to load)\b")
+
+
 def parse_llama_log_metrics(text: str) -> dict[str, Any]:
     """Extract GPU offload, buffer sizes, CPU ISA, and CUDA graph debug counts from llama-server logs."""
     out: dict[str, Any] = {
@@ -635,60 +720,135 @@ def parse_llama_log_metrics(text: str) -> dict[str, Any]:
         "warnings_and_errors": [],
         "buffer_lines": [],
     }
-    for raw in text.splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        m = re.search(r"ggml_cuda_init:\s+found\s+(\d+)\s+CUDA\s+devices?", s, re.I)
-        if m:
-            out["cuda_devices"] = int(m.group(1))
-        if re.search(r"Device\s+\d+:|ggml_cuda_init:", s, re.I):
-            if len(out["device_lines"]) < 8:
-                out["device_lines"].append(s[:220])
-        if re.search(r"system_info:|AVX2\s*=", s):
-            out["cpu_features_line"] = s[:260]
-        m = re.search(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers\s+to\s+GPU", s, re.I)
-        if m:
-            out["offloaded_layers"] = int(m.group(1))
-            out["total_layers"] = int(m.group(2))
-        if "buffer size =" in s:
-            out["buffer_lines"].append(s[:200])
-            m = re.search(r"\bCUDA0\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
-            if m:
-                out["cuda_model_mib"] += float(m.group(1))
-            m = re.search(r"\bCPU(?:_Mapped)?\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
-            if m:
-                out["cpu_model_mib"] += float(m.group(1))
-            m = re.search(r"\bCUDA0\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
-            if m:
-                out["cuda_kv_mib"] += float(m.group(1))
-            m = re.search(r"\bCUDA0\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
-            if m:
-                out["cuda_compute_mib"] = max(out["cuda_compute_mib"], float(m.group(1)))
-            m = re.search(r"\bCUDA0\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
-            if m:
-                out["cuda_other_mib"] += float(m.group(1))
-        if re.search(r"disabling\s+CUDA\s+graphs", s, re.I):
-            out["cuda_graphs_disabled_lines"].append(s[:200])
-        if "CUDA graph warmup complete" in s:
-            out["cuda_graph_warmup_complete"] += 1
-        if re.search(r"captur(e|ing)\s+CUDA\s+graph|graph_launch_chunk", s, re.I):
-            out["cuda_graph_captures"] += 1
-        if re.search(r"re-instantiat|cannot be updated|cudaGraphExecUpdate", s, re.I):
-            out["cuda_graph_update_failures"] += 1
-        if re.search(r"properties_changed|graph.*mismatch|node.*changed", s, re.I):
-            out["cuda_graph_properties_changed"] += 1
-        if re.search(r"\b(WARN|ERROR|WARNING|FAIL|OOM|failed to load)\b", s) and len(out["warnings_and_errors"]) < 25:
-            out["warnings_and_errors"].append(s[:220])
+    device_lines = out["device_lines"]
+    buffer_lines = out["buffer_lines"]
+    warnings_and_errors = out["warnings_and_errors"]
+    graphs_disabled = out["cuda_graphs_disabled_lines"]
 
-    out["cuda_total_mib"] = round(
-        out["cuda_model_mib"] + out["cuda_kv_mib"] + out["cuda_compute_mib"] + out["cuda_other_mib"], 2
+    # Whole-text C fastsearch pre-checks skip rare branch scans on every line.
+    has_cpu_info = ("system_info:" in text) or ("AVX2" in text)
+    has_graph = (
+        ("graph" in text) or ("Graph" in text) or ("re-instantiat" in text)
+        or ("cannot be updated" in text) or ("properties_changed" in text) or ("changed" in text)
     )
-    out["cuda_model_mib"] = round(out["cuda_model_mib"], 2)
-    out["cpu_model_mib"] = round(out["cpu_model_mib"], 2)
-    out["cuda_kv_mib"] = round(out["cuda_kv_mib"], 2)
-    out["cuda_compute_mib"] = round(out["cuda_compute_mib"], 2)
-    out["cuda_other_mib"] = round(out["cuda_other_mib"], 2)
+    has_warn = (
+        ("WARN" in text) or ("ERROR" in text) or ("FAIL" in text)
+        or ("OOM" in text) or ("failed to load" in text)
+    )
+    has_offloaded = ("offloaded" in text) or ("OFFLOADED" in text)
+    has_cuda_init = ("ggml_cuda_init:" in text) or ("Device " in text) or ("device " in text)
+    has_buf = "buffer size =" in text
+
+    cuda_model = 0.0
+    cpu_model = 0.0
+    cuda_kv = 0.0
+    cuda_compute = 0.0
+    cuda_other = 0.0
+
+    for raw in text.splitlines():
+        if not raw:
+            continue
+        if has_buf:
+            bidx = raw.find("buffer size =")
+            if bidx != -1:
+                s = raw.strip()
+                buffer_lines.append(s[:200])
+                tail = raw[bidx + 13:].split(None, 2)
+                val = None
+                if len(tail) >= 2 and tail[1].lower() == "mib":
+                    try:
+                        val = float(tail[0])
+                    except ValueError:
+                        val = None
+                if val is not None:
+                    head = raw[:bidx]
+                    if "CUDA0" in head or "cuda0" in head:
+                        parts = head.rsplit(None, 2)
+                        if len(parts) >= 2 and parts[-2].upper() == "CUDA0":
+                            k = parts[-1].lower()
+                            if k == "model":
+                                cuda_model += val
+                            elif k in ("kv", "rs", "swa", "recurrent", "memory"):
+                                cuda_kv += val
+                            elif k == "compute":
+                                if val > cuda_compute:
+                                    cuda_compute = val
+                            elif k in ("output", "h_nextn"):
+                                cuda_other += val
+                        elif "layer input" in head.lower() and _RE_BUF_CUDA_OTHER.search(s):
+                            cuda_other += val
+                    elif "CPU" in head or "cpu" in head:
+                        parts = head.rsplit(None, 2)
+                        if len(parts) >= 2 and parts[-1].lower() == "model" and parts[-2].upper() in ("CPU", "CPU_MAPPED"):
+                            cpu_model += val
+                if not (has_cpu_info or has_graph or has_warn):
+                    continue
+
+        if has_cuda_init:
+            if "ggml_cuda_init:" in raw:
+                s = raw.strip()
+                if " found " in s:
+                    m = _RE_CUDA_INIT.search(s)
+                    if m:
+                        out["cuda_devices"] = int(m.group(1))
+                if len(device_lines) < 8:
+                    device_lines.append(s[:220])
+            elif len(device_lines) < 8 and ("Device " in raw or "device " in raw):
+                s = raw.strip()
+                if _RE_DEVICE_LINE.search(s):
+                    device_lines.append(s[:220])
+
+        if has_offloaded and ("offloaded" in raw or "OFFLOADED" in raw):
+            idx = raw.find("offloaded ")
+            matched = False
+            if idx != -1 and "layers to GPU" in raw:
+                tok = raw[idx + 10:].split(None, 1)[0]
+                if "/" in tok:
+                    a, b = tok.split("/", 1)
+                    if a.isdigit() and b.isdigit():
+                        out["offloaded_layers"] = int(a)
+                        out["total_layers"] = int(b)
+                        matched = True
+            if not matched:
+                m = _RE_OFFLOADED.search(raw)
+                if m:
+                    out["offloaded_layers"] = int(m.group(1))
+                    out["total_layers"] = int(m.group(2))
+
+        if has_cpu_info and ("system_info:" in raw or "AVX2" in raw):
+            s = raw.strip()
+            if _RE_CPU_FEATURES.search(s):
+                out["cpu_features_line"] = s[:260]
+
+        if has_graph and (
+            "graph" in raw or "Graph" in raw or "re-instantiat" in raw
+            or "cannot be updated" in raw or "properties_changed" in raw or "changed" in raw
+        ):
+            s = raw.strip()
+            if ("disabling" in s or "Disabling" in s) and _RE_GRAPHS_DISABLED.search(s):
+                graphs_disabled.append(s[:200])
+            if "CUDA graph warmup complete" in s:
+                out["cuda_graph_warmup_complete"] += 1
+            if _RE_GRAPHS_CAPTURE.search(s):
+                out["cuda_graph_captures"] += 1
+            if _RE_GRAPHS_UPDATE_FAIL.search(s):
+                out["cuda_graph_update_failures"] += 1
+            if _RE_GRAPHS_PROPS_CHANGED.search(s):
+                out["cuda_graph_properties_changed"] += 1
+
+        if has_warn and len(warnings_and_errors) < 25 and (
+            "WARN" in raw or "ERROR" in raw or "FAIL" in raw or "OOM" in raw or "failed to load" in raw
+        ):
+            s = raw.strip()
+            if _RE_WARN_ERR.search(s):
+                warnings_and_errors.append(s[:220])
+
+    out["cuda_total_mib"] = round(cuda_model + cuda_kv + cuda_compute + cuda_other, 2)
+    out["cuda_model_mib"] = round(cuda_model, 2)
+    out["cpu_model_mib"] = round(cpu_model, 2)
+    out["cuda_kv_mib"] = round(cuda_kv, 2)
+    out["cuda_compute_mib"] = round(cuda_compute, 2)
+    out["cuda_other_mib"] = round(cuda_other, 2)
     return out
 
 

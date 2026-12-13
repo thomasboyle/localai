@@ -53,16 +53,23 @@ function findEarliest(hay, needles, from) {
   return best < 0 ? null : { index: best, tag: which };
 }
 
-function holdIncomplete(buf) {
-  const max = Math.min(buf.length, MAX_TAG - 1);
-  for (let len = max; len >= 1; len--) {
-    const suffix = buf.slice(-len);
-    for (const t of OPEN_TAGS) {
-      if (t.startsWith(suffix) && suffix !== t) return len;
+function holdIncomplete(buf, from) {
+  const start = from || 0;
+  // All open/close tags begin with '<', so only a suffix starting at a '<' within
+  // the last MAX_TAG - 1 chars can ever be a partial tag prefix.
+  const minPos = Math.max(start, buf.length - (MAX_TAG - 1));
+  let pos = buf.indexOf('<', minPos);
+  while (pos >= 0) {
+    const suffix = buf.slice(pos);
+    for (let k = 0; k < OPEN_TAGS.length; k++) {
+      const t = OPEN_TAGS[k];
+      if (t.length > suffix.length && t.startsWith(suffix)) return suffix.length;
     }
-    for (const t of CLOSE_TAGS) {
-      if (t.startsWith(suffix) && suffix !== t) return len;
+    for (let k = 0; k < CLOSE_TAGS.length; k++) {
+      const t = CLOSE_TAGS[k];
+      if (t.length > suffix.length && t.startsWith(suffix)) return suffix.length;
     }
+    pos = buf.indexOf('<', pos + 1);
   }
   return 0;
 }
@@ -73,8 +80,8 @@ function ThinkSplitter() {
   this.tagBuf = '';
   this.sawReasoning = false;
   this.lastReasoningEndsAlnum = false;
-  this._accReasoning = '';
-  this._accContent = '';
+  this._accReasoningParts = [];
+  this._accContentParts = [];
 }
 
 ThinkSplitter.prototype._emit = function (out, kind, text) {
@@ -82,10 +89,10 @@ ThinkSplitter.prototype._emit = function (out, kind, text) {
   out.push({ kind, text });
   if (kind === 'reasoning') {
     this.sawReasoning = true;
-    this._accReasoning += text;
-    this.lastReasoningEndsAlnum = endsWithAlnum(this._accReasoning);
+    this._accReasoningParts.push(text);
+    this.lastReasoningEndsAlnum = endsWithAlnum(text);
   } else {
-    this._accContent += text;
+    this._accContentParts.push(text);
   }
 };
 
@@ -122,13 +129,20 @@ ThinkSplitter.prototype.pushContent = function (text) {
     this.mode = 'think';
   }
 
-  let buf = this.tagBuf + text;
+  // Fast path: no buffered partial tag, not sticky, and chunk contains no '<'
+  // (every open/close tag starts with '<').
+  if (!this.sticky && !this.tagBuf && text.indexOf('<') === -1) {
+    this._emit(out, this.mode === 'think' ? 'reasoning' : 'text', text);
+    return out;
+  }
+
+  let buf = this.tagBuf ? this.tagBuf + text : text;
   this.tagBuf = '';
 
   // Sticky: route to reasoning until a blank line or close tag, then remainder is content.
   if (this.sticky && this.mode === 'think') {
     const blank = buf.indexOf('\n\n');
-    const close = findEarliest(buf, CLOSE_TAGS, 0);
+    const close = buf.indexOf('<') >= 0 ? findEarliest(buf, CLOSE_TAGS, 0) : null;
     let cut = -1;
     let cutEnd = -1;
     let viaClose = false;
@@ -154,22 +168,27 @@ ThinkSplitter.prototype.pushContent = function (text) {
       }
       return out;
     }
-    const hold = holdIncomplete(buf);
+    const hold = holdIncomplete(buf, 0);
     const emitEnd = buf.length - hold;
     if (emitEnd > 0) this._emit(out, 'reasoning', buf.slice(0, emitEnd));
-    this.tagBuf = buf.slice(emitEnd);
+    this.tagBuf = hold > 0 ? buf.slice(emitEnd) : '';
     return out;
   }
 
   let i = 0;
   while (i < buf.length) {
+    const lt = buf.indexOf('<', i);
+    if (lt === -1) {
+      this._emit(out, this.mode === 'think' ? 'reasoning' : 'text', i === 0 ? buf : buf.slice(i));
+      return out;
+    }
     if (this.mode === 'think') {
-      const close = findEarliest(buf, CLOSE_TAGS, i);
+      const close = findEarliest(buf, CLOSE_TAGS, lt);
       if (!close) {
-        const hold = holdIncomplete(buf.slice(i));
+        const hold = holdIncomplete(buf, lt);
         const emitEnd = buf.length - hold;
-        if (emitEnd > i) this._emit(out, 'reasoning', buf.slice(i, emitEnd));
-        this.tagBuf = buf.slice(emitEnd);
+        if (emitEnd > i) this._emit(out, 'reasoning', i === 0 && emitEnd === buf.length ? buf : buf.slice(i, emitEnd));
+        this.tagBuf = hold > 0 ? buf.slice(emitEnd) : '';
         return out;
       }
       if (close.index > i) this._emit(out, 'reasoning', buf.slice(i, close.index));
@@ -179,12 +198,12 @@ ThinkSplitter.prototype.pushContent = function (text) {
       continue;
     }
 
-    const open = findEarliest(buf, OPEN_TAGS, i);
+    const open = findEarliest(buf, OPEN_TAGS, lt);
     if (!open) {
-      const hold = holdIncomplete(buf.slice(i));
+      const hold = holdIncomplete(buf, lt);
       const emitEnd = buf.length - hold;
-      if (emitEnd > i) this._emit(out, 'text', buf.slice(i, emitEnd));
-      this.tagBuf = buf.slice(emitEnd);
+      if (emitEnd > i) this._emit(out, 'text', i === 0 && emitEnd === buf.length ? buf : buf.slice(i, emitEnd));
+      this.tagBuf = hold > 0 ? buf.slice(emitEnd) : '';
       return out;
     }
     if (open.index > i) this._emit(out, 'text', buf.slice(i, open.index));
@@ -208,7 +227,10 @@ ThinkSplitter.prototype.flush = function () {
 };
 
 ThinkSplitter.prototype.totals = function () {
-  return { reasoning: this._accReasoning, content: this._accContent };
+  return {
+    reasoning: this._accReasoningParts.join(''),
+    content: this._accContentParts.join(''),
+  };
 };
 
 const ThinkSplitAPI = { ThinkSplitter, OPEN_TAGS, CLOSE_TAGS };

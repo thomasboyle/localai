@@ -313,52 +313,77 @@
     };
 
     // code spans (`x`, ``x``)
-    text = text.replace(/(`+)([^\n]*?)\1/g, (m, ticks, body) => {
-      const code = body.length > 2 && body.startsWith(' ') && body.endsWith(' ') ? body.slice(1, -1) : body;
-      return keep('<code class="md-inline-code">' + esc(code) + '</code>');
-    });
+    if (text.indexOf('`') !== -1) {
+      text = text.replace(/(`+)([^\n]*?)\1/g, (m, ticks, body) => {
+        const code = body.length > 2 && body.startsWith(' ') && body.endsWith(' ') ? body.slice(1, -1) : body;
+        return keep('<code class="md-inline-code">' + esc(code) + '</code>');
+      });
+    }
 
     // inline math
-    text = text.replace(/\\\(([\s\S]+?)\\\)/g, (m, tex) => keep('<span class="md-math-inline">' + renderMath(tex) + '</span>'));
-    text = text.replace(/(^|[^\\$])\$(?![\s$])((?:\\.|[^\\$\n])+?)(?<![\s\\])\$(?![\d$])/g, (m, pre, tex) =>
-      pre + keep('<span class="md-math-inline">' + renderMath(tex) + '</span>')
-    );
+    if (text.indexOf('\\(') !== -1) {
+      text = text.replace(/\\\(([\s\S]+?)\\\)/g, (m, tex) => keep('<span class="md-math-inline">' + renderMath(tex) + '</span>'));
+    }
+    if (text.indexOf('$') !== -1) {
+      text = text.replace(/(^|[^\\$])\$(?![\s$])((?:\\.|[^\\$\n])+?)(?<![\s\\])\$(?![\d$])/g, (m, pre, tex) =>
+        pre + keep('<span class="md-math-inline">' + renderMath(tex) + '</span>')
+      );
+    }
 
     // images then links
-    text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, url) => {
-      const href = safeUrl(url);
-      return href ? keep('<img class="md-img" src="' + href + '" alt="' + esc(alt) + '" loading="lazy" referrerpolicy="no-referrer">') : esc(alt);
-    });
-    text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, url) => {
-      const href = safeUrl(url);
-      return href
-        ? keep('<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + inline(label) + '</a>')
-        : inline(label);
-    });
+    if (text.indexOf('[') !== -1 && text.indexOf('](') !== -1) {
+      if (text.indexOf('![') !== -1) {
+        text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, url) => {
+          const href = safeUrl(url);
+          return href ? keep('<img class="md-img" src="' + href + '" alt="' + esc(alt) + '" loading="lazy" referrerpolicy="no-referrer">') : esc(alt);
+        });
+      }
+      text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, url) => {
+        const href = safeUrl(url);
+        return href
+          ? keep('<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + inline(label) + '</a>')
+          : inline(label);
+      });
+    }
 
     // autolinks
-    text = text.replace(/<((?:https?|mailto):[^\s<>]+)>/g, (m, url) =>
-      keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(url) + '</a>')
-    );
+    if (text.indexOf('<') !== -1 && text.indexOf(':') !== -1) {
+      text = text.replace(/<((?:https?|mailto):[^\s<>]+)>/g, (m, url) =>
+        keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(url) + '</a>')
+      );
+    }
 
     text = esc(text);
 
     // bare urls
-    text = text.replace(/(^|[\s(])((?:https?:\/\/)[^\s<>"')]+[^\s<>"').,;:!?])/g, (m, pre, url) =>
-      pre + '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + '</a>'
-    );
+    if (text.indexOf('http') !== -1) {
+      text = text.replace(/(^|[\s(])((?:https?:\/\/)[^\s<>"')]+[^\s<>"').,;:!?])/g, (m, pre, url) =>
+        pre + '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + '</a>'
+      );
+    }
 
     // emphasis
-    text = text.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g, '<strong><em>$1</em></strong>');
-    text = text.replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '<strong>$1</strong>');
-    text = text.replace(/(^|[^\w_])__(?=\S)([\s\S]*?\S)__(?![\w_])/g, '$1<strong>$2</strong>');
-    text = text.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<del>$1</del>');
-    text = text.replace(/(^|[^*\w])\*(?=\S)([^*]*?\S)\*(?![\w*])/g, '$1<em>$2</em>');
-    text = text.replace(/(^|[^_\w])_(?=\S)([^_]*?\S)_(?![\w_])/g, '$1<em>$2</em>');
-    text = text.replace(/==(?=\S)([\s\S]*?\S)==/g, '<mark>$1</mark>');
+    if (text.indexOf('*') !== -1) {
+      text = text.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g, '<strong><em>$1</em></strong>');
+      text = text.replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '<strong>$1</strong>');
+      text = text.replace(/(^|[^*\w])\*(?=\S)([^*]*?\S)\*(?![\w*])/g, '$1<em>$2</em>');
+    }
+    if (text.indexOf('_') !== -1) {
+      text = text.replace(/(^|[^\w_])__(?=\S)([\s\S]*?\S)__(?![\w_])/g, '$1<strong>$2</strong>');
+      text = text.replace(/(^|[^_\w])_(?=\S)([^_]*?\S)_(?![\w_])/g, '$1<em>$2</em>');
+    }
+    if (text.indexOf('~~') !== -1) {
+      text = text.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<del>$1</del>');
+    }
+    if (text.indexOf('==') !== -1) {
+      text = text.replace(/==(?=\S)([\s\S]*?\S)==/g, '<mark>$1</mark>');
+    }
 
-    text = text.split('\n').join('<br>');
+    if (text.indexOf('\n') !== -1) {
+      text = text.split('\n').join('<br>');
+    }
 
+    if (stash.length === 0) return text;
     let out = text;
     for (let guard = 0; guard < 5 && out.indexOf('\u0000') !== -1; guard++) {
       out = out.replace(/\u0000(\d+)\u0000/g, (m, idx) => stash[Number(idx)] ?? '');
@@ -473,15 +498,22 @@
     return html;
   }
 
-  /**
-   * Parses markdown into top-level blocks.
-   * @returns {{raw: string, html: string}[]} raw is the block's own source, used as its cache key.
-   */
-  function parse(src) {
-    const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
+  function parseBlocks(norm, recordStarts, baseOffset) {
+    const lines = norm.split('\n');
+    let lineStarts = null;
+    if (recordStarts) {
+      lineStarts = new Array(lines.length);
+      let pos = baseOffset || 0;
+      for (let k = 0; k < lines.length; k++) {
+        lineStarts[k] = pos;
+        pos += lines[k].length + 1;
+      }
+    }
     const blocks = [];
-    const push = (raw, html) => {
-      if (raw.trim()) blocks.push({ raw, html });
+    const push = (raw, html, startLine) => {
+      if (raw.trim()) {
+        blocks.push(recordStarts ? { raw, html, start: lineStarts[startLine] } : { raw, html });
+      }
     };
     let i = 0;
 
@@ -512,7 +544,7 @@
           body.push(lines[j]);
         }
         const end = closed ? j + 1 : j;
-        push(lines.slice(i, end).join('\n'), codeBlockHtml(body.join('\n'), lang, !closed));
+        push(lines.slice(i, end).join('\n'), codeBlockHtml(body.join('\n'), lang, !closed), i);
         i = end;
         continue;
       }
@@ -520,7 +552,7 @@
       // display math
       const mathPair = /^\s*\$\$(.*?)\$\$\s*$/.exec(line);
       if (mathPair && mathPair[1].trim()) {
-        push(line, mathBlockHtml(mathPair[1]));
+        push(line, mathBlockHtml(mathPair[1]), i);
         i++;
         continue;
       }
@@ -537,7 +569,7 @@
           body.push(lines[j]);
         }
         const end = closed ? j + 1 : j;
-        push(lines.slice(i, end).join('\n'), mathBlockHtml(body.join('\n')));
+        push(lines.slice(i, end).join('\n'), mathBlockHtml(body.join('\n')), i);
         i = end;
         continue;
       }
@@ -546,7 +578,7 @@
       const heading = RE_HEADING.exec(line);
       if (heading) {
         const level = heading[1].length;
-        push(line, '<h' + level + '>' + inline(heading[2]) + '</h' + level + '>');
+        push(line, '<h' + level + '>' + inline(heading[2]) + '</h' + level + '>', i);
         i++;
         continue;
       }
@@ -554,14 +586,14 @@
       // setext heading
       if (i + 1 < lines.length && RE_SETEXT.test(lines[i + 1]) && !startsBlock(line)) {
         const level = lines[i + 1].trim()[0] === '=' ? 1 : 2;
-        push(lines[i] + '\n' + lines[i + 1], '<h' + level + '>' + inline(line.trim()) + '</h' + level + '>');
+        push(lines[i] + '\n' + lines[i + 1], '<h' + level + '>' + inline(line.trim()) + '</h' + level + '>', i);
         i += 2;
         continue;
       }
 
       // horizontal rule
       if (RE_HR.test(line)) {
-        push(line, '<hr>');
+        push(line, '<hr>', i);
         i++;
         continue;
       }
@@ -590,7 +622,7 @@
           html += '</tr>';
         }
         html += '</tbody></table></div>';
-        push(lines.slice(i, j).join('\n'), html);
+        push(lines.slice(i, j).join('\n'), html, i);
         i = j;
         continue;
       }
@@ -617,10 +649,10 @@
           }
           break;
         }
-        const inner = parse(body.join('\n'))
+        const inner = parseBlocks(body.join('\n'), false, 0)
           .map((b) => b.html)
           .join('');
-        push(lines.slice(i, j).join('\n'), '<blockquote>' + inner + '</blockquote>');
+        push(lines.slice(i, j).join('\n'), '<blockquote>' + inner + '</blockquote>', i);
         i = j;
         continue;
       }
@@ -640,8 +672,6 @@
               const nextIsItem = RE_ITEM.test(next) && indentWidth(next) >= baseIndent;
               const nextContinues = indentWidth(next) > baseIndent;
               if (nextIsItem || nextContinues) {
-                items.push({ indent: baseIndent, ordered: false, lines: [''], blank: true });
-                items.pop();
                 j = k;
                 continue;
               }
@@ -663,7 +693,7 @@
           break;
         }
         if (items.length) {
-          push(lines.slice(i, j).join('\n'), listHtml(items, 0, items[0].indent));
+          push(lines.slice(i, j).join('\n'), listHtml(items, 0, items[0].indent), i);
           i = j;
           continue;
         }
@@ -678,11 +708,21 @@
         if (RE_SETEXT.test(cur)) break;
         para.push(cur);
       }
-      push(lines.slice(i, j).join('\n'), '<p>' + inline(para.join('\n')) + '</p>');
+      push(lines.slice(i, j).join('\n'), '<p>' + inline(para.join('\n')) + '</p>', i);
       i = j;
     }
 
     return blocks;
+  }
+
+  /**
+   * Parses markdown into top-level blocks.
+   * @returns {{raw: string, html: string}[]} raw is the block's own source, used as its cache key.
+   */
+  function parse(src) {
+    const str = String(src == null ? '' : src);
+    const norm = str.indexOf('\r') === -1 ? str : str.replace(/\r\n?/g, '\n');
+    return parseBlocks(norm, false, 0);
   }
 
   // ---------- DOM reconciliation ----------
@@ -691,44 +731,67 @@
 
   /**
    * Renders markdown into a container, touching only blocks whose source changed.
-   * Safe to call on every animation frame while a response streams.
+   * During streaming appends, re-parses only from the start of the last block so
+   * completed prefix blocks are never re-parsed or re-highlighted (O(N) vs O(N^2)).
    */
   function render(container, text) {
     if (!container) return;
     const src = text == null ? '' : String(text);
     let state = renderState.get(container);
     if (!state) {
-      state = { text: null, raws: [], nodes: [] };
+      state = { text: null, norm: '', raws: [], nodes: [], starts: [] };
       renderState.set(container, state);
     }
     if (state.text === src) return;
+    const prevNorm = state.norm;
     state.text = src;
 
     if (!src) {
       container.replaceChildren();
+      state.norm = '';
       state.raws = [];
       state.nodes = [];
+      state.starts = [];
       return;
     }
 
-    let blocks;
+    const norm = src.indexOf('\r') === -1 ? src : src.replace(/\r\n?/g, '\n');
+    let startIdx = 0;
+    let parsedBlocks;
     try {
-      blocks = parse(src);
+      if (prevNorm && state.starts.length >= 2 && norm.length >= prevNorm.length && norm.startsWith(prevNorm)) {
+        // Every block strictly before the last block is already closed/terminated;
+        // only re-parse from the start of the previous last block.
+        startIdx = state.starts.length - 1;
+        const tailOffset = state.starts[startIdx];
+        parsedBlocks = parseBlocks(norm.slice(tailOffset), true, tailOffset);
+      } else {
+        parsedBlocks = parseBlocks(norm, true, 0);
+      }
     } catch (error) {
       container.textContent = src;
+      state.norm = '';
       state.raws = [];
       state.nodes = [];
+      state.starts = [];
       return;
     }
 
-    if (blocks.length < state.nodes.length) {
+    state.norm = norm;
+    const totalBlocks = startIdx + parsedBlocks.length;
+    if (totalBlocks < state.nodes.length) {
       container.replaceChildren();
       state.nodes = [];
       state.raws = [];
+      state.starts = [];
+      startIdx = 0;
+      parsedBlocks = parseBlocks(norm, true, 0);
     }
 
-    for (let index = 0; index < blocks.length; index++) {
-      const block = blocks[index];
+    for (let k = 0; k < parsedBlocks.length; k++) {
+      const index = startIdx + k;
+      const block = parsedBlocks[k];
+      state.starts[index] = block.start;
       let node = state.nodes[index];
       if (!node) {
         node = document.createElement('div');
@@ -744,7 +807,9 @@
         state.raws[index] = block.raw;
       }
     }
-    if (state.raws.length > blocks.length) state.raws.length = blocks.length;
+    const finalLen = startIdx + parsedBlocks.length;
+    if (state.raws.length > finalLen) state.raws.length = finalLen;
+    if (state.starts.length > finalLen) state.starts.length = finalLen;
   }
 
   const api = { render, parse, inline, highlight, math: renderMath };

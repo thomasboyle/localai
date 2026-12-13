@@ -91,18 +91,21 @@ function estimatePromptTokens(messages, hasTools = false, cfg = DEFAULT_CONFIG) 
 function summarizeToolOutput(toolName, content) {
   const raw = String(content || '').trim();
   if (raw.length <= 220) return raw;
-  try {
-    const j = JSON.parse(raw);
-    if (j && typeof j === 'object') {
-      const slim = { _cleared: 'old tool result cleared to save context; re-run or read if needed' };
-      for (const k of ['status', 'exit_code', 'cmd', 'path', 'job_id', 'error', 'hint', 'reason', 'median_s']) {
-        if (j[k] !== undefined) slim[k] = j[k];
+  if (raw.charCodeAt(0) === 123) {
+    try {
+      const j = JSON.parse(raw);
+      if (j && typeof j === 'object') {
+        const slim = { _cleared: 'old tool result cleared to save context; re-run or read if needed' };
+        for (const k of ['status', 'exit_code', 'cmd', 'path', 'job_id', 'error', 'hint', 'reason', 'median_s']) {
+          if (j[k] !== undefined) slim[k] = j[k];
+        }
+        if (Array.isArray(j.errors) && j.errors.length) slim.first_error = j.errors[0];
+        return JSON.stringify(slim);
       }
-      if (Array.isArray(j.errors) && j.errors.length) slim.first_error = j.errors[0];
-      return JSON.stringify(slim);
-    }
-  } catch { /* plain text output */ }
-  const firstLine = raw.split(/\r?\n/)[0].slice(0, 140);
+    } catch { /* plain text output */ }
+  }
+  const nl = raw.indexOf('\n');
+  const firstLine = (nl >= 0 ? raw.slice(0, nl).replace(/\r$/, '') : raw).slice(0, 140);
   return `[cleared ${toolName || 'tool'} result (${raw.length} chars): ${firstLine}…]`;
 }
 
@@ -114,7 +117,7 @@ function summarizeToolOutput(toolName, content) {
  *    total prompt tokens exceed `triggerTokens` and at least `clearAtLeastTokens` can be freed.
  */
 function clearOlderToolResults(messages, opts = {}) {
-  const cfg = { ...DEFAULT_CONFIG, ...opts };
+  const cfg = opts._cfg || { ...DEFAULT_CONFIG, ...opts };
   const contextSize = Number(opts.contextSize || 8192);
   const hasTools = Boolean(opts.hasTools);
   const force = Boolean(opts.force);
@@ -123,84 +126,111 @@ function clearOlderToolResults(messages, opts = {}) {
     contextSize - cfg.minOutputReserveTokens
   );
 
-  // Map tool_call_id -> tool name from assistant tool_calls
+  // Single pass: collect tool call names, strip older reasoning_content, and count tokens.
+  const len = messages.length;
   const callNameById = new Map();
-  for (const m of messages) {
-    if (Array.isArray(m.tool_calls)) {
+  const out = new Array(len);
+  const msgTokens = new Array(len);
+  let freedThinkingTokens = 0;
+  let estTotal = hasTools ? cfg.toolSchemaTokens : 0;
+
+  for (let i = 0; i < len; i++) {
+    let m = messages[i];
+    if (m && Array.isArray(m.tool_calls)) {
       for (const tc of m.tool_calls) {
         if (tc.id && tc.function?.name) callNameById.set(tc.id, tc.function.name);
       }
     }
-  }
-
-  // Always clear `reasoning_content` on assistant messages from earlier turns/iterations
-  // (Anthropic thinking-block clearing: reasoning from prior steps isn't needed once the action was taken)
-  let freedThinkingTokens = 0;
-  const out = messages.map((m, idx) => {
-    const isLastAssistant = idx === messages.length - 1 && m.role === 'assistant';
-    if (m.reasoning_content && !isLastAssistant) {
+    const isLastAssistant = i === len - 1 && m && m.role === 'assistant';
+    if (m && m.reasoning_content && !isLastAssistant) {
       freedThinkingTokens += estimateStringTokens(m.reasoning_content);
       const copy = { ...m };
       delete copy.reasoning_content;
-      return copy;
+      m = copy;
     }
-    return m;
-  });
+    out[i] = m;
+    const mt = estimateMessageTokens(m);
+    msgTokens[i] = mt;
+    estTotal += mt;
+  }
 
   const currentTokens = opts.lastPromptTokens
-    ? Math.max(opts.lastPromptTokens - freedThinkingTokens, estimatePromptTokens(out, hasTools, cfg))
-    : estimatePromptTokens(out, hasTools, cfg);
+    ? Math.max(opts.lastPromptTokens - freedThinkingTokens, estTotal)
+    : estTotal;
 
   if (!force && currentTokens < triggerTokens) {
-    return { messages: out, clearedCount: 0, freedTokens: freedThinkingTokens, estimatedTokens: currentTokens };
+    return { messages: out, clearedCount: 0, freedTokens: freedThinkingTokens, estimatedTokens: currentTokens, _msgTokens: msgTokens };
   }
 
   // Find all eligible `role: 'tool'` indices
   const toolIndices = [];
-  for (let i = 0; i < out.length; i++) {
+  for (let i = 0; i < len; i++) {
     const m = out[i];
-    if (m.role === 'tool' && !m._cleared) {
+    if (m && m.role === 'tool' && !m._cleared) {
       const toolName = callNameById.get(m.tool_call_id) || '';
       if (!cfg.excludeTools.has(toolName)) toolIndices.push(i);
     }
   }
 
   const keep = force ? Math.min(1, cfg.keepToolUses) : cfg.keepToolUses;
-  const toClear = toolIndices.slice(0, Math.max(0, toolIndices.length - keep));
-  if (!toClear.length) {
-    return { messages: out, clearedCount: 0, freedTokens: freedThinkingTokens, estimatedTokens: currentTokens };
+  const clearEnd = Math.max(0, toolIndices.length - keep);
+  if (clearEnd === 0) {
+    return { messages: out, clearedCount: 0, freedTokens: freedThinkingTokens, estimatedTokens: currentTokens, _msgTokens: msgTokens };
   }
 
   // Calculate potential savings first (`clear_at_least` check for KV cache stability)
   let potentialSavings = 0;
-  const replacements = new Map();
-  for (const idx of toClear) {
+  const replacements = [];
+  for (let k = 0; k < clearEnd; k++) {
+    const idx = toolIndices[k];
     const m = out[idx];
     const toolName = callNameById.get(m.tool_call_id) || '';
     const beforeToks = estimateStringTokens(m.content);
     const summary = summarizeToolOutput(toolName, m.content);
     const afterToks = estimateStringTokens(summary);
-    if (beforeToks > afterToks + 15) {
-      potentialSavings += (beforeToks - afterToks);
-      replacements.set(idx, summary);
+    const saved = beforeToks - afterToks;
+    if (saved > 15) {
+      potentialSavings += saved;
+      replacements.push([idx, summary, saved]);
     }
   }
 
   if (!force && potentialSavings < cfg.clearAtLeastTokens) {
-    return { messages: out, clearedCount: 0, freedTokens: freedThinkingTokens, estimatedTokens: currentTokens };
+    return { messages: out, clearedCount: 0, freedTokens: freedThinkingTokens, estimatedTokens: currentTokens, _msgTokens: msgTokens };
   }
 
-  for (const [idx, summary] of replacements.entries()) {
+  for (const [idx, summary, saved] of replacements) {
     out[idx] = { ...out[idx], content: summary, _cleared: true };
+    msgTokens[idx] = Math.max(6, msgTokens[idx] - saved);
   }
 
   const afterTokens = Math.max(0, currentTokens - potentialSavings);
   return {
     messages: out,
-    clearedCount: replacements.size,
+    clearedCount: replacements.length,
     freedTokens: freedThinkingTokens + potentialSavings,
     estimatedTokens: afterTokens,
+    _msgTokens: msgTokens,
   };
+}
+
+const RE_MULTI_WS = /\s+/g;
+const RE_CODE_FENCE = /```[\s\S]*?```/g;
+const RE_TOOLS_RUN = /^\[Tools run:\s*([^\]]+)\]\s*/;
+
+function collapseWsPrefix(s, limit) {
+  const trimmed = s.trim();
+  if (!trimmed) return '';
+  // Fast path: already single-line with no double-spaces or tabs
+  if (
+    trimmed.indexOf('\n') === -1 &&
+    trimmed.indexOf('\r') === -1 &&
+    trimmed.indexOf('\t') === -1 &&
+    trimmed.indexOf('  ') === -1
+  ) {
+    return trimmed.length > limit ? trimmed.slice(0, limit) : trimmed;
+  }
+  return trimmed.replace(RE_MULTI_WS, ' ').slice(0, limit);
 }
 
 /**
@@ -213,30 +243,35 @@ function buildStructuredDigest(evictedMessages, priorSummary = '') {
   const actions = [];
   const findings = [];
 
-  for (const m of evictedMessages) {
+  for (let i = 0; i < evictedMessages.length; i++) {
+    const m = evictedMessages[i];
     if (m.role === 'user' && m.content) {
       const text = typeof m.content === 'string'
         ? m.content
         : m.content.filter((p) => p.type === 'text').map((p) => p.text).join(' ');
-      const clean = text.replace(/\s+/g, ' ').trim();
+      const clean = collapseWsPrefix(text, 200);
       if (clean && !clean.startsWith('[Compacted Session Summary]')) {
-        goals.push(clean.slice(0, 200));
+        goals.push(clean);
       }
     } else if (m.role === 'assistant') {
       if (Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
           const name = tc.function?.name || 'tool';
           let argSummary = '';
-          try {
-            const a = JSON.parse(tc.function?.arguments || '{}');
-            argSummary = a.path || a.paths || a.command || a.name || a.pattern || '';
-            if (typeof argSummary !== 'string') argSummary = JSON.stringify(argSummary);
-          } catch { /* */ }
+          const rawArgs = tc.function?.arguments;
+          if (rawArgs && rawArgs.length > 2) {
+            try {
+              const a = JSON.parse(rawArgs);
+              argSummary = a.path || a.paths || a.command || a.name || a.pattern || '';
+              if (typeof argSummary !== 'string') argSummary = JSON.stringify(argSummary);
+            } catch { /* */ }
+          }
           actions.push(`${name}(${String(argSummary).slice(0, 80)})`);
         }
       }
-      if (Array.isArray(m.tools || m.toolEvents)) {
-        for (const t of (m.tools || m.toolEvents)) {
+      const evs = m.tools || m.toolEvents;
+      if (Array.isArray(evs)) {
+        for (const t of evs) {
           const name = t.name || 'tool';
           const target = t.args?.path || t.args?.paths || t.args?.command || t.args?.name || '';
           const st = t.status || '';
@@ -245,21 +280,28 @@ function buildStructuredDigest(evictedMessages, priorSummary = '') {
       }
       if (m.content && typeof m.content === 'string') {
         let rawText = m.content;
-        const toolsMatch = rawText.match(/^\[Tools run:\s*([^\]]+)\]\s*/);
-        if (toolsMatch) {
-          for (const part of toolsMatch[1].split(/,\s*/)) {
-            if (part.trim()) actions.push(part.trim());
+        if (rawText.startsWith('[Tools run:')) {
+          const toolsMatch = RE_TOOLS_RUN.exec(rawText);
+          if (toolsMatch) {
+            for (const part of toolsMatch[1].split(/,\s*/)) {
+              const tr = part.trim();
+              if (tr) actions.push(tr);
+            }
+            rawText = rawText.slice(toolsMatch[0].length);
           }
-          rawText = rawText.slice(toolsMatch[0].length);
         }
-        // Strip fenced code blocks from outcome prose so the summary captures decisions/facts, not raw code
-        const withoutCode = rawText.replace(/```[\s\S]*?```/g, '[code block]').replace(/\s+/g, ' ').trim();
+        const strippedCode = rawText.indexOf('```') !== -1
+          ? rawText.replace(RE_CODE_FENCE, '[code block]')
+          : rawText;
+        const withoutCode = collapseWsPrefix(strippedCode, 220);
         if (withoutCode && withoutCode !== '(tool iteration cap reached)') {
-          findings.push(withoutCode.slice(0, 220));
+          findings.push(withoutCode);
         }
       }
     } else if (m.role === 'tool' && m.content) {
-      const s = summarizeToolOutput('tool', m.content);
+      const s = m._cleared && typeof m.content === 'string'
+        ? m.content
+        : summarizeToolOutput('tool', m.content);
       if (s.length < 180) actions.push(`result: ${s}`);
     }
   }
@@ -272,7 +314,10 @@ function buildStructuredDigest(evictedMessages, priorSummary = '') {
     if (stripped) lines.push(`Prior context: ${stripped.slice(0, 600)}`);
   }
   if (goals.length) lines.push(`User requests: ${goals.slice(-5).join(' | ')}`);
-  if (actions.length) lines.push(`Tools & files touched: ${[...new Set(actions)].slice(-10).join('; ')}`);
+  if (actions.length) {
+    const uniq = [...new Set(actions)];
+    lines.push(`Tools & files touched: ${uniq.slice(-10).join('; ')}`);
+  }
   if (findings.length) lines.push(`Key outcomes: ${findings.slice(-4).join(' || ')}`);
   return lines.join('\n');
 }
@@ -296,30 +341,32 @@ async function compactHistory(messages, opts = {}) {
   const force = Boolean(opts.force);
 
   // First apply lightweight tool-result + thinking clearing
-  const cleared = clearOlderToolResults(messages, { ...opts, force });
-  let msgs = cleared.messages;
+  const cleared = clearOlderToolResults(messages, { ...opts, force, _cfg: cfg });
+  const msgs = cleared.messages;
+  const msgTokens = cleared._msgTokens;
 
   const compactTrigger = Math.min(
     Math.floor(contextSize * cfg.compactTriggerRatio),
     contextSize - cfg.minOutputReserveTokens
   );
 
-  const sysMsg = msgs[0]?.role === 'system' ? msgs[0] : null;
-  const body = sysMsg ? msgs.slice(1) : msgs.slice();
+  const hasSys = msgs[0]?.role === 'system';
+  const sysMsg = hasSys ? msgs[0] : null;
+  const bodyOffset = hasSys ? 1 : 0;
 
   // Extract existing compaction summary if index 0 of body is already a summary
   let priorSummary = '';
-  let startIdx = 0;
-  if (body[0]?.role === 'user' && typeof body[0].content === 'string' && body[0].content.startsWith('[Compacted Session Summary')) {
-    priorSummary = body[0].content;
-    startIdx = 1;
-    if (body[1]?.role === 'assistant' && body[1]._compactionAck) startIdx = 2;
+  let startIdx = bodyOffset;
+  if (msgs[startIdx]?.role === 'user' && typeof msgs[startIdx].content === 'string' && msgs[startIdx].content.startsWith('[Compacted Session Summary')) {
+    priorSummary = msgs[startIdx].content;
+    startIdx += 1;
+    if (msgs[startIdx]?.role === 'assistant' && msgs[startIdx]._compactionAck) startIdx += 1;
   }
 
   // Locate user turn boundaries so we never split a user->assistant->tool chain mid-turn
   const userTurnStarts = [];
-  for (let i = startIdx; i < body.length; i++) {
-    if (body[i].role === 'user') userTurnStarts.push(i);
+  for (let i = startIdx; i < msgs.length; i++) {
+    if (msgs[i].role === 'user') userTurnStarts.push(i);
   }
 
   const overTokenThreshold = cleared.estimatedTokens >= compactTrigger;
@@ -337,9 +384,7 @@ async function compactHistory(messages, opts = {}) {
 
   const retainTurns = force ? 1 : cfg.retainRecentUserTurns;
   if (userTurnStarts.length <= retainTurns) {
-    // Only 1-2 user turns exist; if still over budget (e.g. a huge single message or long tool chain),
-    // aggressively clear all but the very last tool result and truncate oversized single messages.
-    const aggressive = clearOlderToolResults(msgs, { ...opts, force: true, keepToolUses: 1 });
+    const aggressive = clearOlderToolResults(msgs, { ...opts, force: true, keepToolUses: 1, _cfg: cfg });
     return {
       messages: aggressive.messages,
       compacted: false,
@@ -350,8 +395,8 @@ async function compactHistory(messages, opts = {}) {
   }
 
   const cutIdx = userTurnStarts[userTurnStarts.length - retainTurns];
-  const evicted = body.slice(startIdx, cutIdx);
-  const retained = body.slice(cutIdx);
+  const evicted = msgs.slice(startIdx, cutIdx);
+  const retained = msgs.slice(cutIdx);
 
   let summaryText = buildStructuredDigest(evicted, priorSummary);
   if (typeof opts.llmSummarize === 'function') {
@@ -363,18 +408,18 @@ async function compactHistory(messages, opts = {}) {
     } catch { /* keep deterministic structured digest */ }
   }
 
-  const summaryPair = [
-    { role: 'user', content: summaryText, _compactionSummary: true },
-    { role: 'assistant', content: 'Understood. Continuing from the compacted session summary.', _compactionAck: true },
-  ];
+  const summaryUser = { role: 'user', content: summaryText, _compactionSummary: true };
+  const summaryAck = { role: 'assistant', content: 'Understood. Continuing from the compacted session summary.', _compactionAck: true };
+  const nextMsgs = hasSys
+    ? [sysMsg, summaryUser, summaryAck, ...retained]
+    : [summaryUser, summaryAck, ...retained];
 
-  const nextMsgs = [
-    ...(sysMsg ? [sysMsg] : []),
-    ...summaryPair,
-    ...retained,
-  ];
   const beforeTokens = cleared.estimatedTokens + cleared.freedTokens;
-  const afterTokens = estimatePromptTokens(nextMsgs, hasTools, cfg);
+  let afterTokens = (hasTools ? cfg.toolSchemaTokens : 0)
+    + (hasSys ? msgTokens[0] : 0)
+    + estimateMessageTokens(summaryUser)
+    + estimateMessageTokens(summaryAck);
+  for (let i = cutIdx; i < msgs.length; i++) afterTokens += msgTokens[i];
 
   return {
     messages: nextMsgs,

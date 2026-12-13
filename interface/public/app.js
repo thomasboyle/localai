@@ -17,6 +17,7 @@ const state = {
   loadToken: 0,
   presenceEs: null,
   presenceId: null,
+  presenceCleanup: null,
   showAllRecents: false,
   searchOpen: false,
   pinnedOpen: true,
@@ -2639,19 +2640,22 @@ function wire() {
 
 
 function presenceClientId() {
-  const key = 'localai_presence_id';
-  let id = sessionStorage.getItem(key);
-  if (!id) {
-    id = (crypto.randomUUID && crypto.randomUUID()) || (`tab-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-    sessionStorage.setItem(key, id);
-  }
-  return id;
+  // Unique per page-load instance so refreshes and duplicated tabs never collide.
+  return uid();
 }
 
 function startPresence() {
+  if (state.presenceCleanup) {
+    try { state.presenceCleanup(); } catch { /* */ }
+    state.presenceCleanup = null;
+  }
   const id = presenceClientId();
-  // Cancel any pending unload from a prior tab in this session immediately on boot
-  fetch('/api/presence/cancel-unload', { method: 'POST' }).catch(() => {});
+  // Extend any pending unload while this tab connects its SSE stream.
+  fetch('/api/presence/cancel-unload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  }).catch(() => {});
 
   if (state.presenceEs) {
     try { state.presenceEs.close(); } catch { /* */ }
@@ -2664,28 +2668,49 @@ function startPresence() {
     // browser will retry EventSource; do not leave here
   };
 
+  let left = false;
   const leave = () => {
+    if (left) return;
+    left = true;
     const body = JSON.stringify({ id });
+    let sent = false;
     try {
       if (navigator.sendBeacon) {
-        const blob = new Blob([body], { type: 'application/json' });
-        navigator.sendBeacon('/api/presence/leave', blob);
-      } else {
-        fetch('/api/presence/leave', { method: 'POST', body, headers: { 'Content-Type': 'application/json' }, keepalive: true });
+        const blob = new Blob([body], { type: 'text/plain;charset=UTF-8' });
+        sent = Boolean(navigator.sendBeacon('/api/presence/leave', blob));
       }
     } catch { /* */ }
+    if (!sent) {
+      try {
+        fetch('/api/presence/leave', {
+          method: 'POST',
+          body,
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+        }).catch(() => {});
+      } catch { /* */ }
+    }
     try { es.close(); } catch { /* */ }
   };
   // pagehide covers refresh + close; grace period prevents unload on quick refresh
   window.addEventListener('pagehide', leave);
   window.addEventListener('beforeunload', leave);
+  state.presenceCleanup = () => {
+    window.removeEventListener('pagehide', leave);
+    window.removeEventListener('beforeunload', leave);
+    try { es.close(); } catch { /* */ }
+  };
 }
+
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) startPresence();
+});
 
 async function boot() {
   wire();
+  startPresence();
   state.settings = await api('/api/settings');
   initThinkingLevel();
-  startPresence();
   await loadModels();
   setSendEnabled(false);
   setLoadUi({ phase: 'idle', percent: 0, message: '', error: '' });

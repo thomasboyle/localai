@@ -1547,32 +1547,46 @@ class ThinkSplitter:
     def push_content(self, text: str) -> list[tuple[str, str]]:
         if not text:
             return []
-        self.buf += text
+        if not self.buf and "<" not in text:
+            return [("reasoning" if self.in_think else "text", text)]
+        buf = self.buf + text if self.buf else text
+        self.buf = ""
         out: list[tuple[str, str]] = []
-        while self.buf:
+        while buf:
+            if "<" not in buf:
+                out.append(("reasoning" if self.in_think else "text", buf))
+                break
             if self.in_think:
-                end = self.buf.find("</think>")
+                end = buf.find("</think>")
                 if end < 0:
-                    # keep a short tail in case the close tag is split across chunks
-                    if len(self.buf) > 16:
-                        out.append(("reasoning", self.buf[:-16]))
-                        self.buf = self.buf[-16:]
+                    lt = buf.rfind("<")
+                    tail = buf[lt:]
+                    if len(tail) < 8 and "</think>".startswith(tail):
+                        if lt:
+                            out.append(("reasoning", buf[:lt]))
+                        self.buf = tail
+                    else:
+                        out.append(("reasoning", buf))
                     break
                 if end:
-                    out.append(("reasoning", self.buf[:end]))
-                self.buf = self.buf[end + len("</think>"):]
+                    out.append(("reasoning", buf[:end]))
+                buf = buf[end + 8:]
                 self.in_think = False
             else:
-                start = self.buf.find("<think>")
+                start = buf.find("<think>")
                 if start < 0:
-                    # keep short tail for split open tag
-                    if len(self.buf) > 16:
-                        out.append(("text", self.buf[:-16]))
-                        self.buf = self.buf[-16:]
+                    lt = buf.rfind("<")
+                    tail = buf[lt:]
+                    if len(tail) < 7 and "<think>".startswith(tail):
+                        if lt:
+                            out.append(("text", buf[:lt]))
+                        self.buf = tail
+                    else:
+                        out.append(("text", buf))
                     break
                 if start:
-                    out.append(("text", self.buf[:start]))
-                self.buf = self.buf[start + len("<think>"):]
+                    out.append(("text", buf[:start]))
+                buf = buf[start + 7:]
                 self.in_think = True
         return out
 

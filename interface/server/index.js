@@ -171,9 +171,8 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'POST' && p === '/api/mcp/start') {
     try {
-      const s = settingsStore.load();
-      const simulate = Boolean(s.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
-      const st = await ensureAgentBridge(s, { simulate });
+      const simulate = Boolean(settings.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
+      const st = await ensureAgentBridge(settings, { simulate });
       return sendJson(res, 200, {
         ok: true,
         tools: st.tools || agentBridge.status.tools,
@@ -199,9 +198,8 @@ async function handleApi(req, res, url) {
       feedback: body.feedback || '',
     });
     if (ok && body.always && body.tool) {
-      const s = settingsStore.load();
-      const aa = { ...(s.mcp_always_allow || {}), [body.tool]: true };
-      settingsStore.save({ ...s, mcp_always_allow: aa });
+      const aa = { ...(settings.mcp_always_allow || {}), [body.tool]: true };
+      settingsStore.save({ ...settings, mcp_always_allow: aa });
     }
     return sendJson(res, 200, { ok });
   }
@@ -210,10 +208,9 @@ async function handleApi(req, res, url) {
     const raw = await readBody(req);
     let payload;
     try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'bad json' }); }
-    const s = settingsStore.load();
-    if (!s.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
     if (!agentBridge.status.running) return sendJson(res, 409, { error: 'agent bridge not running' });
-    const alwaysAllow = Object.entries(s.mcp_always_allow || {})
+    const alwaysAllow = Object.entries(settings.mcp_always_allow || {})
       .filter(([, v]) => v)
       .map(([k]) => k);
     try {
@@ -233,11 +230,10 @@ async function handleApi(req, res, url) {
     const raw = await readBody(req);
     let payload;
     try { payload = JSON.parse(raw.toString('utf8')); } catch { return sendJson(res, 400, { error: 'bad json' }); }
-    const s = settingsStore.load();
-    if (!s.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
-    const simulate = Boolean(payload.simulate) || Boolean(s.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
+    if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    const simulate = Boolean(payload.simulate) || Boolean(settings.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
     try {
-      await ensureAgentBridge(s, { simulate });
+      await ensureAgentBridge(settings, { simulate });
     } catch (e) {
       return sendJson(res, 500, { error: 'agent harness start failed: ' + e.message, status: agentBridge.status });
     }
@@ -260,7 +256,7 @@ async function handleApi(req, res, url) {
         res.end();
         return;
       }
-      const alwaysAllow = Object.entries(s.mcp_always_allow || {})
+      const alwaysAllow = Object.entries(settings.mcp_always_allow || {})
         .filter(([, v]) => v)
         .map(([k]) => k);
       write({ type: 'harness', name: harnessName(), simulate: agentBridge.status.simulate, live: Boolean(agentBridge.status.live) });
@@ -294,26 +290,58 @@ async function handleApi(req, res, url) {
   // Long-lived SSE heartbeat; disconnect => client gone
   if (req.method === 'GET' && p === '/api/presence/stream') {
     const id = url.searchParams.get('id') || '';
+    const cid = presence.connect(id, res);
+    if (!cid) {
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    const cid = presence.connect(id, res);
-    res.write(`data: ${JSON.stringify({ type: 'hello', id: cid, ...presence.snapshot() })}\n\n`);
-    const iv = setInterval(() => {
+    try {
+      req.socket?.setNoDelay?.(true);
+      req.socket?.setKeepAlive?.(true, 10000);
+    } catch { /* */ }
+    let closed = false;
+    let iv = null;
+    const cleanup = (reason) => {
+      if (closed) return;
+      closed = true;
+      if (iv) {
+        clearInterval(iv);
+        iv = null;
+      }
+      presence.disconnect(cid, reason, res);
+    };
+    req.on('close', () => cleanup('sse-close'));
+    res.on('close', () => cleanup('sse-close'));
+    res.on('error', () => cleanup('sse-error'));
+    try {
+      res.write(`data: ${JSON.stringify({ type: 'hello', id: cid, ...presence.snapshot() })}\n\n`, (err) => {
+        if (err) cleanup('sse-write-error');
+      });
+    } catch {
+      cleanup('sse-write-error');
+      return;
+    }
+    iv = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed || !res.socket || res.socket.destroyed) {
+        cleanup('sse-dead');
+        return;
+      }
       try {
         presence.touch(cid);
-        res.write(`data: ${JSON.stringify({ type: 'ping', t: Date.now(), clients: presence.clientCount() })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'ping', t: Date.now(), clients: presence.clientCount() })}\n\n`, (err) => {
+          if (err) cleanup('sse-write-error');
+        });
       } catch {
-        clearInterval(iv);
+        cleanup('sse-write-error');
       }
     }, 15000);
-    req.on('close', () => {
-      clearInterval(iv);
-      presence.disconnect(cid, 'sse-close');
-    });
     return;
   }
 
@@ -334,7 +362,13 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === 'POST' && p === '/api/presence/cancel-unload') {
-    presence.cancelUnload('api');
+    const raw = (await readBody(req, 64 * 1024)).toString('utf8') || '';
+    let id = null;
+    try {
+      const body = JSON.parse(raw || '{}');
+      if (body && body.id) id = String(body.id);
+    } catch { /* */ }
+    presence.cancelUnload('api', { id });
     return sendJson(res, 200, { ok: true, ...presence.snapshot() });
   }
 
@@ -427,6 +461,11 @@ async function handleApi(req, res, url) {
       })
       .finally(() => {
         unsub();
+        if (!closed && !res.writableEnded) {
+          setTimeout(() => {
+            try { res.end(); } catch { /* */ }
+          }, 50);
+        }
       });
     return;
   }
@@ -751,7 +790,20 @@ const UI_PORT = Number(process.env.UI_PORT || bootSettings.ui_port || 3847);
 
 presence.configure({
   getSettings: () => settingsStore.load(),
-  unloadServer: async (port) => llama.stopServedPort(port),
+  unloadServer: async (port) => {
+    const ports = new Set();
+    if (llama.state && llama.state.port) ports.add(Number(llama.state.port));
+    if (port) ports.add(Number(port));
+    if (!ports.size) ports.add(8081);
+    const results = [];
+    for (const p of ports) {
+      if (presence.clientCount() > 0) break;
+      const r = await llama.stopServedPort(p);
+      results.push(r);
+      if (r && r.cancelled) break;
+    }
+    return results.length === 1 ? results[0] : results;
+  },
 });
 
 try {
