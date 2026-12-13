@@ -162,23 +162,38 @@ describe('llama launch environment & args', () => {
     assert.equal(llama.isPascalOrOlderGpu({ computeCap: 8.6, name: 'RTX 3070' }), false);
   });
 
-  it('uses F16 KV without ngram-simple for Inkling 2 Mini and auto-fit for non-Mini Inkling 2', () => {
+  it('uses F16 KV, dynamic MoE cache + op-offload for Inkling 2 Mini and auto-fit for non-Mini Inkling 2', () => {
     const miniArgs = llama.buildArgs(
       { ...DEFAULTS, extra_args: ['-dev', 'none', '--jinja'] },
       '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
       null,
       { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' },
-      { gpuCoreCount: 4, kvType: 'f16' }
+      { gpuCoreCount: 0, kvType: 'f16', moeCacheMib: 1984, moeCacheCpuShare: 0.8, opOffload: true }
     );
     assert.equal(miniArgs[miniArgs.indexOf('-ngl') + 1], '99');
     assert.equal(miniArgs[miniArgs.indexOf('-fit') + 1], 'off');
     assert.equal(miniArgs[miniArgs.indexOf('-fa') + 1], 'on');
     assert.equal(miniArgs[miniArgs.indexOf('-ctk') + 1], 'f16');
     assert.equal(miniArgs[miniArgs.indexOf('-ctv') + 1], 'f16');
+    assert.equal(miniArgs[miniArgs.indexOf('--moe-cache-mib') + 1], '1984');
+    assert.equal(miniArgs[miniArgs.indexOf('--moe-cache-cpu-share') + 1], '0.8');
+    assert.equal(miniArgs.includes('--no-op-offload'), false);
     assert.equal(miniArgs.includes('--spec-type'), false);
     assert.equal(miniArgs.includes('-dev'), false);
     assert.equal(miniArgs.includes('--jinja'), true);
-    assert.equal(miniArgs[miniArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(4));
+    assert.equal(miniArgs[miniArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(0));
+
+    // Explicit inkling_moe_ot is honored verbatim without forcing --moe-cache-mib
+    const customArgs = llama.buildArgs(
+      { ...DEFAULTS, inkling_moe_ot: 'blk\\.0\\.ffn_.*_exps\\.=CPU' },
+      '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
+      null,
+      { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' },
+      { gpuCoreCount: 0, kvType: 'f16', moeCacheMib: 1984, opOffload: true }
+    );
+    assert.equal(customArgs[customArgs.indexOf('-ot') + 1], 'blk\\.0\\.ffn_.*_exps\\.=CPU');
+    assert.equal(customArgs.includes('--moe-cache-mib'), false);
+    assert.equal(customArgs.includes('--no-op-offload'), true);
 
     const smallArgs = llama.buildArgs(
       { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
@@ -192,7 +207,7 @@ describe('llama launch environment & args', () => {
     assert.equal(smallArgs[smallArgs.indexOf('-fa') + 1], 'on');
   });
 
-  it('sizes Inkling 2 Mini GPU core layers with WDDM browser headroom and falls back to q4_0 KV at high ctx', () => {
+  it('plans WDDM-safe dynamic GPU MoE cache on 8 GiB GTX 1070 Ti and static 9-core + cache on 16 GiB GPU', () => {
     const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 9 };
     // Real GTX 1070 Ti desktop state from profile_report.json: 6378 free / 8192 total
     const winPlan = llama.chooseInkling2MiniGpuPlan({
@@ -203,10 +218,13 @@ describe('llama launch environment & args', () => {
       platform: 'win32',
     });
     assert.equal(winPlan.kvType, 'f16');
-    assert.equal(winPlan.gpuCoreCount, 4);
-    assert.ok(winPlan.estCudaMib <= 4978, `expected <=4978 MiB, got ${winPlan.estCudaMib}`);
+    assert.equal(winPlan.gpuCoreCount, 0);
+    assert.equal(winPlan.opOffload, true);
+    assert.equal(winPlan.moeCacheCpuShare, 0.8);
+    assert.equal(winPlan.moeCacheMib, 1984);
+    assert.ok(winPlan.estCudaMib + 650 <= 4978, `peak prefill ${winPlan.estCudaMib + 650} should stay <= 4978 MiB`);
 
-    // 16 GiB GPU fits all 9 core layers + F16 KV
+    // 16 GiB GPU fits all 9 core layers statically + dynamic cache for prelude/epilogue
     const bigPlan = llama.chooseInkling2MiniGpuPlan({
       freeVramMib: 14000,
       totalVramMib: 16384,
@@ -216,8 +234,10 @@ describe('llama launch environment & args', () => {
     });
     assert.equal(bigPlan.kvType, 'f16');
     assert.equal(bigPlan.gpuCoreCount, 9);
+    assert.equal(bigPlan.opOffload, true);
+    assert.ok(bigPlan.moeCacheMib >= 4096);
 
-    // 32k ctx on 8 GiB desktop falls back to q4_0 KV so core layers stay >= 4
+    // 32k ctx on 8 GiB desktop falls back to q4_0 KV so dynamic MoE cache stays roomy
     const bigCtxPlan = llama.chooseInkling2MiniGpuPlan({
       freeVramMib: 6378,
       totalVramMib: 8192,
@@ -226,7 +246,7 @@ describe('llama launch environment & args', () => {
       platform: 'win32',
     });
     assert.equal(bigCtxPlan.kvType, 'q4_0');
-    assert.ok(bigCtxPlan.gpuCoreCount >= 4);
+    assert.ok(bigCtxPlan.moeCacheMib >= 1536);
   });
 
   it('reads Inkling 2 GGUF tensor layout and array-valued head_count while skipping tokenizer arrays', () => {

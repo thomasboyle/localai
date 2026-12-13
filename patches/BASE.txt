@@ -9,11 +9,15 @@ Inkling 2 CUDA kernels & GP104 patches
   kernels/inkling2.cuh
   patches/llama.cpp.patch includes:
     - ggml/src/ggml-cuda/inkling2.cu (GP104-tuned situ, short_conv, depth_mix, and F32/F16/BF16/Q8_0 loop_ctrl)
+    - ggml/src/ggml-cuda/common.cuh (branchless IEEE-754 ue4m3 & f8_e4m3 -> FP32 replacing slow Pascal libm ldexpf() in NVFP4 MMQ/MMVQ)
+    - ggml/src/ggml-cuda/vecdotq.cuh (single 32-bit scale load + hoisted q8_1 scale + FMA in vec_dot_nvfp4_q8_1)
+    - ggml/src/ggml-cuda/mmq-load-tiles.cuh (single 32-bit scale load + hoisted row offsets in ggml_cuda_mmq_load_tiles_nvfp4)
+    - ggml/src/ggml-cuda/mmvq.cu (2-row-per-block NVFP4 decode on Pascal sm_61 + batch cap 4->5)
     - ggml/src/ggml-cuda/fusion.cu (loop_ctrl fusion for F32/F16/BF16/Q8_0 weights)
     - ggml/src/ggml-cuda/fattn.cu & fattn-vec.cuh (in-place Q4_0 KV vec attention for T<=8 indexed-bias spec decode)
     - ggml/src/ggml-cuda/norm.cu (single-pass register-resident float4 l2_clip_f32_reg128)
-    - ggml/src/ggml-cuda/mmvq.cu (GP104 NVFP4 MoE MMVQ batch cap 4->5 for ngram-4 spec verify)
-    - ggml/src/ggml-cpu/* (AVX2 NVFP4 & Q8_0 multi-row/multi-col CPU MoE offload with prefetch & 2-3 col strips)
+    - ggml/src/ggml-cpu/* (AVX2 NVFP4, Q8_0, and Q5_K multi-row GEMV / multi-col strip GEMM CPU MoE offload with prefetch)
+    - src/llama-moe-cache.cpp (deduplicate shared physical expert tensors across inkling2_loop passes -> 3x effective LRU cache slots & cross-pass hits)
     - Note: Pascal CUDA graphs remain disabled (upstream < VOLTA gate); GP104 profiling showed +35% faster decode with CUDA graphs off on hybrid CPU/GPU MoE.
 
 Apply from the project root with:

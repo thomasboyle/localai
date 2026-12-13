@@ -970,6 +970,64 @@ def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
                      "-ot", CORE4_INKLING_MINI_OT],
             "env": {},
         },
+        {
+            "id": "A8_new_ui_default",
+            "desc": "Static 4 core GPU layers, F16 KV, Pascal CUDA graphs OFF, --no-op-offload",
+            "args": [*base_common, "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                     "-ot", CORE4_INKLING_MINI_OT],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+        },
+        {
+            "id": "A9_op_offload_f16kv",
+            "desc": "Static 4 core GPU layers, F16 KV, graphs OFF, WITH --op-offload (GPU prefill)",
+            "args": [
+                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
+                "--load-mode", "none", "-ub", "512",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", CORE4_INKLING_MINI_OT,
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "GGML_OP_OFFLOAD_MIN_BATCH": "32"},
+        },
+        {
+            "id": "A10_moe_cache_2048_c80",
+            "desc": "Dynamic 2048 MiB GPU MoE cache (cpu_share=0.80) + F16 KV + --op-offload + graphs OFF",
+            "args": [
+                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
+                "--load-mode", "none", "-ub", "512",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "2048", "--moe-cache-cpu-share", "0.80",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 24,
+        },
+        {
+            "id": "A11_moe_cache_2048_c50",
+            "desc": "Dynamic 2048 MiB GPU MoE cache (cpu_share=0.50) + F16 KV + --op-offload + graphs OFF",
+            "args": [
+                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
+                "--load-mode", "none", "-ub", "512",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "2048", "--moe-cache-cpu-share", "0.50",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 24,
+        },
+        {
+            "id": "A12_moe_cache_2048_c80_ngram",
+            "desc": "Dynamic 2048 MiB MoE cache (cpu_share=0.80) + ngram-mod spec decode + F16 KV + graphs OFF",
+            "args": [
+                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
+                "--load-mode", "none", "-ub", "512",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "2048", "--moe-cache-cpu-share", "0.80",
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 24,
+        },
     ]
 
 
@@ -1011,12 +1069,13 @@ def run_ab_case(
             if not ok:
                 bench = {"error": f"server start failed: {reason}"}
             else:
+                warmup_n = int(case.get("warmup_tokens") or 4)
                 stream_benchmark(
                     port,
                     "/completion",
-                    {"prompt": "Hello", "n_predict": 4, "temperature": 0, "cache_prompt": False, "stream": True},
+                    {"prompt": "Explain CPU and GPU memory hierarchies briefly.", "n_predict": warmup_n, "temperature": 0, "cache_prompt": False, "stream": True},
                     timeout_s=90.0,
-                    decode_budget_s=20.0,
+                    decode_budget_s=25.0,
                     target_pid=proc.pid,
                 )
                 bench = stream_benchmark(

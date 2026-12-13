@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 594da26..a4737fd 100644
+index 594da26..fa2f8bd 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
 @@ -1083,6 +1083,47 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
@@ -60,7 +60,11 @@ index 594da26..a4737fd 100644
 -
 -    __m256 accum = _mm256_setzero_ps();
 -    for(; ib < nb; ib++){
--
++    // single row: nothing to share, so the signed table + sign trick beats the bias trick here
++    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)kvalues_fp4));
++    const __m256i m4b256    = _mm256_set1_epi8(0x0f);
++    const __m256i mone      = _mm256_set1_epi16(1);
+ 
 -        const __m128i q4bits_01 = _mm_loadu_si128((const __m128i *)(x[ib].qs + 0));
 -        const __m128i q4bits_23 = _mm_loadu_si128((const __m128i *)(x[ib].qs + 16));
 -
@@ -92,11 +96,7 @@ index 594da26..a4737fd 100644
 -
 -        const __m256 scales01 = _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0));
 -        const __m256 scales23 = _mm256_set_m128(_mm_set1_ps(s3), _mm_set1_ps(s2));
-+    // single row: nothing to share, so the signed table + sign trick beats the bias trick here
-+    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)kvalues_fp4));
-+    const __m256i m4b256    = _mm256_set1_epi8(0x0f);
-+    const __m256i mone      = _mm256_set1_epi16(1);
- 
+-
 -        accum = _mm256_fmadd_ps(scales01, _mm256_cvtepi32_ps(p_1), accum);
 -        accum = _mm256_fmadd_ps(scales23, _mm256_cvtepi32_ps(p_2), accum);
 +    __m256 accum0 = _mm256_setzero_ps();
@@ -624,8 +624,270 @@ index 594da26..a4737fd 100644
  void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      assert(nrc == 1);
      UNUSED(nrc);
+@@ -2505,6 +3015,261 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ #endif
+ }
+ 
++#if defined(__AVX2__)
++static inline __m256i q5_K_unpack_scales_avx2(const uint8_t * GGML_RESTRICT scales) {
++    static const uint32_t kmask1 = 0x3f3f3f3f;
++    static const uint32_t kmask2 = 0x0f0f0f0f;
++    static const uint32_t kmask3 = 0x03030303;
++    uint32_t utmp[4];
++    memcpy(utmp, scales, 12);
++    utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++    const uint32_t uaux = utmp[1] & kmask1;
++    utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++    utmp[2] = uaux;
++    utmp[0] &= kmask1;
++    return _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
++}
++
++static inline int32_t q5_K_min_dot_avx2(const __m128i mins128, const __m128i q8s) {
++    const __m128i mzero = _mm_setzero_si128();
++    const __m128i prod  = _mm_madd_epi16(mins128, q8s);
++    const __m128i hsum  = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
++    return _mm_extract_epi32(hsum, 0);
++}
++
++// Extract bit `b` (0..7) of each byte in `hbits` into bit 4 (0x10) with a single immediate shift.
++#define Q5K_HBIT_0(h) _mm256_slli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x01)), 4)
++#define Q5K_HBIT_1(h) _mm256_slli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x02)), 3)
++#define Q5K_HBIT_2(h) _mm256_slli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x04)), 2)
++#define Q5K_HBIT_3(h) _mm256_slli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x08)), 1)
++#define Q5K_HBIT_4(h) _mm256_and_si256((h), _mm256_set1_epi8((char)0x10))
++#define Q5K_HBIT_5(h) _mm256_srli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x20)), 1)
++#define Q5K_HBIT_6(h) _mm256_srli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x40)), 2)
++#define Q5K_HBIT_7(h) _mm256_srli_epi16(_mm256_and_si256((h), _mm256_set1_epi8((char)0x80)), 3)
++#define Q5K_HBIT_TO_4(hbits, b) Q5K_HBIT_##b(hbits)
++
++static inline void ggml_gemv_q5_K_q8_K_2x1_avx2(
++    int nb,
++    float * GGML_RESTRICT dst,
++    const block_q5_K * GGML_RESTRICT x0,
++    const block_q5_K * GGML_RESTRICT x1,
++    const block_q8_K * GGML_RESTRICT y) {
++
++    const __m256i m4 = _mm256_set1_epi8(0xF);
++    __m256 acc0 = _mm256_setzero_ps();
++    __m256 acc1 = _mm256_setzero_ps();
++    float summs0 = 0.0f;
++    float summs1 = 0.0f;
++
++    for (int i = 0; i < nb; ++i) {
++        if (i + 2 < nb) {
++            _mm_prefetch((const char *)(x0 + i + 2), _MM_HINT_T0);
++            _mm_prefetch((const char *)(x1 + i + 2), _MM_HINT_T0);
++        }
++        const float dy = y[i].d;
++        const __m256i q8sums = _mm256_loadu_si256((const __m256i *)y[i].bsums);
++        const __m128i q8s    = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
++
++        const __m256i ms0 = q5_K_unpack_scales_avx2(x0[i].scales);
++        const __m256i ms1 = q5_K_unpack_scales_avx2(x1[i].scales);
++        summs0 += (-dy * GGML_CPU_FP16_TO_FP32(x0[i].dmin)) * q5_K_min_dot_avx2(_mm256_extracti128_si256(ms0, 1), q8s);
++        summs1 += (-dy * GGML_CPU_FP16_TO_FP32(x1[i].dmin)) * q5_K_min_dot_avx2(_mm256_extracti128_si256(ms1, 1), q8s);
++
++        const __m128i sc0_128 = _mm256_extracti128_si256(ms0, 0);
++        const __m128i sc1_128 = _mm256_extracti128_si256(ms1, 0);
++        const __m256i scales0 = MM256_SET_M128I(sc0_128, sc0_128);
++        const __m256i scales1 = MM256_SET_M128I(sc1_128, sc1_128);
++
++        const __m256i hbits0 = _mm256_loadu_si256((const __m256i *)x0[i].qh);
++        const __m256i hbits1 = _mm256_loadu_si256((const __m256i *)x1[i].qh);
++
++        const uint8_t * GGML_RESTRICT q5_p0 = x0[i].qs;
++        const uint8_t * GGML_RESTRICT q5_p1 = x1[i].qs;
++        const int8_t  * GGML_RESTRICT q8_p  = y[i].qs;
++
++        __m256i sumi0 = _mm256_setzero_si256();
++        __m256i sumi1 = _mm256_setzero_si256();
++
++#define Q5K_2X1_STEP(j, b0, b1) do {                                                              \
++            const __m256i q8_0 = _mm256_loadu_si256((const __m256i *)(q8_p + 64*(j) +  0));       \
++            const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)(q8_p + 64*(j) + 32));       \
++            const __m256i sh0  = get_scale_shuffle_k4(2*(j) + 0);                                 \
++            const __m256i sh1  = get_scale_shuffle_k4(2*(j) + 1);                                 \
++                                                                                                  \
++            const __m256i qb0  = _mm256_loadu_si256((const __m256i *)(q5_p0 + 32*(j)));           \
++            const __m256i a0_0 = _mm256_add_epi8(_mm256_and_si256(qb0, m4), Q5K_HBIT_TO_4(hbits0, b0)); \
++            const __m256i a0_1 = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(qb0, 4), m4), Q5K_HBIT_TO_4(hbits0, b1)); \
++            const __m256i p0_0 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales0, sh0), _mm256_maddubs_epi16(a0_0, q8_0)); \
++            const __m256i p0_1 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales0, sh1), _mm256_maddubs_epi16(a0_1, q8_1)); \
++            sumi0 = _mm256_add_epi32(sumi0, _mm256_add_epi32(p0_0, p0_1));                        \
++                                                                                                  \
++            const __m256i qb1  = _mm256_loadu_si256((const __m256i *)(q5_p1 + 32*(j)));           \
++            const __m256i a1_0 = _mm256_add_epi8(_mm256_and_si256(qb1, m4), Q5K_HBIT_TO_4(hbits1, b0)); \
++            const __m256i a1_1 = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(qb1, 4), m4), Q5K_HBIT_TO_4(hbits1, b1)); \
++            const __m256i p1_0 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales1, sh0), _mm256_maddubs_epi16(a1_0, q8_0)); \
++            const __m256i p1_1 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales1, sh1), _mm256_maddubs_epi16(a1_1, q8_1)); \
++            sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p1_0, p1_1));                        \
++        } while (0)
++
++        Q5K_2X1_STEP(0, 0, 1);
++        Q5K_2X1_STEP(1, 2, 3);
++        Q5K_2X1_STEP(2, 4, 5);
++        Q5K_2X1_STEP(3, 6, 7);
++#undef Q5K_2X1_STEP
++
++        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(dy * GGML_CPU_FP16_TO_FP32(x0[i].d)), _mm256_cvtepi32_ps(sumi0), acc0);
++        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(dy * GGML_CPU_FP16_TO_FP32(x1[i].d)), _mm256_cvtepi32_ps(sumi1), acc1);
++    }
++
++    dst[0] = hsum_float_8(acc0) + summs0;
++    dst[1] = hsum_float_8(acc1) + summs1;
++}
++
++static void ggml_gemm_q5_K_q8_K_stripN_avx2(
++    int nb, int n_rows, int nc,
++    float * const * dst_cols, int64_t dst_row_off,
++    const char * vx, size_t bx,
++    const void * const * vy_cols) {
++
++    const __m256i m4 = _mm256_set1_epi8(0xF);
++    const block_q8_K * y0 = (const block_q8_K *)vy_cols[0];
++    const block_q8_K * y1 = (const block_q8_K *)vy_cols[1];
++    const block_q8_K * y2 = nc >= 3 ? (const block_q8_K *)vy_cols[2] : NULL;
++    const block_q8_K * y3 = nc >= 4 ? (const block_q8_K *)vy_cols[3] : NULL;
++
++    for (int r = 0; r < n_rows; ++r) {
++        const block_q5_K * x = (const block_q5_K *)(vx + (size_t)r * bx);
++        if (r + 1 < n_rows) {
++            _mm_prefetch(vx + (size_t)(r + 1) * bx, _MM_HINT_T0);
++        }
++        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
++        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
++        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++
++        for (int i = 0; i < nb; ++i) {
++            if (i + 2 < nb) {
++                _mm_prefetch((const char *)(x + i + 2), _MM_HINT_T0);
++            }
++            const float dx    = GGML_CPU_FP16_TO_FP32(x[i].d);
++            const float dxmin = -GGML_CPU_FP16_TO_FP32(x[i].dmin);
++
++            const __m256i ms      = q5_K_unpack_scales_avx2(x[i].scales);
++            const __m128i mins128 = _mm256_extracti128_si256(ms, 1);
++            const __m128i sc128   = _mm256_extracti128_si256(ms, 0);
++            const __m256i scales  = MM256_SET_M128I(sc128, sc128);
++            const __m256i hbits   = _mm256_loadu_si256((const __m256i *)x[i].qh);
++            const uint8_t * q5_p  = x[i].qs;
++
++#define Q5K_MIN_COL(yp, sm) do {                                                                  \
++                const __m256i q8sums = _mm256_loadu_si256((const __m256i *)(yp)[i].bsums);        \
++                const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1)); \
++                (sm) += ((yp)[i].d * dxmin) * q5_K_min_dot_avx2(mins128, q8s);                    \
++            } while (0)
++
++            Q5K_MIN_COL(y0, s0);
++            Q5K_MIN_COL(y1, s1);
++            if (y2) Q5K_MIN_COL(y2, s2);
++            if (y3) Q5K_MIN_COL(y3, s3);
++#undef Q5K_MIN_COL
++
++            __m256i si0 = _mm256_setzero_si256(), si1 = _mm256_setzero_si256();
++            __m256i si2 = _mm256_setzero_si256(), si3 = _mm256_setzero_si256();
++
++#define Q5K_COL_DOT(yp, j, q5_0, q5_1, sc_0, sc_1, si) do {                                       \
++                const __m256i q8_0 = _mm256_loadu_si256((const __m256i *)((yp)[i].qs + 64*(j) +  0)); \
++                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)((yp)[i].qs + 64*(j) + 32)); \
++                const __m256i p0 = _mm256_madd_epi16((sc_0), _mm256_maddubs_epi16((q5_0), q8_0)); \
++                const __m256i p1 = _mm256_madd_epi16((sc_1), _mm256_maddubs_epi16((q5_1), q8_1)); \
++                (si) = _mm256_add_epi32((si), _mm256_add_epi32(p0, p1));                          \
++            } while (0)
++
++#define Q5K_STRIP_J(j, b0, b1) do {                                                               \
++                const __m256i sc_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*(j) + 0)); \
++                const __m256i sc_1 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*(j) + 1)); \
++                const __m256i qb   = _mm256_loadu_si256((const __m256i *)(q5_p + 32*(j)));        \
++                const __m256i q5_0 = _mm256_add_epi8(_mm256_and_si256(qb, m4), Q5K_HBIT_TO_4(hbits, b0)); \
++                const __m256i q5_1 = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(qb, 4), m4), Q5K_HBIT_TO_4(hbits, b1)); \
++                Q5K_COL_DOT(y0, j, q5_0, q5_1, sc_0, sc_1, si0);                                  \
++                Q5K_COL_DOT(y1, j, q5_0, q5_1, sc_0, sc_1, si1);                                  \
++                if (y2) Q5K_COL_DOT(y2, j, q5_0, q5_1, sc_0, sc_1, si2);                          \
++                if (y3) Q5K_COL_DOT(y3, j, q5_0, q5_1, sc_0, sc_1, si3);                          \
++            } while (0)
++
++            Q5K_STRIP_J(0, 0, 1);
++            Q5K_STRIP_J(1, 2, 3);
++            Q5K_STRIP_J(2, 4, 5);
++            Q5K_STRIP_J(3, 6, 7);
++#undef Q5K_STRIP_J
++#undef Q5K_COL_DOT
++
++            a0 = _mm256_fmadd_ps(_mm256_set1_ps(y0[i].d * dx), _mm256_cvtepi32_ps(si0), a0);
++            a1 = _mm256_fmadd_ps(_mm256_set1_ps(y1[i].d * dx), _mm256_cvtepi32_ps(si1), a1);
++            if (y2) a2 = _mm256_fmadd_ps(_mm256_set1_ps(y2[i].d * dx), _mm256_cvtepi32_ps(si2), a2);
++            if (y3) a3 = _mm256_fmadd_ps(_mm256_set1_ps(y3[i].d * dx), _mm256_cvtepi32_ps(si3), a3);
++        }
++
++        dst_cols[0][dst_row_off + r] = hsum_float_8(a0) + s0;
++        dst_cols[1][dst_row_off + r] = hsum_float_8(a1) + s1;
++        if (y2) dst_cols[2][dst_row_off + r] = hsum_float_8(a2) + s2;
++        if (y3) dst_cols[3][dst_row_off + r] = hsum_float_8(a3) + s3;
++    }
++}
++#undef Q5K_HBIT_TO_4
++#undef Q5K_HBIT_0
++#undef Q5K_HBIT_1
++#undef Q5K_HBIT_2
++#undef Q5K_HBIT_3
++#undef Q5K_HBIT_4
++#undef Q5K_HBIT_5
++#undef Q5K_HBIT_6
++#undef Q5K_HBIT_7
++#endif
++
++void ggml_mul_mat_q5_K_q8_K_chunk(
++    int n, int n_rows, int n_cols,
++    float * const * dst_cols, int64_t dst_row_off,
++    const char * vx, size_t bx,
++    const void * const * vy_cols) {
++
++#if defined(__AVX2__)
++    const int nb = n / QK_K;
++    if (n_cols == 1) {
++        float * dst = dst_cols[0] + dst_row_off;
++        const block_q8_K * y = (const block_q8_K *)vy_cols[0];
++        int r = 0;
++        for (; r + 2 <= n_rows; r += 2) {
++            ggml_gemv_q5_K_q8_K_2x1_avx2(
++                nb, dst + r,
++                (const block_q5_K *)(vx + (size_t)(r + 0) * bx),
++                (const block_q5_K *)(vx + (size_t)(r + 1) * bx),
++                y);
++        }
++        for (; r < n_rows; ++r) {
++            ggml_vec_dot_q5_K_q8_K(n, &dst[r], 0, vx + (size_t)r * bx, 0, y, 0, 1);
++        }
++        return;
++    }
++
++    int c = 0;
++    for (; c + 4 <= n_cols; c += 4) {
++        ggml_gemm_q5_K_q8_K_stripN_avx2(nb, n_rows, 4, dst_cols + c, dst_row_off, vx, bx, vy_cols + c);
++    }
++    const int rem = n_cols - c;
++    if (rem >= 2) {
++        ggml_gemm_q5_K_q8_K_stripN_avx2(nb, n_rows, rem, dst_cols + c, dst_row_off, vx, bx, vy_cols + c);
++    } else if (rem == 1) {
++        ggml_mul_mat_q5_K_q8_K_chunk(n, n_rows, 1, dst_cols + c, dst_row_off, vx, bx, vy_cols + c);
++    }
++#else
++    for (int c = 0; c < n_cols; ++c) {
++        float * dst = dst_cols[c] + dst_row_off;
++        for (int r = 0; r < n_rows; ++r) {
++            ggml_vec_dot_q5_K_q8_K(n, &dst[r], 0, vx + (size_t)r * bx, 0, vy_cols[c], 0, 1);
++        }
++    }
++#endif
++}
++
+ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     assert(n % QK_K == 0);
+     assert(nrc == 1);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 56943f0..ebc95a5 100644
+index 56943f0..4a13ff2 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1230,6 +1230,40 @@ static void ggml_compute_forward_mul_mat_one_chunk(
@@ -686,11 +948,11 @@ index 56943f0..ebc95a5 100644
      if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {
          // distribute the thread work across the inner or outer loop based on which one is larger
          nchunk0 = nr0 > nr1 ? nth : 1; // parallelize by src0 rows
-@@ -1592,6 +1636,33 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1595,6 +1639,35 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
+     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
  
-     const enum ggml_type type = src0->type;
- 
-+    if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0) {
++    if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K) {
 +        const int n_rows = (int)(ir0_end - ir0_start);
 +        const char * vx  = src0_cur + ir0_start * nb01;
 +        for (int64_t c0 = ir1_start; c0 < ir1_end; c0 += 32) {
@@ -703,29 +965,31 @@ index 56943f0..ebc95a5 100644
 +                const int64_t i11 = id % ne11;
 +                const int64_t i12 = row_mapping.i2;
 +                vy_cols[c] = (const char *) wdata +
-+                    (src1_cont || src1->type != GGML_TYPE_Q8_0
++                    (src1_cont || src1->type != vec_dot_type
 +                    ? (i11      + i12*ne11)*row_size
 +                    : (i11*nb11 + i12*nb12));
 +                dst_cols[c] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
 +            }
 +            if (type == GGML_TYPE_NVFP4) {
 +                ggml_mul_mat_nvfp4_q8_0_chunk((int)ne00, n_rows, n_c, dst_cols, ir0_start, vx, nb01, vy_cols);
-+            } else {
++            } else if (type == GGML_TYPE_Q8_0) {
 +                ggml_mul_mat_q8_0_q8_0_chunk((int)ne00, n_rows, n_c, dst_cols, ir0_start, vx, nb01, vy_cols);
++            } else {
++                ggml_mul_mat_q5_K_q8_K_chunk((int)ne00, n_rows, n_c, dst_cols, ir0_start, vx, nb01, vy_cols);
 +            }
 +        }
 +        return;
 +    }
 +
-     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
-     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+     const int64_t blck_0 = 16;
+     const int64_t blck_1 = 16;
  
-@@ -1849,7 +1920,13 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1849,7 +1922,13 @@ static void ggml_compute_forward_mul_mat_id(
          int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
          int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
  
 -        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
-+        if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0) {
++        if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K) {
 +            const int64_t target_chunks = (int64_t)nth * 3;
 +            const int64_t max_chunks = (nr0 + 15) / 16;
 +            nchunk0 = MIN(MAX(target_chunks, (int64_t)nth), max_chunks);
@@ -736,18 +1000,84 @@ index 56943f0..ebc95a5 100644
              nchunk1 = nr0 > nr1 ? 1 : nth;
          }
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index f04be52..4268f11 100644
+index f04be52..e832b74 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
-@@ -50,6 +50,8 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -50,6 +50,9 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
  
  void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 +void ggml_mul_mat_nvfp4_q8_0_chunk(int n, int n_rows, int n_cols, float * const * dst_cols, int64_t dst_row_off, const char * vx, size_t bx, const void * const * vy_cols);
 +void ggml_mul_mat_q8_0_q8_0_chunk(int n, int n_rows, int n_cols, float * const * dst_cols, int64_t dst_row_off, const char * vx, size_t bx, const void * const * vy_cols);
++void ggml_mul_mat_q5_K_q8_K_chunk(int n, int n_rows, int n_cols, float * const * dst_cols, int64_t dst_row_off, const char * vx, size_t bx, const void * const * vy_cols);
  
  void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 08b0d07..2513b86 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -961,18 +961,15 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
+     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
+     return static_cast<float>(xf) / 2;
+ #else
+-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
+-        return 0.0f;
+-    }
+-    const int exp = (x >> 3) & 0xF;
+-    const int man = x & 0x7;
+-    float raw;
+-    if (exp == 0) {
+-        raw = ldexpf((float) man, -9);
+-    } else {
+-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+-    }
+-    return static_cast<float>(raw / 2);
++    // Branchless IEEE-754 conversion (avoids slow ~30-instr libm ldexpf() on Pascal sm_61):
++    // normal: (1 + man/8) * 2^(exp - 7) / 2 = (1 + man/8) * 2^((exp + 119) - 127)
++    // subnormal (exp == 0): man * 2^-9 / 2 = man * 2^-10; NaN (0x7F/0xFF) -> 0.0f.
++    const uint32_t m = x & 0x7Fu;
++    const float sub  = (float) (m & 7u) * (1.0f / 1024.0f);
++    const uint32_t norm_bits = (m << 20) + (119u << 23);
++    float norm;
++    memcpy(&norm, &norm_bits, sizeof(float));
++    return (m == 0x7Fu) ? 0.0f : ((m < 8u) ? sub : norm);
+ #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
+ #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
+ }
+@@ -983,20 +980,22 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
+     xf.__x = x;
+     return static_cast<float>(xf);
+ #else
+-    const uint8_t magnitude = x & 0x7F;
+-    if (magnitude == 0x7F) {
++    const uint32_t mag = x & 0x7Fu;
++    if (mag == 0x7Fu) {
+         return NAN;
+     }
+-
+-    const int exp = (magnitude >> 3) & 0x0F;
+-    const int man = magnitude & 0x07;
+-    float value;
+-    if (exp == 0) {
+-        value = ldexpf((float) man, -9);
++    const uint32_t sign = (uint32_t) (x & 0x80u) << 24;
++    uint32_t bits;
++    if (mag < 8u) {
++        const float sub = (float) mag * (1.0f / 512.0f);
++        memcpy(&bits, &sub, sizeof(float));
+     } else {
+-        value = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
++        bits = (mag << 20) + (120u << 23);
+     }
+-    return x & 0x80 ? -value : value;
++    bits |= sign;
++    float value;
++    memcpy(&value, &bits, sizeof(float));
++    return value;
+ #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ }
+ 
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
 index 0ea46cc..b348cd2 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
@@ -2987,8 +3317,53 @@ index 53df40a..e36dcc2 100644
 +        }
      }
  }
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+index 9a5a6a4..4b66875 100644
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -1754,27 +1754,27 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
+ 
+         const block_nvfp4 * bxi = ggml_cuda_mmq_x_row<block_nvfp4, has_fusion>(x, x_gate, kb0, i, stride) + kbx;
+         const uint32_t * __restrict__ src_qs = reinterpret_cast<const uint32_t *>(bxi->qs);
++        const uint32_t d4 = *(const uint32_t *) bxi->d;
+         const int kqs = 16 * kbx;
+         const int ksc = 4 * kbx;
++#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++        int   * x_qs_row = x_qs + i*sram_stride + kqs;
++        float * x_df_row = x_df + i*sram_stride + ksc;
++#else
++        int   * x_qs_row = x_qs + i * (2 * MMQ_TILE_NE_K + 1) + kqs;
++        float * x_df_row = x_df + i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc;
++#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+ 
+ #pragma unroll
+         for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
+             const int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
+             const int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kvalues_mxfp4);
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+-            x_qs[i*sram_stride + kqs + 4 * sub + 0] = q0.x;
+-            x_qs[i*sram_stride + kqs + 4 * sub + 1] = q1.x;
+-            x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
+-            x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
+-            x_df[i*sram_stride + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+-#else
+-            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 0] = q0.x;
+-            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 1] = q1.x;
+-            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 2] = q0.y;
+-            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 3] = q1.y;
+-            x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++            x_qs_row[4 * sub + 0] = q0.x;
++            x_qs_row[4 * sub + 1] = q1.x;
++            x_qs_row[4 * sub + 2] = q0.y;
++            x_qs_row[4 * sub + 3] = q1.y;
++            x_df_row[sub]         = ggml_cuda_ue4m3_to_fp32((uint8_t) (d4 >> (8 * sub)));
+         }
+     }
+ }
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 5a4a610..bc537c4 100644
+index 5a4a610..eb5fb1f 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -173,7 +173,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_pascal_older(gg
@@ -3000,6 +3375,14 @@ index 5a4a610..bc537c4 100644
          case GGML_TYPE_Q2_K:    return 4;
          case GGML_TYPE_Q3_K:    return 4;
          case GGML_TYPE_Q4_0:    return 6;
+@@ -644,6 +644,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+         case GGML_TYPE_Q3_K:
+         case GGML_TYPE_IQ1_S:
+         case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_NVFP4:
+             return true;
+         default:
+             return false;
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
 index f646271..6175364 100644
 --- a/ggml/src/ggml-cuda/norm.cu
@@ -3096,3 +3479,270 @@ index f646271..6175364 100644
          const ggml_cuda_kernel_launch_params params(blocks_num, dim3(WARP_SIZE, 1, 1), 0, stream);
          ggml_cuda_kernel_launch(l2_clip_f32<WARP_SIZE, has_w, has_f>, params, x, w, f, dst, ncols, nchannels, nsamples,
                  stride_row, stride_channel, stride_sample, w_stride_row, w_stride_channel, w_stride_sample,
+diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
+index d5ff93b..625cf9b 100644
+--- a/ggml/src/ggml-cuda/vecdotq.cuh
++++ b/ggml/src/ggml-cuda/vecdotq.cuh
+@@ -338,15 +338,18 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+                                         const int32_t & iqs) {
+ 
+     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
++    // block_nvfp4 is 36 bytes (4-byte aligned), so d[4] at offset 0 can be loaded in one 32-bit LDG.
++    const uint32_t d4 = *(const uint32_t *) bq4->d;
++    // VDR_NVFP4_Q8_1_MMVQ == 4 processes 2 adjacent 16-element sub-blocks inside the same block_q8_1.
++    const block_q8_1 * bq8 = bq8_1 + (iqs >> 2);
+     float sum = 0.0f;
+ #pragma unroll
+     for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
+         const int32_t iqs0 = iqs + 2*i;
+         const int32_t iqs1 = iqs0 + 1;
+-        const int32_t is = iqs0 >> 1;
++        const int32_t is   = iqs0 >> 1;
+         const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
+         const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+-        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+         const int32_t i8 = ((is & 1) << 2);
+ 
+         int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
+@@ -354,11 +357,11 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
+         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
+ 
+-        const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
+-        sum += d * float(sumi);
++        const float d = ggml_cuda_ue4m3_to_fp32((uint8_t) (d4 >> (8 * is)));
++        sum = __fmaf_rn(d, float(sumi), sum);
+     }
+ 
+-    return sum;
++    return sum * __low2float(bq8->ds);
+ }
+ #define VDR_Q2_K_Q8_1_MMVQ 2
+ #define VDR_Q2_K_Q8_1_MMQ  4
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index db30860..865cbcd 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -343,6 +343,7 @@ struct llama_moe_cache::impl {
+         int32_t id;                       // device
+         std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
+         std::vector<int32_t> layers;
++        size_t n_phys_layers = 0;         // unique physical layers (shared looped layers count once)
+         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
+         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
+         std::vector<llama_moe_cache_scales> scale_banks;
+@@ -353,7 +354,8 @@ struct llama_moe_cache::impl {
+     };
+ 
+     struct layer {
+-        int32_t ig = -1;                    // -1 if the layer is not cached
++        int32_t ig   = -1;                  // -1 if the layer is not cached
++        int32_t phys = -1;                  // physical owner layer sharing the same host expert tensors
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
+         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
+@@ -432,12 +434,21 @@ struct llama_moe_cache::impl {
+         }
+ 
+         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
++        // Looped architectures (e.g. inkling2_loop) share physical expert tensors across multiple layer slots:
++        // deduplicate physical weights so all loop passes share the same LRU keys and VRAM slots (3x effective capacity).
++        std::unordered_map<const ggml_tensor *, int32_t> first_layer_of;
+         for (size_t il = 0; il < model.layers.size(); ++il) {
+             std::vector<llama_moe_cache_scales> scales;
+             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                 continue;
+             }
++            const auto it_first = first_layer_of.find(experts[0]);
++            const bool is_alias = it_first != first_layer_of.end();
++            layers[il].phys = is_alias ? it_first->second : (int32_t) il;
++            if (!is_alias) {
++                first_layer_of[experts[0]] = (int32_t) il;
++            }
+             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
+             size_t n_scalar = 0;
+             for (size_t ip = 0; ip < experts.size(); ++ip) {
+@@ -469,11 +480,14 @@ struct llama_moe_cache::impl {
+                 it->scale_rows = scale_rows;
+             }
+             it->layers.push_back(il);
+-            it->n_scalar += n_scalar;
+-            for (size_t ip = 0; ip < experts.size(); ++ip) {
+-                const size_t bytes = ggml_nbytes(experts[ip]) + (scale_rows[ip][0] + scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
+-                it->host_bytes         += bytes;
+-                devices[id].host_bytes += bytes;
++            if (!is_alias) {
++                it->n_phys_layers++;
++                it->n_scalar += n_scalar;
++                for (size_t ip = 0; ip < experts.size(); ++ip) {
++                    const size_t bytes = ggml_nbytes(experts[ip]) + (scale_rows[ip][0] + scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
++                    it->host_bytes         += bytes;
++                    devices[id].host_bytes += bytes;
++                }
+             }
+         }
+         if (groups.empty()) {
+@@ -544,12 +558,12 @@ struct llama_moe_cache::impl {
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+-            const int32_t max_slots = g.layers.size()*n_expert;
++            const int32_t max_slots = g.n_phys_layers*n_expert;
+             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+                 g.n_slots++;
+             }
+             if (g.n_slots < n_expert_used) {
+-                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
++                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.n_phys_layers);
+                 g.n_slots = 0;
+                 continue;
+             }
+@@ -558,7 +572,7 @@ struct llama_moe_cache::impl {
+             for (const auto & rows : g.scale_rows) {
+                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
+             }
+-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
++            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.n_phys_layers) + g.n_scalar;
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+         }
+         if (n_tensors_host == 0) {
+@@ -614,35 +628,37 @@ struct llama_moe_cache::impl {
+             for (int32_t il : g.layers) {
+                 layer & l = layers[il];
+                 l.ig      = (int32_t) ig;
+-                std::vector<llama_moe_cache_scales> scales;
+-                l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+-                l.scales.resize(l.experts.size());
+-                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+-                    ggml_tensor * bank   = g.banks[ip];
+-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+-                    ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+-                    llama_moe_cache_scales bound = scales[ip];
+-                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+-                        ggml_tensor * scale      = scales[ip][k];
+-                        ggml_tensor * scale_bank = g.scale_banks[ip][k];
+-                        if (scale_bank == nullptr) {
+-                            if (scale != nullptr) {
+-                                bound[k] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+-                                ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+-                                scalar_scales.emplace_back(bound[k], scale);
++                if (l.phys == il) {
++                    std::vector<llama_moe_cache_scales> scales;
++                    l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
++                    l.scales.resize(l.experts.size());
++                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                        ggml_tensor * bank   = g.banks[ip];
++                        ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
++                        ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
++                        llama_moe_cache_scales bound = scales[ip];
++                        for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                            ggml_tensor * scale      = scales[ip][k];
++                            ggml_tensor * scale_bank = g.scale_banks[ip][k];
++                            if (scale_bank == nullptr) {
++                                if (scale != nullptr) {
++                                    bound[k] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++                                    ggml_format_name(bound[k], "moe_cache.%s", scale->name);
++                                    scalar_scales.emplace_back(bound[k], scale);
++                                }
++                                continue;
+                             }
+-                            continue;
+-                        }
+-                        if (!no_alloc) {
+-                            l.scales[ip][k].resize(ggml_nelements(scale));
+-                            ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
++                            if (!no_alloc) {
++                                l.scales[ip][k].resize(ggml_nelements(scale));
++                                ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
++                            }
++                            const int64_t rows = g.scale_rows[ip][k];
++                            bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
++                                ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
++                            ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                         }
+-                        const int64_t rows = g.scale_rows[ip][k];
+-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
+-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+-                        ggml_format_name(bound[k], "moe_cache.%s", scale->name);
++                        bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                     }
+-                    bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                 }
+                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
+@@ -698,7 +714,9 @@ struct llama_moe_cache::impl {
+                     if (layers[il].slot_map != nullptr) {
+                         int32_t * slots = (int32_t *) layers[il].slot_map->data;
+                         std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
+-                        g.lru.slot_map[il] = slots;
++                        if (layers[il].phys == il) {
++                            g.lru.slot_map[il] = slots;
++                        }
+                     }
+                 }
+             }
+@@ -721,9 +739,9 @@ struct llama_moe_cache::impl {
+                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
+             for (const group & g : groups) {
+                 if (g.id == (int32_t) id) {
+-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
+-                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
+-                        (double) g.n_slots/(g.layers.size()*n_expert_used));
++                    LLAMA_LOG_INFO("%s: %2zu phys layers (%zu slots), %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
++                        g.n_phys_layers, g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.n_phys_layers*g.ref[0]->ne[2]),
++                        (double) g.n_slots/(g.n_phys_layers*n_expert_used));
+                 }
+             }
+         }
+@@ -906,8 +924,11 @@ struct llama_moe_cache::impl {
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
+ 
++        const int32_t phys = l.phys >= 0 ? l.phys : il;
++        const layer & lp = layers[phys];
++
+         if (trace != nullptr) {
+-            write_trace(il, n_used);
++            write_trace(phys, n_used);
+         }
+ 
+         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
+@@ -918,7 +939,7 @@ struct llama_moe_cache::impl {
+             return (size_t) (acc >> 16);
+         };
+         size_t n_hit = 0;
+-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
++        if (!g.lru.plan(phys, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+         if (has_cpu) {
+@@ -935,8 +956,8 @@ struct llama_moe_cache::impl {
+ 
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+         size_t bytes = 0;
+-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+-            const ggml_tensor * w    = l.experts[ip];
++        for (size_t ip = 0; ip < lp.experts.size(); ++ip) {
++            const ggml_tensor * w    = lp.experts[ip];
+             ggml_tensor       * bank = g.banks[ip];
+             const size_t expert_size = w->nb[2];
+             for (size_t i = 0; i < fills.size();) {
+@@ -950,7 +971,7 @@ struct llama_moe_cache::impl {
+                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                         const int64_t rows = g.scale_rows[ip][k];
+                         const size_t scale_size = rows*sizeof(float);
+-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
++                        ggml_backend_tensor_set_async(backend, scale_bank, lp.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                         bytes += n*scale_size;
+                     }
+                 }
+@@ -965,7 +986,7 @@ struct llama_moe_cache::impl {
+         st.bytes  += bytes;
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
++        ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[phys], 0, ggml_nbytes(l.slot_map));
+ 
+         return true;
+     }
