@@ -26,15 +26,27 @@ class VirtualList {
     this.el.appendChild(this._bottomSpacer);
     this._visible = [];
     this._visibleSet = new Set();
+    this._indexByKey = new Map();
     this._prefix = [0]; // prefix[i] = total height of items[0..i)
     this._prefixDirty = true;
     this.lastRenderMs = 0;
     this.renderSamples = [];
   }
 
+  _rebuildIndex() {
+    const map = this._indexByKey;
+    map.clear();
+    const items = this.items;
+    const getKey = this.getKey;
+    for (let i = 0; i < items.length; i++) {
+      map.set(getKey(items[i]), i);
+    }
+  }
+
   setItems(items, { stickToBottom } = {}) {
     const nearBottom = this._nearBottom();
     this.items = items;
+    this._rebuildIndex();
     this._prefixDirty = true;
     this._scheduleRender();
     if (stickToBottom || nearBottom) this.scrollToBottom();
@@ -42,9 +54,14 @@ class VirtualList {
 
   updateItem(item) {
     const key = this.getKey(item);
-    const idx = this.items.findIndex((it) => this.getKey(it) === key);
+    let idx = this._indexByKey.get(key);
+    if (idx === undefined || idx >= this.items.length || this.getKey(this.items[idx]) !== key) {
+      idx = this.items.findIndex((it) => this.getKey(it) === key);
+      if (idx >= 0) this._indexByKey.set(key, idx);
+    }
     if (idx >= 0) this.items[idx] = item;
     else {
+      this._indexByKey.set(key, this.items.length);
       this.items.push(item);
       this._prefixDirty = true;
     }
@@ -178,8 +195,6 @@ class VirtualList {
       }
       this._visible = nextKeys;
       this._visibleSet = used;
-    } else {
-      this._visibleSet = new Set(nextKeys);
     }
 
     // Measure once after DOM attach; update prefix only if heights changed

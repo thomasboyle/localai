@@ -1645,6 +1645,7 @@ def stream_chat_raw(
         "stream": True,
         "stream_options": {"include_usage": True},
         "timings_per_token": True,
+        "cache_prompt": True,
     }
     if tools:
         payload["tools"] = tools

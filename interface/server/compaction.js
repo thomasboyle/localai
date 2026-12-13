@@ -432,6 +432,177 @@ async function compactHistory(messages, opts = {}) {
   };
 }
 
+const crypto = require('crypto');
+
+const STABLE_CACHE_CAP = 64;
+const stableCheckpoints = new Map();
+const msgMetaCache = new WeakMap(); // message obj -> { role, content, tool_call_id, tool_calls, tokens, fp }
+
+function messageFp(m) {
+  if (!m || typeof m !== 'object') return { tokens: 6, fp: '' };
+  const cached = msgMetaCache.get(m);
+  if (
+    cached &&
+    cached.role === m.role &&
+    cached.content === m.content &&
+    cached.tool_call_id === m.tool_call_id &&
+    cached.tool_calls === m.tool_calls
+  ) {
+    return cached;
+  }
+  const tokens = estimateMessageTokens(m);
+  const h = crypto.createHash('sha256');
+  h.update(String(m.role || ''));
+  h.update('\0');
+  h.update(typeof m.content === 'string' ? m.content : JSON.stringify(m.content || ''));
+  h.update('\0');
+  if (m.tool_call_id) {
+    h.update(String(m.tool_call_id));
+    h.update('\0');
+  }
+  if (Array.isArray(m.tool_calls)) {
+    h.update(JSON.stringify(m.tool_calls));
+    h.update('\0');
+  }
+  const entry = {
+    role: m.role,
+    content: m.content,
+    tool_call_id: m.tool_call_id,
+    tool_calls: m.tool_calls,
+    tokens,
+    fp: h.digest('hex'),
+  };
+  msgMetaCache.set(m, entry);
+  return entry;
+}
+
+function evictedMatches(messages, start, end, cp) {
+  const len = end - start;
+  if (len !== cp.evictedFps.length) return false;
+  const refs = cp.evictedRefs;
+  const fps = cp.evictedFps;
+  for (let i = 0; i < len; i++) {
+    const m = messages[start + i];
+    const r = refs[i];
+    if (m === r && r && m.role === r.role && m.content === r.content && m.tool_calls === r.tool_calls && m.tool_call_id === r.tool_call_id) {
+      const cached = msgMetaCache.get(m);
+      if (cached && cached.fp === fps[i] && cached.content === m.content && cached.role === m.role && cached.tool_calls === m.tool_calls && cached.tool_call_id === m.tool_call_id) {
+        continue;
+      }
+    }
+    if (messageFp(m).fp !== fps[i]) return false;
+  }
+  return true;
+}
+
+function setStableCheckpoint(key, entry) {
+  if (stableCheckpoints.has(key)) stableCheckpoints.delete(key);
+  stableCheckpoints.set(key, entry);
+  if (stableCheckpoints.size > STABLE_CACHE_CAP) {
+    const oldest = stableCheckpoints.keys().next().value;
+    if (oldest !== undefined) stableCheckpoints.delete(oldest);
+  }
+}
+
+/**
+ * KV-cache-friendly wrapper around compactHistory for stateless clients that resend
+ * the full raw history each turn. Compacts only on token pressure (never turn count)
+ * and pins the compacted summary prefix until the retained tail crosses the trigger again.
+ */
+async function compactHistoryStable(messages, opts = {}) {
+  const cfg = {
+    ...DEFAULT_CONFIG,
+    compactTriggerRatio: 0.75,
+    maxUncompactedUserTurns: Infinity,
+    ...opts,
+  };
+  const contextSize = Number(cfg.contextSize || 8192);
+  const hasTools = Boolean(cfg.hasTools);
+  const compactTrigger = Math.min(
+    Math.floor(contextSize * cfg.compactTriggerRatio),
+    contextSize - cfg.minOutputReserveTokens
+  );
+
+  const hasSys = messages[0]?.role === 'system';
+  const sysMsg = hasSys ? messages[0] : null;
+  const bodyOffset = hasSys ? 1 : 0;
+  const alreadySummarized =
+    messages[bodyOffset]?.role === 'user' &&
+    typeof messages[bodyOffset].content === 'string' &&
+    messages[bodyOffset].content.startsWith('[Compacted Session Summary');
+
+  const key =
+    !alreadySummarized && messages.length > bodyOffset
+      ? `${contextSize}:${hasTools ? 1 : 0}:${hasSys ? messageFp(sysMsg).fp + ':' : ''}${messageFp(messages[bodyOffset]).fp}`
+      : null;
+
+  if (key && !opts.force) {
+    const cp = stableCheckpoints.get(key);
+    if (cp && messages.length > cp.cutIdx && evictedMatches(messages, bodyOffset, cp.cutIdx, cp)) {
+      let est = (hasTools ? cfg.toolSchemaTokens : 0)
+        + (hasSys ? messageFp(sysMsg).tokens : 0)
+        + cp.summaryTokens;
+      for (let i = cp.cutIdx; i < messages.length; i++) est += messageFp(messages[i]).tokens;
+      if (est < compactTrigger) {
+        setStableCheckpoint(key, cp);
+        const tailLen = messages.length - cp.cutIdx;
+        const reused = new Array((hasSys ? 3 : 2) + tailLen);
+        let k = 0;
+        if (hasSys) reused[k++] = sysMsg;
+        reused[k++] = cp.summaryUser;
+        reused[k++] = cp.summaryAck;
+        for (let i = cp.cutIdx; i < messages.length; i++) reused[k++] = messages[i];
+        return {
+          messages: reused,
+          compacted: false,
+          reusedCheckpoint: true,
+          clearedCount: 0,
+          freedTokens: 0,
+          estimatedTokens: est,
+        };
+      }
+    }
+  }
+
+  const res = await compactHistory(messages, {
+    ...opts,
+    contextSize,
+    hasTools,
+    compactTriggerRatio: cfg.compactTriggerRatio,
+    maxUncompactedUserTurns: cfg.maxUncompactedUserTurns,
+  });
+
+  if (key && res.compacted && res.evictedCount > 0) {
+    const cutIdx = bodyOffset + res.evictedCount;
+    const summaryUser = res.messages[bodyOffset];
+    const summaryAck = res.messages[bodyOffset + 1];
+    if (summaryUser && summaryAck && cutIdx < messages.length) {
+      const evictedLen = cutIdx - bodyOffset;
+      const evictedRefs = new Array(evictedLen);
+      const evictedFps = new Array(evictedLen);
+      for (let i = 0; i < evictedLen; i++) {
+        const m = messages[bodyOffset + i];
+        evictedRefs[i] = m;
+        evictedFps[i] = messageFp(m).fp;
+      }
+      setStableCheckpoint(key, {
+        cutIdx,
+        evictedRefs,
+        evictedFps,
+        summaryUser,
+        summaryAck,
+        summaryTokens: estimateMessageTokens(summaryUser) + estimateMessageTokens(summaryAck),
+      });
+    }
+  }
+
+  return res;
+}
+
+function resetStableCheckpoints() {
+  stableCheckpoints.clear();
+}
+
 module.exports = {
   DEFAULT_CONFIG,
   estimateStringTokens,
@@ -441,4 +612,6 @@ module.exports = {
   clearOlderToolResults,
   buildStructuredDigest,
   compactHistory,
+  compactHistoryStable,
+  resetStableCheckpoints,
 };

@@ -1013,22 +1013,19 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
   // it shares the main output head + embeddings (no duplicate 1.3 GB sidecar in VRAM), and
   // -fit fills back-to-front (output head, then the MTP block) so the MTP lands on the GPU first.
   // Fall back to a sidecar mtp-<model>.gguf only when the main file has no embedded head.
+  let ggufInfo = null;
   try {
-    const pth = require('path');
-    const fsx = require('fs');
-    let embedded = false;
-    try {
-      const fd = fsx.openSync(modelPath, 'r');
-      const buf = Buffer.alloc(32 * 1024 * 1024); // header incl. ~11 MB vocab precedes tensor names
-      const n = fsx.readSync(fd, buf, 0, buf.length, 0);
-      fsx.closeSync(fd);
-      embedded = buf.subarray(0, n).includes('.nextn.eh_proj');
-    } catch (e) { /* unreadable header: treat as no embedded head */ }
-    const mtpPath = pth.join(pth.dirname(modelPath), 'mtp-' + pth.basename(modelPath));
+    ggufInfo = readGgufMeta(modelPath);
+  } catch (e) { /* unreadable header */ }
+  try {
+    const embedded = Boolean(ggufInfo && ggufInfo.hasEmbeddedMtp);
     if (embedded) {
       args.push('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'); // Pioneer 2026-11-04: measured best on 27B
-    } else if (fsx.existsSync(mtpPath)) {
-      args.push('-md', mtpPath, '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1', '-ngld', 'all');
+    } else {
+      const mtpPath = path.join(path.dirname(modelPath), 'mtp-' + path.basename(modelPath));
+      if (fs.existsSync(mtpPath)) {
+        args.push('-md', mtpPath, '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1', '-ngld', 'all');
+      }
     }
   } catch (e) { /* no MTP pairing */ }
 
@@ -1069,17 +1066,25 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
     extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe', '--moe-cache-mib'], { dropCpuExpsOt: true });
     // Fit installs tensor overrides for partial MoE offload; mmap+overrides is slower.
     // load-mode none for MoE auto path.
-    try {
-      const { readGgufMeta } = require('./ggufMeta');
-      const meta = readGgufMeta(modelPath);
-      if (meta && meta.isMoE && !extrasHasFlag(extrasRaw, ['-lm', '--load-mode'])) {
-        extrasRaw.push('--load-mode', 'none');
-      }
-    } catch (e) { /* meta unreadable: skip */ }
+    if (ggufInfo && ggufInfo.isMoE && !extrasHasFlag(extrasRaw, ['-lm', '--load-mode'])) {
+      extrasRaw.push('--load-mode', 'none');
+    }
   }
 
   // Ensure jinja
   const extras = extrasRaw.includes('--jinja') ? extrasRaw.slice() : extrasRaw.concat(['--jinja']);
+
+  // Maximize prompt/KV-cache reuse across turns and chat switches:
+  // - --checkpoint-min-step 512: llama.cpp's 8192 default skips intermediate turn checkpoints
+  //   inside an 8K context on hybrid/recurrent/SWA models (such as Inkling 2).
+  // - --cache-reuse 256: reuse surviving KV chunks via KV shifting after mid-prompt edits
+  //   (e.g., stripped <think> blocks or compaction) on shiftable non-multimodal models.
+  if (!extrasHasFlag(extras, ['-cms', '--checkpoint-min-step'])) {
+    extras.push('--checkpoint-min-step', '512');
+  }
+  if (!isInkling2Mini && !mmprojPath && !extrasHasFlag(extras, ['--cache-reuse'])) {
+    extras.push('--cache-reuse', '256');
+  }
 
   // Inject / normalize fit policy for auto offload.
   // -fit on + -ngl auto: llama.cpp fills dense, then converts dense-only layers into full

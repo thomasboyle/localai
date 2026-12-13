@@ -13,7 +13,7 @@ const RISKY = new Set(['write_file', 'edit_file', 'run_command']);
 
 const INTERNAL = new Set([
   'bridge_hello', 'ready', 'log', 'status', 'reset_ok',
-  'heartbeat', 'input_ack', 'interrupt_ack', 'state',
+  'heartbeat', 'input_ack', 'interrupt_ack', 'state', 'warmup',
 ]);
 
 function harnessFiles(agentPath) {
@@ -344,10 +344,24 @@ class AgentBridge {
   }
 
   /**
+   * Ask the live harness to pre-warm llama-server's KV cache with [system + tools] while idle.
+   * Safe to fire-and-forget: automatically preempted if a user turn arrives.
+   */
+  warmup({ force = false } = {}) {
+    if (!this.status.running || this._turnBusy) return false;
+    try {
+      this._write({ op: 'warmup', force: Boolean(force) });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Run one user turn. emit(ev) receives harness SSE-shaped events.
    * No silent fallback — failures throw.
    */
-  async runTurn({ text, datetime, alwaysAllow, thinkBudget, emit, signal }) {
+  async runTurn({ text, datetime, alwaysAllow, thinkBudget, chatId, history, emit, signal }) {
     if (!this.status.running) throw new Error('agent bridge not running');
     const turnId = randomUUID();
     let done = null;
@@ -393,6 +407,8 @@ class AgentBridge {
         always_allow: alwaysAllow || [],
       };
       if (thinkBudget != null && thinkBudget !== '') turnMsg.think_budget = thinkBudget;
+      if (chatId) turnMsg.chat_id = String(chatId);
+      if (Array.isArray(history)) turnMsg.history = history;
       this._write(turnMsg);
       while (!done && !error) {
         if (!this.proc) throw new Error('agent bridge exited during turn');

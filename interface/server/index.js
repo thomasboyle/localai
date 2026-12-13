@@ -37,8 +37,30 @@ function userMessageCount(messages) {
   return Array.isArray(messages) ? messages.filter((m) => m && m.role === 'user').length : 0;
 }
 
+function historyBeforeLastUser(messages) {
+  if (!Array.isArray(messages) || messages.length <= 1) return [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i] && messages[i].role === 'user') {
+      return messages.slice(0, i);
+    }
+  }
+  return [];
+}
+
 function harnessName() {
   return agentBridge.status.live ? 'live.py' : 'agent.py';
+}
+
+function scheduleAgentWarmup(s, { force = false } = {}) {
+  if (!s || !s.mcp_enabled || process.env.LOCALAI_DISABLE_WARMUP === '1') return;
+  if (!llama.status().ready) return;
+  const simulate = Boolean(s.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
+  if (simulate) return;
+  ensureAgentBridge(s, { simulate: false })
+    .then(() => {
+      if (llama.status().ready) agentBridge.warmup({ force });
+    })
+    .catch(() => { /* best-effort background warmup */ });
 }
 
 async function ensureAgentBridge(s, { simulate = false } = {}) {
@@ -173,6 +195,7 @@ async function handleApi(req, res, url) {
     try {
       const simulate = Boolean(settings.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
       const st = await ensureAgentBridge(settings, { simulate });
+      if (!simulate && llama.status().ready) agentBridge.warmup({ force: false });
       return sendJson(res, 200, {
         ok: true,
         tools: st.tools || agentBridge.status.tools,
@@ -247,7 +270,8 @@ async function handleApi(req, res, url) {
     req.on('close', () => { try { ac.abort(); } catch { /* */ } });
     try {
       const messages = payload.messages || [];
-      if (userMessageCount(messages) <= 1) {
+      const chatId = payload.chat_id ? String(payload.chat_id) : null;
+      if (!chatId && userMessageCount(messages) <= 1) {
         try { await agentBridge.reset(); } catch { /* */ }
       }
       const textMsg = lastUserText(messages);
@@ -268,6 +292,8 @@ async function handleApi(req, res, url) {
         datetime: buildDatetimeBlock(),
         alwaysAllow,
         thinkBudget,
+        chatId,
+        history: chatId ? historyBeforeLastUser(messages) : undefined,
         emit: write,
         signal: ac.signal,
       });
@@ -454,7 +480,11 @@ async function handleApi(req, res, url) {
 
     llama.selectModel(s, modelPath, mmprojPath)
       .then((result) => {
-        if (!closed && result && result.cancelled) writeEv({ phase: 'cancelled', ...result });
+        if (result && result.cancelled) {
+          if (!closed) writeEv({ phase: 'cancelled', ...result });
+        } else {
+          scheduleAgentWarmup(s, { force: true });
+        }
       })
       .catch((e) => {
         writeEv({ phase: 'error', error: String(e.message || e), message: String(e.message || e) });
@@ -651,8 +681,9 @@ async function proxyChatCompletions(req, res, settings) {
   payload.stream = payload.stream !== false;
   // Ask llama-server for timings
   payload.stream_options = { ...(payload.stream_options || {}), include_usage: true };
-  // llama.cpp specific: timings_per_token when supported
+  // llama.cpp specific: timings_per_token and explicit prompt KV-cache reuse
   if (payload.timings_per_token == null) payload.timings_per_token = true;
+  if (payload.cache_prompt == null) payload.cache_prompt = true;
 
   // No system prompt is injected here: agent.py (via /api/v1/agent) owns prompt
   // construction. This proxy is a plain pass-through for non-agent callers.
@@ -660,13 +691,13 @@ async function proxyChatCompletions(req, res, settings) {
   // Inter-turn compaction for non-MCP chat completions when approaching context_size
   let compactionEvent = null;
   if (!payload.synthetic && Array.isArray(payload.messages) && payload.messages.length > 3) {
-    const compacted = await compaction.compactHistory(payload.messages, {
+    const compacted = await compaction.compactHistoryStable(payload.messages, {
       contextSize: Number(settings.context_size || 8192),
       hasTools: false,
     });
-    if (compacted.compacted || compacted.clearedCount > 0) {
+    if (compacted.compacted || compacted.reusedCheckpoint || compacted.clearedCount > 0) {
       payload.messages = compacted.messages;
-      if (wantsCompactionNotice) {
+      if (wantsCompactionNotice && (compacted.compacted || compacted.clearedCount > 0)) {
         compactionEvent = {
           type: 'compaction',
           phase: compacted.compacted ? 'pre_turn' : 'intra_turn_tool_clear',
@@ -820,8 +851,12 @@ server.listen(UI_PORT, '127.0.0.1', async () => {
   // Try to adopt an already-running llama-server without starting a new one
   try {
     const adopted = await llama.adoptIfMatching(bootSettings, bootSettings.selected_model);
-    if (adopted) console.log('[localai-interface] adopted llama-server', adopted);
-    else console.log('[localai-interface] no llama-server adopted; load a model from the UI');
+    if (adopted) {
+      console.log('[localai-interface] adopted llama-server', adopted);
+      scheduleAgentWarmup(bootSettings, { force: false });
+    } else {
+      console.log('[localai-interface] no llama-server adopted; load a model from the UI');
+    }
   } catch (e) {
     console.log('[localai-interface] adopt skipped:', e.message);
   }

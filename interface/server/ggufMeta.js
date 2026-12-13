@@ -150,6 +150,36 @@ function parseTensorLayout(fd, fileSize, maxBytes, startOffset, nTensors, loopSt
   };
 }
 
+const MTP_NEEDLE = Buffer.from('.nextn.eh_proj', 'utf8');
+
+function scanEmbeddedMtp(fd, fileSize, tensorTableOffset, nTensors, preBuf = null, preLen = 0) {
+  // Tensor table for typical models (300–1200 tensors) is ~20–120 KiB; scan a bounded slice
+  // starting at tensorTableOffset instead of allocating/reading 32 MiB from byte 0.
+  const estBytes = Math.min(Math.max(256 * 1024, (Number(nTensors) || 512) * 160), 4 * 1024 * 1024);
+  if (preBuf && preLen > tensorTableOffset) {
+    const avail = preLen - tensorTableOffset;
+    if (preBuf.subarray(tensorTableOffset, preLen).includes(MTP_NEEDLE)) return true;
+    if (tensorTableOffset + estBytes <= preLen) return false;
+    // Partial overlap: read the remaining tail of the tensor table
+    const readFrom = Math.max(tensorTableOffset, preLen - MTP_NEEDLE.length);
+    const toRead = Math.min(estBytes - avail + MTP_NEEDLE.length, Math.max(0, fileSize - readFrom));
+    if (toRead <= 0) return false;
+    const tail = Buffer.allocUnsafe(toRead);
+    const r = fs.readSync(fd, tail, 0, toRead, readFrom);
+    return r > 0 && tail.subarray(0, r).includes(MTP_NEEDLE);
+  }
+  const toRead = Math.min(estBytes, Math.max(0, fileSize - tensorTableOffset));
+  if (toRead <= 0) return false;
+  const slice = Buffer.allocUnsafe(toRead);
+  let got = 0;
+  while (got < toRead) {
+    const r = fs.readSync(fd, slice, got, toRead - got, tensorTableOffset + got);
+    if (r <= 0) break;
+    got += r;
+  }
+  return got > 0 && slice.subarray(0, got).includes(MTP_NEEDLE);
+}
+
 /**
  * Lightweight GGUF KV reader (header only). Used for layer/expert counts in the UI
  * and for auto GPU offload decisions — does not load tensors.
@@ -355,6 +385,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
     if (includeTensorLayout) {
       inklingLayout = parseTensorLayout(fd, st.size, maxBytes, tensorTableOffset, nTensors, loopStart, loopEnd, buf, n);
     }
+    const embeddedMtp = scanEmbeddedMtp(fd, st.size, tensorTableOffset, nTensors, buf, n);
 
     const result = {
       version,
@@ -377,6 +408,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
       loopEnd,
       loopCount,
       isMoE,
+      hasEmbeddedMtp: embeddedMtp,
       parameterCount: num(kv['general.parameter_count']),
       inklingLayout,
     };
@@ -403,6 +435,15 @@ function readInklingWeightLayout(filePath) {
     return meta ? meta.inklingLayout : null;
   } catch {
     return null;
+  }
+}
+
+function hasEmbeddedMtp(filePath) {
+  try {
+    const meta = readGgufMeta(filePath, 64 * 1024 * 1024);
+    return Boolean(meta && meta.hasEmbeddedMtp);
+  } catch {
+    return false;
   }
 }
 
@@ -523,6 +564,7 @@ function summarizeModel(filePath, fileSize, fileName, stat = null) {
 module.exports = {
   readGgufMeta,
   readInklingWeightLayout,
+  hasEmbeddedMtp,
   estimateKvMib,
   estimateMoeGpuFit,
   summarizeModel,

@@ -166,25 +166,66 @@ def _trunc(text: str, limit: int = MAX_OUT) -> str:
     return text[:limit] + f"\n... [truncated, {len(text) - limit} more characters. Narrow the request.]"
 
 
+_GREP_CODE_RE = re.compile(r"(?:addEventListener|\bon[a-zA-Z]+\s*=|function |def |=>)")
+_GREP_LINE_RE = re.compile(r"^(.*?):(\d+):")
+_GREP_COUNT_RE = re.compile(r"^[^:]+:\d+$")
+
+
 def _rank_grep_lines(out: str) -> str:
     """Put product code hits ahead of harness files, and event/function lines first.
 
     Truncating raw rg order drops late-file handlers (e.g. a paste listener) before
     the live ledger can snap a read to them.
     """
-    lines = [ln for ln in (out or "").splitlines() if ln.strip()]
-    if not lines:
+    if not out:
         return out
+    b0: list[str] = []
+    b1: list[str] = []
+    b2: list[str] = []
+    b3: list[str] = []
+    buckets = (b0, b1, b2, b3)
+    code_search = _GREP_CODE_RE.search
+    harness_cache: dict[str, int] = {}
 
-    def rank(line: str) -> tuple:
-        path = line.replace("\\", "/").split(":", 1)[0].lower()
-        rest = line.split(":", 2)[-1] if line.count(":") >= 2 else ""
-        harness = 1 if path.startswith("mcp/") or "/mcp/" in path else 0
-        code = 0 if re.search(r"(addEventListener|\bon[a-zA-Z]+\s*=|function |def |=>)", rest) else 1
-        return (harness, code)
+    for line in out.splitlines():
+        if not line or (line[0] <= " " and not line.strip()):
+            continue
+        c1 = line.find(":")
+        if c1 > 0:
+            raw_path = line[:c1]
+            c2 = line.find(":", c1 + 1)
+        else:
+            raw_path = line
+            c2 = -1
+        h = harness_cache.get(raw_path)
+        if h is None:
+            path = (raw_path.replace("\\", "/") if "\\" in raw_path else raw_path).lower()
+            h = 2 if (path.startswith("mcp/") or "/mcp/" in path) else 0
+            harness_cache[raw_path] = h
+        code = 0 if (c2 >= 0 and code_search(line, c2 + 1)) else 1
+        buckets[h | code].append(line)
 
-    lines.sort(key=rank)
-    return "\n".join(lines)
+    if not (b0 or b1 or b2 or b3):
+        return out
+    return "\n".join(b0 + b1 + b2 + b3)
+
+
+def _grep_file_key(ln: str) -> str:
+    norm = ln.replace("\\", "/") if "\\" in ln else ln
+    start = 2 if (len(norm) > 2 and norm[1] == ":" and norm[2] == "/") else 0
+    c1 = norm.find(":", start)
+    if c1 > 0:
+        c2 = norm.find(":", c1 + 1)
+        if c2 > c1 + 1 and norm[c1 + 1:c2].isdigit():
+            return norm[:c1]
+        if c2 < 0 and c1 + 1 < len(norm) and norm[c1 + 1:].isdigit():
+            return norm[:c1]
+    m = _GREP_LINE_RE.match(norm)
+    if m:
+        return m.group(1)
+    if _GREP_COUNT_RE.match(norm):
+        return norm.rsplit(":", 1)[0]
+    return norm
 
 
 def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narrow_per_file: int = 8) -> str:
@@ -199,23 +240,19 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
     order: list[str] = []
     notes: list[str] = []
     for ln in text.splitlines():
-        if not ln.strip():
+        if not ln or (ln[0] <= " " and not ln.strip()):
             continue
-        if ln.startswith("[") or ln.startswith("..."):
+        c0 = ln[0]
+        if c0 == "[" or (c0 == "." and ln.startswith("...")):
             notes.append(ln)
             continue
-        norm = ln.replace("\\", "/")
-        m = re.match(r"^(.*?):(\d+):(.*)$", norm)
-        if m:
-            key = m.group(1)
-        elif re.match(r"^[^:]+:\d+$", norm):
-            key = norm.rsplit(":", 1)[0]
-        else:
-            key = norm
-        if key not in files:
-            files[key] = []
+        key = _grep_file_key(ln)
+        bucket = files.get(key)
+        if bucket is None:
+            files[key] = [ln]
             order.append(key)
-        files[key].append(ln)
+        else:
+            bucket.append(ln)
     total = len(order)
     if total == 0:
         return text
@@ -224,9 +261,12 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
     body: list[str] = []
     dropped_lines = 0
     for key in shown:
-        keep = files[key][:per]
-        dropped_lines += len(files[key]) - len(keep)
-        body.extend(keep)
+        bucket = files[key]
+        if len(bucket) > per:
+            dropped_lines += len(bucket) - per
+            body.extend(bucket[:per])
+        else:
+            body.extend(bucket)
     dropped_files = total - len(shown)
     if dropped_files == 0 and dropped_lines == 0:
         return text

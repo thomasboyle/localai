@@ -357,3 +357,215 @@ def test_live_session_end_to_end(ws_env):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_live_session_preserves_kv_cache_prefix_across_short_turns(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    mcp_mod = _load_mod("test_mcp_cache", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    recorded: list[dict] = []
+    tool_ran = {"read_file": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            recorded.append(body)
+            n = len(recorded)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if n == 1:
+                chunks = [
+                    {"choices": [{"delta": {"content": "Turn one reply."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                     "timings": {"prompt_n": 1200, "cache_n": 0, "predicted_n": 4}},
+                ]
+            elif n == 2:
+                # Short low-signal message: model tries calling a workspace tool; harness must
+                # still block it via _tool_withheld without mutating payload["tools"].
+                chunks = [
+                    {"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "id": "c_short", "function": {"name": "read_file", "arguments": json.dumps({"path": "app/main.py"})}},
+                    ]}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                     "timings": {"prompt_n": 20, "cache_n": 1200, "predicted_n": 10}},
+                ]
+            elif n == 3:
+                chunks = [
+                    {"choices": [{"delta": {"content": "Could you clarify what you need?"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                     "timings": {"prompt_n": 40, "cache_n": 1230, "predicted_n": 7}},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"delta": {"content": "Turn three reply."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                     "timings": {"prompt_n": 25, "cache_n": 1270, "predicted_n": 4}},
+                ]
+            for ch in chunks:
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{port}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            ws = a.Workspace(ws_env)
+            tb = a.ToolBox()
+            for fn_name, ro in [("read_file", True), ("grep", True), ("web_search", True)]:
+                fn = getattr(mcp_mod, fn_name)
+                async def _wrap(args, _name=fn_name, _fn=fn):
+                    if _name == "read_file":
+                        tool_ran["read_file"] += 1
+                    return _fn(**args), False
+                tb.add(a.Tool(fn_name, fn.__doc__ or "", {"type": "object", "properties": {}}, _wrap, read_only=ro))
+            sess = live.LiveSession(cfg, ws, tb, a.Permissions("yolo"), on_event=lambda _: None, think_budget=512)
+            sess._post_compact_est = 3200
+
+            sess.feed("Explain how greet works in this project")
+            await sess.wait_idle()
+            # Hysteresis watermark survives across consecutive bursts
+            assert sess._post_compact_est == 3200
+
+            sess.feed("thanks")
+            await sess.wait_idle()
+
+            sess.feed("Now explain util in this project please")
+            await sess.wait_idle()
+
+            sess.reset()
+            assert sess._post_compact_est == 0
+
+        asyncio.run(run())
+        assert len(recorded) == 4
+        # Every call requests prompt caching and sends the exact same system prompt + tool schemas
+        ref_tools = recorded[0]["tools"]
+        ref_system = recorded[0]["messages"][0]
+        for idx, req in enumerate(recorded):
+            assert req.get("cache_prompt") is True
+            assert req["tools"] == ref_tools, f"tools mutated on call {idx + 1}"
+            assert req["messages"][0] == ref_system, f"system prompt mutated on call {idx + 1}"
+            if idx > 0:
+                prev_msgs = recorded[idx - 1]["messages"]
+                assert req["messages"][:len(prev_msgs)] == prev_msgs, f"prefix diverged on call {idx + 1}"
+        # Workspace tool was still blocked on the short low-signal turn
+        assert tool_ran["read_file"] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_live_session_warmup_and_multi_chat_cache_prefix(ws_env):
+    (ws_env / "AGENTS.md").write_text("Always prefer concise British English.\n", encoding="utf-8")
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    mcp_mod = _load_mod("test_mcp_warmup", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    recorded: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            recorded.append(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            is_warm = body.get("max_tokens") == 1
+            text = "." if is_warm else f"Reply #{len(recorded)}."
+            chunks = [
+                {"choices": [{"delta": {"content": text}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                 "timings": {"prompt_n": 1400 if is_warm else 20, "cache_n": 0 if is_warm else 1400, "predicted_n": 1 if is_warm else 4}},
+            ]
+            for ch in chunks:
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{port}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            ws = a.Workspace(ws_env)
+            tb = a.ToolBox()
+            for fn_name, ro in [("read_file", True), ("grep", True)]:
+                fn = getattr(mcp_mod, fn_name)
+                async def _wrap(args, _fn=fn):
+                    return _fn(**args), False
+                tb.add(a.Tool(fn_name, fn.__doc__ or "", {"type": "object", "properties": {}}, _wrap, read_only=ro))
+            events = []
+            sess = live.LiveSession(cfg, ws, tb, a.Permissions("yolo"), on_event=events.append, think_budget=512)
+
+            # 1) Background warmup populates system prompt + tools prefix once (deduplicated until force=True)
+            assert sess.warmup() is True
+            await sess.warmup_task
+            assert sess.warmup() is False
+
+            # 2) Chat A turn 1: clean system -> user alternation (AGENTS.md folded into system, no fake events[0])
+            assert sess.switch_chat("chat-a", []) == "new"
+            sess.feed("Explain the main module in this project")
+            await sess.wait_idle()
+
+            # 3) Switch to Chat B (resumed from saved history)
+            assert sess.switch_chat("chat-b", [
+                {"role": "user", "content": "Earlier Chat B question"},
+                {"role": "assistant", "content": "Earlier Chat B answer"},
+            ]) == "hydrated"
+            sess.feed("Follow up in Chat B please")
+            await sess.wait_idle()
+
+            # 4) Switch back to Chat A: restores exact byte-identical events for llama-server --cache-ram hit
+            assert sess.switch_chat("chat-a", [
+                {"role": "user", "content": "Explain the main module in this project"},
+                {"role": "assistant", "content": "Reply #2."},
+            ]) == "restored"
+            sess.feed("ok")
+            await sess.wait_idle()
+            await sess.aclose()
+            return events
+
+        evs = asyncio.run(run())
+        assert any(e.get("type") == "warmup" and e.get("status") == "ok" for e in evs)
+        assert len(recorded) == 4  # warmup, chat-a t1, chat-b t2, chat-a t2
+
+        warm_req, a1_req, b_req, a2_req = recorded
+        # Warmup and every real turn share exact same system message (including AGENTS.md) and tool list
+        assert "Always prefer concise British English." in warm_req["messages"][0]["content"]
+        for req in (a1_req, b_req, a2_req):
+            assert req["messages"][0] == warm_req["messages"][0]
+            assert req["tools"] == warm_req["tools"]
+            assert req["cache_prompt"] is True
+
+        # Clean system -> user alternation on turn 1 (no redundant <session_context> user message)
+        assert [m["role"] for m in a1_req["messages"]] == ["system", "user"]
+        assert not a1_req["messages"][1]["content"].startswith("<session_context>")
+
+        # Chat B hydrated its prior history before the new message
+        assert [m["role"] for m in b_req["messages"]] == ["system", "user", "assistant", "user"]
+        assert b_req["messages"][1]["content"] == "Earlier Chat B question"
+
+        # Returning to Chat A kept the exact byte-identical prefix (including original [now: ...] timestamp)
+        assert a2_req["messages"][:len(a1_req["messages"])] == a1_req["messages"]
+        assert a2_req["messages"][-2]["role"] == "assistant"
+        assert a2_req["messages"][-1]["content"].startswith("ok\n\n[now: ")
+    finally:
+        srv.shutdown()
+        srv.server_close()

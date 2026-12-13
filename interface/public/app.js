@@ -559,6 +559,11 @@ function setMetrics(m) {
   if (m.phase === 'loading_model') parts.push('waiting for model');
   if (m.phase === 'prefill') parts.push('reading prompt');
   if (m.prompt_n != null) parts.push(`prompt ${m.prompt_n}`);
+  if (m.cache_n != null && m.cache_n > 0) {
+    const total = m.cache_n + (m.prompt_n || 0);
+    const pct = total > 0 ? Math.round((m.cache_n / total) * 100) : 100;
+    parts.push(`cached ${m.cache_n} (${pct}%)`);
+  }
   if (m.predicted_n != null) parts.push(`out ${m.predicted_n}`);
   if (m.prompt_per_second != null) parts.push(`prefill ${Number(m.prompt_per_second).toFixed(1)} t/s`);
   if (m.predicted_per_second != null) parts.push(`decode ${Number(m.predicted_per_second).toFixed(1)} t/s`);
@@ -1565,11 +1570,13 @@ function buildUserContent(text, attachments) {
 }
 
 
-async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = state.thinkingLevel) {
+async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = state.thinkingLevel, chatId = null) {
+  const body = { messages: apiMessages, thinking_level: thinkingLevel };
+  if (chatId) body.chat_id = chatId;
   const res = await fetch('/api/v1/agent', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({ messages: apiMessages, thinking_level: thinkingLevel }),
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok) throw new Error(await res.text());
@@ -2000,7 +2007,7 @@ async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null
     setMetrics({ ttft_ms: null });
     const tSend = performance.now();
     if (state.settings?.mcp_enabled) {
-      await streamAgent(apiMessages, asst, tSend, ac.signal, thinkingLevel);
+      await streamAgent(apiMessages, asst, tSend, ac.signal, thinkingLevel, turnChatId);
     } else {
       const res = await fetch('/api/v1/chat/completions', {
         method: 'POST',

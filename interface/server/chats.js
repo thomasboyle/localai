@@ -12,6 +12,40 @@ function chatPath(id) {
 let index = null; // Map id -> meta
 let sortedCache = null; // cached sorted array of meta values, invalidated on write/delete
 let indexMtimeHint = 0;
+let dirsEnsured = false;
+
+/** Bounded cache of full chat objects (validated by mtimeMs+size on get) + lowercased body text for search. */
+const CHAT_CACHE_CAP = 64;
+const chatCache = new Map(); // id -> { mtimeMs, size, chat }
+const searchTextCache = new Map(); // id -> { lower: string, messages: Array<{ content, lower }> }
+
+function ensureDirsOnce() {
+  if (dirsEnsured) return;
+  ensureDirs();
+  dirsEnsured = true;
+}
+
+function buildSearchEntry(data) {
+  const msgs = Array.isArray(data && data.messages) ? data.messages : [];
+  const entries = new Array(msgs.length);
+  const parts = new Array(msgs.length);
+  for (let i = 0; i < msgs.length; i++) {
+    const content = String((msgs[i] && msgs[i].content) || '');
+    const lower = content.toLowerCase();
+    entries[i] = { content, lower };
+    parts[i] = lower;
+  }
+  return { lower: parts.join('\n'), messages: entries };
+}
+
+function cacheChat(id, chat, st) {
+  if (chatCache.has(id)) chatCache.delete(id);
+  chatCache.set(id, { mtimeMs: st ? st.mtimeMs : 0, size: st ? st.size : 0, chat });
+  if (chatCache.size > CHAT_CACHE_CAP) {
+    chatCache.delete(chatCache.keys().next().value);
+  }
+  searchTextCache.set(id, buildSearchEntry(chat));
+}
 
 function metaFromChat(data) {
   return {
@@ -33,14 +67,17 @@ function sortMetas(chats) {
 }
 
 function rebuildIndex() {
-  ensureDirs();
+  ensureDirsOnce();
   const files = fs.readdirSync(CHATS_DIR).filter((f) => f.endsWith('.json'));
   const map = new Map();
+  searchTextCache.clear();
+  chatCache.clear();
   for (const f of files) {
     try {
       const data = JSON.parse(fs.readFileSync(path.join(CHATS_DIR, f), 'utf8'));
       if (!data || !data.id) continue;
       map.set(data.id, metaFromChat(data));
+      searchTextCache.set(data.id, buildSearchEntry(data));
     } catch {
       /* skip corrupt */
     }
@@ -61,10 +98,17 @@ function invalidate(id, metaOrNull) {
   sortedCache = null;
   if (!id) {
     index = null;
+    chatCache.clear();
+    searchTextCache.clear();
     return;
   }
-  if (metaOrNull == null) index.delete(id);
-  else index.set(id, metaOrNull);
+  if (metaOrNull == null) {
+    index.delete(id);
+    chatCache.delete(id);
+    searchTextCache.delete(id);
+  } else {
+    index.set(id, metaOrNull);
+  }
 }
 
 function getSortedMetas() {
@@ -95,16 +139,28 @@ function list({ limit = null, includeEmpty = true } = {}) {
 }
 
 function get(id) {
+  const p = chatPath(id);
   try {
-    return JSON.parse(fs.readFileSync(chatPath(id), 'utf8'));
+    const st = fs.statSync(p);
+    const cached = chatCache.get(id);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.chat;
+    }
+    const chat = JSON.parse(fs.readFileSync(p, 'utf8'));
+    cacheChat(id, chat, st);
+    return chat;
   } catch (e) {
-    if (e && e.code === 'ENOENT') return null;
+    if (e && e.code === 'ENOENT') {
+      chatCache.delete(id);
+      searchTextCache.delete(id);
+      return null;
+    }
     throw e;
   }
 }
 
 function create(title, { persist = true } = {}) {
-  ensureDirs();
+  ensureDirsOnce();
   const id = crypto.randomBytes(8).toString('hex');
   const now = Date.now();
   const chat = {
@@ -116,17 +172,46 @@ function create(title, { persist = true } = {}) {
     messages: [],
   };
   if (persist) {
-    fs.writeFileSync(chatPath(id), JSON.stringify(chat), 'utf8');
+    const p = chatPath(id);
+    try {
+      fs.writeFileSync(p, JSON.stringify(chat), 'utf8');
+    } catch (e) {
+      if (e && e.code === 'ENOENT') {
+        dirsEnsured = false;
+        ensureDirsOnce();
+        fs.writeFileSync(p, JSON.stringify(chat), 'utf8');
+      } else {
+        throw e;
+      }
+    }
+    let st = null;
+    try { st = fs.statSync(p); } catch { /* */ }
+    cacheChat(id, chat, st);
     invalidate(id, metaFromChat(chat));
   }
   return chat;
 }
 
 function save(chat) {
-  ensureDirs();
+  ensureDirsOnce();
   chat.updatedAt = Date.now();
   if (chat.pinned == null) chat.pinned = false;
-  fs.writeFileSync(chatPath(chat.id), JSON.stringify(chat), 'utf8');
+  const p = chatPath(chat.id);
+  const serialized = JSON.stringify(chat);
+  try {
+    fs.writeFileSync(p, serialized, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      dirsEnsured = false;
+      ensureDirsOnce();
+      fs.writeFileSync(p, serialized, 'utf8');
+    } else {
+      throw e;
+    }
+  }
+  let st = null;
+  try { st = fs.statSync(p); } catch { /* */ }
+  cacheChat(chat.id, chat, st);
   invalidate(chat.id, metaFromChat(chat));
   return chat;
 }
@@ -190,25 +275,32 @@ function search(q, limit = 100) {
       needContent.push(m);
     }
   }
-  for (const m of needContent) {
-    try {
-      const raw = fs.readFileSync(chatPath(m.id), 'utf8');
-      if (!raw.toLowerCase().includes(query)) continue;
-      const data = JSON.parse(raw);
-      if (!data || !Array.isArray(data.messages)) continue;
-      for (const msg of data.messages) {
-        const c = String(msg.content || '');
-        const i = c.toLowerCase().indexOf(query);
-        if (i >= 0) {
-          const snippet = c.slice(Math.max(0, i - 40), i + query.length + 40).replace(/\s+/g, ' ');
-          hits.push({ id: data.id, title: data.title || 'New chat', snippet, updatedAt: data.updatedAt || 0, pinned: Boolean(data.pinned) });
-          break;
-        }
+  for (let idx = 0; idx < needContent.length; idx++) {
+    const m = needContent[idx];
+    let entry = searchTextCache.get(m.id);
+    if (!entry) {
+      try {
+        const raw = fs.readFileSync(chatPath(m.id), 'utf8');
+        const data = JSON.parse(raw);
+        if (!data || !Array.isArray(data.messages)) continue;
+        entry = buildSearchEntry(data);
+        searchTextCache.set(m.id, entry);
+      } catch {
+        continue;
       }
-      if (hits.length >= limit) break;
-    } catch {
-      /* */
     }
+    if (entry.lower.indexOf(query) === -1) continue;
+    const msgs = entry.messages;
+    for (let j = 0; j < msgs.length; j++) {
+      const i = msgs[j].lower.indexOf(query);
+      if (i >= 0) {
+        const c = msgs[j].content;
+        const snippet = c.slice(Math.max(0, i - 40), i + query.length + 40).replace(/\s+/g, ' ');
+        hits.push({ id: m.id, title: m.title || 'New chat', snippet, updatedAt: m.updatedAt || 0, pinned: Boolean(m.pinned) });
+        break;
+      }
+    }
+    if (hits.length >= limit) break;
   }
   hits.sort((a, b) => b.updatedAt - a.updatedAt);
   return hits;
@@ -217,6 +309,9 @@ function search(q, limit = 100) {
 function resetIndex() {
   index = null;
   sortedCache = null;
+  dirsEnsured = false;
+  chatCache.clear();
+  searchTextCache.clear();
 }
 
 module.exports = {

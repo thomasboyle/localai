@@ -35,6 +35,7 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -305,6 +306,10 @@ def grep_is_refinement(searches: list[dict], path: str, pattern: str) -> bool:
     return False
 
 
+_GREP_LINE_RE = re.compile(r"^(.*?):(\d+):")
+_GREP_COUNT_RE = re.compile(r"^[^:]+:\d+$")
+
+
 def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narrow_per_file: int = 8) -> str:
     """Same file-count cap as mcp.cap_grep_output. Line boundaries only; never a mid-word cut."""
     if not text:
@@ -312,24 +317,35 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
     files: dict[str, list[str]] = {}
     order: list[str] = []
     notes: list[str] = []
+    line_match = _GREP_LINE_RE.match
+    count_match = _GREP_COUNT_RE.match
     for ln in text.splitlines():
-        if not ln.strip():
+        if not ln or (ln[0] <= " " and not ln.strip()):
             continue
-        if ln.startswith("[") or ln.startswith("..."):
+        c0 = ln[0]
+        if c0 == "[" or (c0 == "." and ln.startswith("...")):
             notes.append(ln)
             continue
-        norm = ln.replace("\\", "/")
-        m = re.match(r"^(.*?):(\d+):(.*)$", norm)
-        if m:
-            key = m.group(1)
-        elif re.match(r"^[^:]+:\d+$", norm):
-            key = norm.rsplit(":", 1)[0]
+        norm = ln.replace("\\", "/") if "\\" in ln else ln
+        start = 2 if (len(norm) > 2 and norm[1] == ":" and norm[2] == "/") else 0
+        c1 = norm.find(":", start)
+        if c1 > 0:
+            c2 = norm.find(":", c1 + 1)
+            if c2 > c1 + 1 and norm[c1 + 1:c2].isdigit():
+                key = norm[:c1]
+            elif c2 < 0 and c1 + 1 < len(norm) and norm[c1 + 1:].isdigit():
+                key = norm[:c1]
+            else:
+                m = line_match(norm)
+                key = m.group(1) if m else (norm.rsplit(":", 1)[0] if count_match(norm) else norm)
         else:
             key = norm
-        if key not in files:
-            files[key] = []
+        bucket = files.get(key)
+        if bucket is None:
+            files[key] = [ln]
             order.append(key)
-        files[key].append(ln)
+        else:
+            bucket.append(ln)
     total = len(order)
     if total == 0:
         return text
@@ -338,9 +354,12 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
     body: list[str] = []
     dropped_lines = 0
     for key in shown:
-        keep = files[key][:per]
-        dropped_lines += len(files[key]) - len(keep)
-        body.extend(keep)
+        bucket = files[key]
+        if len(bucket) > per:
+            dropped_lines += len(bucket) - per
+            body.extend(bucket[:per])
+        else:
+            body.extend(bucket)
     dropped_files = total - len(shown)
     if dropped_files == 0 and dropped_lines == 0:
         return text
@@ -658,12 +677,21 @@ def apply_hit_seek(args: dict, line: int | None) -> tuple[dict, str]:
     return args, ""
 
 
+_NOISE_PATH_RE = re.compile(
+    r"(?:/eval_|eval_live|/_test|/test_|/tests/|/bench/|/__pycache__/|/fixture|run_paste_sim)"
+)
+_XML_LINE_RE = re.compile(r"^\s*</?[A-Za-z][\w:.-]*(?:\s|/?>|$)")
+_BAK_BUILD_RE = re.compile(r"(?:\.bak-|/bak-|(?:^|/)build(?:-|/|$))")
+_SHAPE_CODE_RE = re.compile(r"(?:addEventListener|function |def |class )")
+_EXCERPT_QUOTE_RE = re.compile(r"'([A-Za-z_][\w.]{3,})'")
+_EXCERPT_CAMEL_RE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b")
+_EXCERPT_SPLIT_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_EXCERPT_TERM_RE = re.compile(r"[a-z][a-z0-9]{3,}")
+
+
 def _is_noise_path(path: str) -> bool:
-    low = path.replace("\\", "/").lower()
-    return any(n in low for n in (
-        "/eval_", "eval_live", "/_test", "/test_", "/tests/", "/bench/",
-        "/__pycache__/", "/fixture", "run_paste_sim",
-    ))
+    low = (path.replace("\\", "/") if "\\" in path else path).lower()
+    return _NOISE_PATH_RE.search(low) is not None
 
 
 def _is_host_path(raw: str, root: Path | None = None) -> bool:
@@ -1183,6 +1211,7 @@ async def stream_async(
         "stream": True,
         "stream_options": {"include_usage": True},
         "timings_per_token": True,
+        "cache_prompt": True,
     }
     if tools:
         payload["tools"] = tools
@@ -1223,9 +1252,11 @@ async def stream_async(
                 return
             buf = ""
             async for chunk in resp.aiter_text():
-                buf += chunk
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
+                if not chunk:
+                    continue
+                parts = (buf + chunk).split("\n")
+                buf = parts.pop()
+                for line in parts:
                     line = line.strip()
                     if not line.startswith("data:"):
                         continue
@@ -1354,6 +1385,11 @@ class LiveSession:
         self._compaction_fallbacks = 0
         self._last_digest = ""
         self._manifest = workspace_manifest(getattr(ws, "root", None))
+        self._agents_md = self._load_agents_md()
+        self.warmup_task: asyncio.Task | None = None
+        self._warmed_key = ""
+        self._chat_id = ""
+        self._chat_store: dict[str, dict[str, Any]] = {}
         self.register_local_tools()
         self.reset()
 
@@ -1363,22 +1399,211 @@ class LiveSession:
         # so omitting their schemas saves ~230+ tokens per round trip on low-spec 8K-ctx hosts.
         return
 
-    def reset(self) -> None:
-        # Workspace layout is already in _system() via workspace_manifest(); only include AGENTS.md if present.
-        parts = [f"Workspace root: {self.ws.root}"]
-        agents = self.ws.root / "AGENTS.md"
-        if agents.is_file():
-            parts.append("Project instructions (AGENTS.md):\n" + agents.read_text(encoding="utf-8", errors="replace")[:2500])
-        head = "<session_context>\n" + "\n\n".join(parts) + "\n</session_context>"
-        self.events = [{"role": "user", "content": head}]
+    def _load_agents_md(self) -> str:
+        try:
+            agents = self.ws.root / "AGENTS.md"
+            if agents.is_file():
+                return "Project instructions (AGENTS.md):\n" + agents.read_text(encoding="utf-8", errors="replace")[:2500]
+        except OSError:
+            pass
+        return ""
+
+    def _reset_state(self) -> None:
+        self._cancel_warmup()
+        self.events = []
         self.pending.clear()
         self._recent_calls.clear()
         self.ledger.reset()
         self._last_digest = ""
+        self._post_compact_est = 0
         self._new_burst_state()
 
+    def reset(self) -> None:
+        self._chat_id = ""
+        self._reset_state()
+
+    def _save_current_chat(self) -> None:
+        if not self._chat_id or not self.events:
+            return
+        self._chat_store.pop(self._chat_id, None)
+        self._chat_store[self._chat_id] = {
+            "events": list(self.events),
+            "post_compact_est": self._post_compact_est,
+            "ledger_lines": list(self.ledger.lines),
+            "ledger_searches": list(self.ledger.searches),
+        }
+        while len(self._chat_store) > 16:
+            oldest = next(iter(self._chat_store))
+            self._chat_store.pop(oldest, None)
+
+    @staticmethod
+    def _hydrate_history(history: list[dict] | None) -> list[dict]:
+        out: list[dict] = []
+        for m in history or []:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("text")
+                )
+            elif content is None:
+                content = ""
+            else:
+                content = str(content)
+            if not content.strip():
+                continue
+            if out and out[-1]["role"] == "user" and role == "user":
+                out[-1] = {"role": "user", "content": out[-1]["content"] + "\n\n" + content}
+            else:
+                out.append({"role": role, "content": content})
+        return out
+
+    def switch_chat(self, chat_id: str | None, history: list[dict] | None = None) -> str:
+        """Preserve per-chat event logs across chat switches so returning to a chat sends a
+        byte-identical prompt prefix and hits llama-server's RAM prompt cache (--cache-ram)."""
+        self._cancel_warmup()
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return "same"
+        fresh_turn = history is not None and not any(
+            isinstance(m, dict) and m.get("role") == "user" for m in history
+        )
+        if cid == self._chat_id:
+            if fresh_turn and self.events:
+                self._chat_store.pop(cid, None)
+                self._reset_state()
+                return "reset"
+            if not self.events and history:
+                self.events = self._hydrate_history(history)
+                return "hydrated"
+            return "same"
+        self._save_current_chat()
+        self._chat_id = cid
+        if fresh_turn:
+            self._chat_store.pop(cid, None)
+            self._reset_state()
+            return "new"
+        saved = self._chat_store.pop(cid, None)
+        if saved is not None:
+            self._chat_store[cid] = saved
+            self.events = list(saved["events"])
+            self.pending.clear()
+            self._recent_calls.clear()
+            self.ledger.reset()
+            self.ledger.lines = list(saved["ledger_lines"])
+            self.ledger.searches = list(saved["ledger_searches"])
+            self._last_digest = ""
+            self._post_compact_est = int(saved.get("post_compact_est") or 0)
+            self._new_burst_state()
+            return "restored"
+        self._reset_state()
+        if history:
+            self.events = self._hydrate_history(history)
+            return "hydrated"
+        return "new"
+
+    def _prefix_key(self) -> str:
+        return f"{self.cfg.url}|{bool(self.cfg.no_think)}|{self._system()}|{tuple(self.toolbox.tools)}"
+
+    def _cancel_warmup(self) -> None:
+        t = getattr(self, "warmup_task", None)
+        if t is not None and not t.done():
+            t.cancel()
+        self.warmup_task = None
+
+    def warmup(self, force: bool = False) -> bool:
+        """Pre-warm llama-server's KV cache with the static [system + tools] prefix while idle.
+        Immediately cancelled on feed()/interrupt()/reset() so it never delays a user turn."""
+        if self.simulate:
+            return False
+        if self.state != "idle" or self.pending or (self.worker is not None and not self.worker.done()):
+            return False
+        key = self._prefix_key()
+        if not force and self._warmed_key == key:
+            return False
+        if self.warmup_task is not None and not self.warmup_task.done():
+            if not force:
+                return False
+            self._cancel_warmup()
+        self.warmup_task = asyncio.get_running_loop().create_task(self._run_warmup(key), name="live-warmup")
+        return True
+
+    async def _run_warmup(self, key: str) -> None:
+        t0 = time.monotonic()
+        tool_specs = self._active_specs()
+        # A 1-token dummy user turn places llama-server's is_user_start context checkpoint at the
+        # exact end of [system + tools], so every new chat reuses 100% of the system prefix.
+        payload: dict[str, Any] = {
+            "model": self.cfg.model or "local",
+            "messages": [
+                {"role": "system", "content": self._system()},
+                {"role": "user", "content": "."},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "stream": True,
+            "timings_per_token": True,
+            "cache_prompt": True,
+        }
+        if tool_specs:
+            payload["tools"] = tool_specs
+        if self.cfg.no_think:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif self.think_budget is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+            payload["reasoning_budget_tokens"] = 1
+            payload["reasoning_format"] = "deepseek"
+        timings: dict[str, Any] = {}
+        try:
+            client = self._get_http_client()
+            async with client.stream(
+                "POST",
+                self.cfg.url.rstrip("/") + "/chat/completions",
+                json=payload,
+                headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+            ) as resp:
+                if resp.status_code >= 400:
+                    return
+                buf = ""
+                async for chunk in resp.aiter_text():
+                    if not chunk:
+                        continue
+                    parts = (buf + chunk).split("\n")
+                    buf = parts.pop()
+                    for line in parts:
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(obj.get("timings"), dict):
+                            timings = dict(obj["timings"])
+            self._warmed_key = key
+            self.emit({
+                "type": "warmup",
+                "status": "ok",
+                "prompt_n": timings.get("prompt_n"),
+                "cache_n": timings.get("cache_n"),
+                "ms": int((time.monotonic() - t0) * 1000),
+            })
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+        finally:
+            if self.warmup_task is asyncio.current_task():
+                self.warmup_task = None
+
     def _new_burst_state(self) -> None:
-        self._post_compact_est = 0
         self._idle_read_steps = 0
         if getattr(self, "detector", None) is not None:
             self.detector = ERRFEED.RepeatDetector()
@@ -1395,20 +1620,19 @@ class LiveSession:
         self._low_signal = False
 
     def _system(self) -> str:
-        extra = getattr(self, "_manifest", "") or ""
-        if not extra:
-            return LIVE_PROMPT
-        return LIVE_PROMPT + "\n\n" + extra
+        parts = [LIVE_PROMPT]
+        manifest = getattr(self, "_manifest", "") or ""
+        if manifest:
+            parts.append(manifest)
+        agents = getattr(self, "_agents_md", "") or ""
+        if agents:
+            parts.append(agents)
+        return "\n\n".join(parts)
 
     def _active_specs(self) -> list[dict]:
-        """Drop a tool after it is refused 3 times, and hide workspace tools on a low-signal prompt."""
-        hide = set(getattr(self, "_stripped_tools", set()))
-        if getattr(self, "_low_signal", False):
-            hide |= WORKSPACE_TOOLS
-        specs = self.toolbox.specs()
-        if not hide:
-            return specs
-        return [s for s in specs if (s.get("function") or {}).get("name") not in hide]
+        """Keep the tool schema list constant across turns so llama.cpp's system-prompt KV cache
+        prefix is never invalidated. Refusals and low-signal blocks are enforced by _tool_withheld()."""
+        return self.toolbox.specs()
 
     def _tool_withheld(self, name: str) -> str | None:
         if name in getattr(self, "_stripped_tools", set()):
@@ -1541,7 +1765,6 @@ class LiveSession:
     _STOP = set("the and for with that this from into your what when have will about using build make".split())
 
     def _excerpt_terms(self, args: dict) -> set:
-        import re as _re
         src = (self._last_user_text() or "") + " " + json.dumps(args)
         # pc3aa: also the model's own latest web_search query and the names quoted in the latest failed
         # build/test output: those say what the page is being read for (iter_pc3y kept only comments).
@@ -1555,11 +1778,11 @@ class LiveSession:
                 break
         vo = getattr(self, "_verify_out", None) or []
         if vo and getattr(self, "_verify_state", "") == "failed":
-            src += " " + " ".join(_re.findall(r"'([A-Za-z_][\w.]{3,})'", vo[-1]))
-            src += " " + " ".join(_re.findall(r"\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b", vo[-1]))
+            src += " " + " ".join(_EXCERPT_QUOTE_RE.findall(vo[-1]))
+            src += " " + " ".join(_EXCERPT_CAMEL_RE.findall(vo[-1]))
         src = src.replace("-", " ").replace("_", " ").replace("/", " ")
-        src = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", src) + " " + src   # camelCase parts too
-        return {w for w in _re.findall(r"[a-z][a-z0-9]{3,}", src.lower()) if w not in self._STOP}
+        src = _EXCERPT_SPLIT_CAMEL_RE.sub(" ", src) + " " + src   # camelCase parts too
+        return {w for w in _EXCERPT_TERM_RE.findall(src.lower()) if w not in self._STOP}
 
     @staticmethod
     def excerpt_page(text: str, terms: set, cap: int) -> str:
@@ -1570,78 +1793,156 @@ class LiveSession:
         Matching units are kept whole wherever they sit on the page, then neighbouring lines as context,
         in page order, with [...] gaps. Only a short header (title + URL) is kept from the top.
         Generic: no site- or topic-specific rules."""
-        import math as _m
-        import re as _re
         lines = text.splitlines()
         n = len(lines)
-        units: list[tuple[int, int, str]] = []   # [start, end) and kind
-        i = 0
-        _xml = _re.compile(r"^\s*</?[A-Za-z][\w:.-]*(\s|/?>|$)")
-        while i < n:
-            ln = lines[i]
-            st = ln.strip()
-            if st.startswith("```") or st.startswith("~~~"):
-                fence = st[:3]
-                j = i + 1
-                while j < n and not lines[j].strip().startswith(fence):
-                    j += 1
-                units.append((i, min(n, j + 1), "code")); i = min(n, j + 1); continue
-            if _xml.match(ln) or (ln.startswith(("    ", "\t")) and st):
-                j = i + 1
-                while j < n and lines[j].strip() and (_xml.match(lines[j]) or lines[j].startswith(("    ", "\t"))):
-                    j += 1
-                units.append((i, j, "code")); i = j; continue
-            if st.startswith("|") or st.count("|") >= 2:
-                units.append((i, i + 1, "row")); i += 1; continue
-            units.append((i, i + 1, "text")); i += 1
-        low = [l.lower() for l in lines]
-        df = {t: sum(1 for l in low if t in l) for t in terms}
-        w = {t: _m.log(1 + n / (1 + c)) for t, c in df.items() if c}
+        low_text = text.lower()
+        low = low_text.splitlines()
+
+        # Bitmask term indexing: single integer mask per line -> zero per-line list/set allocations.
+        line_score = [0.0] * n
+        line_mask = [0] * n
+        weight_by_bit: dict[int, float] = {}
+        bit = 1
+        for t in terms:
+            if not t or t not in low_text:
+                continue
+            hit_idxs = [idx for idx, l in enumerate(low) if t in l]
+            if not hit_idxs:
+                continue
+            wt = math.log(1 + n / (1 + len(hit_idxs)))
+            weight_by_bit[bit] = wt
+            for idx in hit_idxs:
+                line_score[idx] += wt
+                line_mask[idx] |= bit
+            bit <<= 1
+
         head, used = [], 0   # header: title/URL lines at the top, at most ~400 chars
         for k in range(min(n, 6)):
-            if used + len(lines[k]) > 400:
+            lk = lines[k]
+            if used + len(lk) > 400:
                 break
-            if lines[k].strip():
-                head.append(k); used += len(lines[k]) + 1
+            if lk and (lk[0] > " " or lk.strip()):
+                head.append(k); used += len(lk) + 1
         keep = set(head)
         head_end = head[-1] + 1 if head else 0
-        scored = []
-        for (a, b, kind) in units:
-            if b <= head_end:
+
+        # Score units directly while scanning structure (skip zero-score single-line prose allocations).
+        scored: list[tuple[float, int, int, str]] = []
+        xml_match = _XML_LINE_RE.match
+        i = 0
+        while i < n:
+            ln = lines[i]
+            if not ln:
+                i += 1
                 continue
-            blob = "\n".join(low[a:b])
-            hits = [t for t in w if t in blob]
-            if not hits:
+            c0 = ln[0]
+            if c0 == "`" or c0 == "~" or (c0 <= " " and ln.lstrip().startswith(("```", "~~~"))):
+                st = ln.strip()
+                if st.startswith("```") or st.startswith("~~~"):
+                    fence = st[:3]
+                    j = i + 1
+                    while j < n and not lines[j].lstrip().startswith(fence):
+                        j += 1
+                    end = min(n, j + 1)
+                    if end > head_end:
+                        mask = 0
+                        for q in range(i, end):
+                            mask |= line_mask[q]
+                        if mask:
+                            base_sc = 0.0
+                            m = mask
+                            while m:
+                                lsb = m & -m
+                                base_sc += weight_by_bit[lsb]
+                                m ^= lsb
+                            scored.append((base_sc * 1.6, i, end, "code"))
+                    i = end
+                    continue
+            is_code_start = False
+            if (c0 == "\t" or (c0 == " " and ln.startswith("    "))) and ln.strip():
+                is_code_start = True
+            elif "<" in ln and xml_match(ln):
+                is_code_start = True
+            if is_code_start:
+                j = i + 1
+                while j < n:
+                    lj = lines[j]
+                    if not lj:
+                        break
+                    cj = lj[0]
+                    if cj == "\t" or (cj == " " and lj.startswith("    ")):
+                        if not lj.strip():
+                            break
+                        j += 1
+                    elif "<" in lj and xml_match(lj):
+                        j += 1
+                    else:
+                        break
+                if j > head_end:
+                    mask = 0
+                    for q in range(i, j):
+                        mask |= line_mask[q]
+                    if mask:
+                        base_sc = 0.0
+                        m = mask
+                        while m:
+                            lsb = m & -m
+                            base_sc += weight_by_bit[lsb]
+                            m ^= lsb
+                        scored.append((base_sc * 1.6, i, j, "code"))
+                i = j
                 continue
-            sc = sum(w[t] for t in hits) * (1.6 if kind == "code" else 1.25 if kind == "row" else 1.0)
-            scored.append((sc, a, b, kind))
+            if i >= head_end:
+                sc = line_score[i]
+                if sc:
+                    if "|" in ln and (c0 == "|" or ln.lstrip().startswith("|") or ln.count("|") >= 2):
+                        scored.append((sc * 1.25, i, i + 1, "row"))
+                    else:
+                        scored.append((sc, i, i + 1, "text"))
+            i += 1
+
         scored.sort(key=lambda x: (-x[0], x[1]))
         budget = cap - 200
+        line_lens = [min(len(l), 600) + 1 for l in lines]
 
-        def _cost(rng) -> int:
-            return sum(min(len(lines[q]), 600) + 1 for q in rng if q not in keep)
-        picked = []
+        picked: list[tuple[int, int]] = []
         for sc, a, b, kind in scored:
-            rng = list(range(a, b))
-            c = _cost(rng)
+            if used >= budget:
+                break
+            c = 0
+            for q in range(a, b):
+                if q not in keep:
+                    c += line_lens[q]
             if c > budget // 2 and kind == "code":   # a huge block: keep only its matching lines (+-2)
-                ml = [q for q in rng if any(t in low[q] for t in w)]
-                rng = sorted({r for q in ml for r in range(max(a, q - 2), min(b, q + 3))})
-                c = _cost(rng)
+                rng_set: set[int] = set()
+                for q in range(a, b):
+                    if line_mask[q]:
+                        rng_set.update(range(max(a, q - 2), min(b, q + 3)))
+                c = sum(line_lens[q] for q in rng_set if q not in keep)
+                if used + c > budget:
+                    continue
+                keep.update(rng_set); used += c; picked.append((a, b))
+                continue
             if used + c > budget:
                 continue
-            keep.update(rng); used += c; picked.append((a, b))
+            keep.update(range(a, b)); used += c; picked.append((a, b))
         for a, b in picked:   # context: one line before / two after each picked unit, while room remains
-            for q in list(range(max(0, a - 1), a)) + list(range(b, min(n, b + 2))):
+            if used >= budget:
+                break
+            if a > 0 and (a - 1) not in keep:
+                c = line_lens[a - 1]
+                if used + c <= budget:
+                    keep.add(a - 1); used += c
+            for q in range(b, min(n, b + 2)):
                 if q in keep:
                     continue
-                c = min(len(lines[q]), 600) + 1
+                c = line_lens[q]
                 if used + c > budget:
                     break
                 keep.add(q); used += c
         if len(keep) == len(head):   # nothing matched: fall back to the top of the page
             for q in range(head_end, n):
-                c = min(len(lines[q]), 600) + 1
+                c = line_lens[q]
                 if used + c > budget:
                     break
                 keep.add(q); used += c
@@ -1673,44 +1974,106 @@ class LiveSession:
         if name not in ("glob", "grep") or not text:
             return text
         asked = json.dumps(args).lower()
-        kept, hidden = [], 0
-        for line in text.splitlines():
-            path = line.replace("\\", "/").split(":", 1)[0].lower() if name == "grep" else line.replace("\\", "/").lower()
-            parts = [p for p in path.split("/") if p]
-            noisy = False
-            for seg in self.ignore:
-                if seg.lower() in parts and seg.lower() not in asked:
-                    noisy = True
-            if not noisy and (".bak-" in path or "/bak-" in path or any(p.startswith("build-") or p == "build" for p in parts)):
-                noisy = not any(x in asked for x in ("bak", "build"))
-            if not noisy and (_GENERATED_SEG.search(path) or _GENERATED_FILE.search(path)) \
-                    and not any(x in asked for x in ("/obj", "obj/", "\\obj", "/bin", "bin/", "generated", ".g.")):
-                noisy = True
-            if not noisy and _is_noise_path(path) and not any(x in asked for x in ("eval", "test", "bench")):
-                noisy = True
-            if noisy:
-                hidden += 1
-            else:
-                kept.append(line)
-        if name == "grep":
+        active_ignore = frozenset(seg.lower() for seg in self.ignore if seg.lower() not in asked)
+        check_bak_build = "bak" not in asked and "build" not in asked
+        check_gen = not any(x in asked for x in ("/obj", "obj/", "\\obj", "/bin", "bin/", "generated", ".g."))
+        check_noise = not any(x in asked for x in ("eval", "test", "bench"))
+        is_grep = name == "grep"
+        gen_seg_search = _GENERATED_SEG.search
+        gen_file_search = _GENERATED_FILE.search
+        bak_build_search = _BAK_BUILD_RE.search
+        noise_search = _NOISE_PATH_RE.search
+
+        if is_grep:
             keys = [k for k in keywords_from_request(self._last_user_text()).split("|") if k]
-            def _rank(line: str) -> tuple:
-                path = line.replace("\\", "/").split(":", 1)[0].lower()
-                rest = line.split(":", 2)[-1] if line.count(":") >= 2 else ""
-                harness = 1 if path.startswith("mcp/") or path.startswith("interface/") else 0
-                keyhit = 0 if any(k in path for k in keys) else 1
-                code = 0 if re.search(r"(addEventListener|function |def |class )", rest) else 1
-                return (harness, keyhit, code)
-            kept.sort(key=_rank)
-        more = max(0, len(kept) - RESULT_LINE_CAP)
-        out = "\n".join(kept[:RESULT_LINE_CAP])
+            code_search = _SHAPE_CODE_RE.search
+            buckets: tuple[list[str], ...] = ([], [], [], [], [], [], [], [])
+            # path_state[raw_path] = -1 if noisy, else base bucket index (harness<<2 | keyhit<<1)
+            path_state: dict[str, int] = {}
+            kept_count = 0
+            hidden = 0
+            for line in text.splitlines():
+                c1 = line.find(":")
+                raw_path = line[:c1] if c1 >= 0 else line
+                st = path_state.get(raw_path)
+                if st is None:
+                    path = (raw_path.replace("\\", "/") if "\\" in raw_path else raw_path).lower()
+                    noisy = False
+                    if active_ignore:
+                        for seg in path.split("/"):
+                            if seg in active_ignore:
+                                noisy = True
+                                break
+                    if not noisy and check_bak_build and bak_build_search(path):
+                        noisy = True
+                    if not noisy and check_gen and (gen_seg_search(path) or gen_file_search(path)):
+                        noisy = True
+                    if not noisy and check_noise and noise_search(path):
+                        noisy = True
+                    if noisy:
+                        st = -1
+                    else:
+                        harness = 4 if (path.startswith("mcp/") or path.startswith("interface/")) else 0
+                        keyhit = 0 if (keys and any(k in path for k in keys)) else 2
+                        st = harness | keyhit
+                    path_state[raw_path] = st
+                if st < 0:
+                    hidden += 1
+                    continue
+                kept_count += 1
+                c2 = line.find(":", c1 + 1) if c1 >= 0 else -1
+                code = 0 if (c2 >= 0 and code_search(line, c2 + 1)) else 1
+                buckets[st | code].append(line)
+            top: list[str] = []
+            rem = RESULT_LINE_CAP
+            for b in buckets:
+                if not b:
+                    continue
+                if len(b) <= rem:
+                    top.extend(b)
+                    rem -= len(b)
+                else:
+                    top.extend(b[:rem])
+                    break
+                if rem <= 0:
+                    break
+            more = max(0, kept_count - RESULT_LINE_CAP)
+            out = "\n".join(top)
+        else:
+            path_noisy: dict[str, bool] = {}
+            kept: list[str] = []
+            hidden = 0
+            for line in text.splitlines():
+                noisy = path_noisy.get(line)
+                if noisy is None:
+                    path = (line.replace("\\", "/") if "\\" in line else line).lower()
+                    noisy = False
+                    if active_ignore:
+                        for seg in path.split("/"):
+                            if seg in active_ignore:
+                                noisy = True
+                                break
+                    if not noisy and check_bak_build and bak_build_search(path):
+                        noisy = True
+                    if not noisy and check_gen and (gen_seg_search(path) or gen_file_search(path)):
+                        noisy = True
+                    if not noisy and check_noise and noise_search(path):
+                        noisy = True
+                    path_noisy[line] = noisy
+                if noisy:
+                    hidden += 1
+                else:
+                    kept.append(line)
+            more = max(0, len(kept) - RESULT_LINE_CAP)
+            out = "\n".join(kept[:RESULT_LINE_CAP])
+
         notes = []
         if hidden:
             notes.append(f"{hidden} lines inside {'/'.join(self.ignore[:4])}/build-*/backup folders were hidden; name such a folder in the path to search it")
         if more:
             notes.append(f"{more} more results not shown; narrow the pattern or path")
         shaped = out + ("\n[" + "; ".join(notes) + "]" if notes else "")
-        if name == "grep":
+        if is_grep:
             return cap_grep_output(shaped)
         return shaped
 
@@ -1725,6 +2088,7 @@ class LiveSession:
         text = (text or "").strip()
         if not text:
             return "ignored"
+        self._cancel_warmup()
         self.pending.append({"kind": source, "text": text, "ts": time.time()})
         self._wake.set()
         if self.worker is None or self.worker.done():
@@ -1759,6 +2123,7 @@ class LiveSession:
 
     def interrupt(self) -> bool:
         """Hard stop: cancel generation AND any running tool, drop queued input."""
+        self._cancel_warmup()
         if self.worker is None or self.worker.done():
             return False
         self._stop = True
@@ -1786,6 +2151,7 @@ class LiveSession:
         return self._http
 
     async def aclose(self) -> None:
+        self._cancel_warmup()
         if self._http is not None and not self._http.is_closed:
             await self._http.aclose()
         self._http = None
@@ -1809,7 +2175,7 @@ class LiveSession:
         """Insert a user turn. Consecutive user turns are merged HERE, once, so the rendered
         prompt for earlier steps is never rewritten afterwards."""
         if (self.events and self.events[-1].get("role") == "user"
-                and "tool_calls" not in self.events[-1] and len(self.events) > 1):
+                and "tool_calls" not in self.events[-1]):
             self.events[-1] = {**self.events[-1], "content": self.events[-1]["content"] + "\n\n" + text}
         else:
             self.events.append({"role": "user", "content": text})
@@ -1852,18 +2218,36 @@ class LiveSession:
                 self.emit({"type": "input_injected", "text": it["text"]})
         return True
 
+    def _msg_chars(self, m: dict) -> int:
+        n = 0
+        c = m.get("content")
+        if c:
+            n += len(c) if isinstance(c, str) else len(str(c))
+        rc = m.get("reasoning_content")
+        if rc:
+            n += len(rc) if isinstance(rc, str) else len(str(rc))
+        tcs = m.get("tool_calls")
+        if tcs:
+            cache = getattr(self, "_tcs_len_cache", None)
+            if cache is None:
+                cache = self._tcs_len_cache = {}
+            tid = id(tcs)
+            hit = cache.get(tid)
+            if hit is not None and hit[0] is tcs:
+                n += hit[1]
+            else:
+                tl = len(json.dumps(tcs))
+                if len(cache) >= 256:
+                    cache.clear()
+                cache[tid] = (tcs, tl)
+                n += tl
+        return n
+
     def _est_tokens(self, msgs: list[dict]) -> int:
         n = 0
+        msg_chars = self._msg_chars
         for m in msgs:
-            c = m.get("content")
-            if c:
-                n += len(c) if isinstance(c, str) else len(str(c))
-            rc = m.get("reasoning_content")
-            if rc:
-                n += len(rc) if isinstance(rc, str) else len(str(rc))
-            tcs = m.get("tool_calls")
-            if tcs:
-                n += len(json.dumps(tcs))
+            n += msg_chars(m)
         keys = tuple(self.toolbox.tools)
         cached = self._specs_len_cache
         if cached is not None and cached[0] == keys:
@@ -1873,16 +2257,46 @@ class LiveSession:
             self._specs_len_cache = (keys, specs_len)
         return int((n + specs_len) / 3.2)
 
+    def _build_clean_view(self) -> tuple[list[dict], int]:
+        sys_text = self._system()
+        view: list[dict] = [{"role": "system", "content": sys_text}]
+        n = len(sys_text)
+        cache = getattr(self, "_event_view_cache", None)
+        if cache is None:
+            cache = self._event_view_cache = {}
+        msg_chars = self._msg_chars
+        for m in self.events:
+            mid = id(m)
+            hit = cache.get(mid)
+            if hit is not None and hit[0] is m and len(m) == hit[3]:
+                view.append(hit[1])
+                n += hit[2]
+            else:
+                clean = m if ("_meta" not in m and "_reasoning" not in m and not any(k.startswith("_") for k in m)) else {
+                    k: v for k, v in m.items() if not k.startswith("_")
+                }
+                ch = msg_chars(clean)
+                if len(cache) >= 512:
+                    cache.clear()
+                cache[mid] = (m, clean, ch, len(m))
+                view.append(clean)
+                n += ch
+        keys = tuple(self.toolbox.tools)
+        sc = self._specs_len_cache
+        if sc is not None and sc[0] == keys:
+            specs_len = sc[1]
+        else:
+            specs_len = len(json.dumps(self.toolbox.specs()))
+            self._specs_len_cache = (keys, specs_len)
+        return view, int((n + specs_len) / 3.2)
+
     def _view(self) -> list[dict]:
         """Append-only: system prompt + the event log exactly as inserted. Nothing earlier is ever
         rewritten, so llama.cpp reuses the whole previous prompt every step. Only if the prompt
         would overflow the context do we fall back to the old clearing view (one cache miss)."""
-        view = [{"role": "system", "content": self._system()}]
-        for m in self.events:
-            view.append({k: v for k, v in m.items() if not k.startswith("_")})
+        view, _est = self._build_clean_view()
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
         ratio = getattr(self, "_tok_ratio", 1.0)
-        _est = self._est_tokens(view)
         self._last_view_est = _est
         _lim = min(int(ctx * 0.80), max(int(ctx * 0.65), ctx - 2560))
         _post = getattr(self, "_post_compact_est", 0)
@@ -1891,10 +2305,7 @@ class LiveSession:
             return view
         self._compaction_fallbacks += 1
         self._compact_events_once()
-        view = [{"role": "system", "content": self._system()}]
-        for m in self.events:
-            view.append({k: v for k, v in m.items() if not k.startswith("_")})
-        post_est = self._est_tokens(view)
+        view, post_est = self._build_clean_view()
         self._post_compact_est = post_est
         self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": post_est})
         if post_est * ratio <= int(ctx * 0.92):
@@ -2784,11 +3195,15 @@ async def live_bridge_main(simulate: bool = False) -> None:
                         perms.always |= set(msg["always_allow"])
                     if msg.get("think_budget") not in (None, ""):
                         live.think_budget = int(msg["think_budget"])
+                    if op == "turn" and msg.get("chat_id"):
+                        live.switch_chat(str(msg["chat_id"]), msg.get("history"))
                     how = live.feed(msg.get("text") or "", host_id=msg.get("id"))
                     if how == "ignored":
                         emit({"type": "error", "error": "empty input", "turn_id": msg.get("id")})
                     else:
                         emit({"type": "input_ack", "id": msg.get("id"), "how": how})
+                elif op == "warmup":
+                    live.warmup(force=bool(msg.get("force")))
                 elif op == "interrupt":
                     deny_all_confirms()
                     emit({"type": "interrupt_ack", "was_busy": live.interrupt()})

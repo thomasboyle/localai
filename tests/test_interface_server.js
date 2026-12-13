@@ -42,6 +42,9 @@ describe('datetime', () => {
     assert.match(blk, /<datetime>/);
     assert.match(blk, /Europe\/London/);
     assert.match(blk, /2026-06-15/);
+    const singleDigitDay = datetime.formatNowLondon(new Date('2026-01-05T09:05:03Z'));
+    assert.match(singleDigitDay.human, /^Monday 5 January 2026, 09:05:03 \(GMT, Europe\/London\)$/);
+    assert.equal(singleDigitDay.isoLocal, '2026-01-05 09:05:03 Europe/London');
   });
 });
 
@@ -79,6 +82,38 @@ describe('compaction', () => {
     assert.equal(res.messages[0].role, 'system');
     assert.match(res.messages[1].content, /\[Compacted Session Summary/);
     assert.equal(res.messages.at(-1).content.startsWith('answer 5'), true);
+  });
+
+  it('compactHistoryStable preserves KV prefix for short multi-turn chats and pins summary checkpoints', async () => {
+    compaction.resetStableCheckpoints();
+    // 8 short turns stay well under token trigger: must NOT compact or rewrite messages[0]
+    const shortMsgs = [];
+    for (let i = 0; i < 8; i++) {
+      shortMsgs.push({ role: 'user', content: `hi ${i}` });
+      shortMsgs.push({ role: 'assistant', content: `ok ${i}` });
+    }
+    const shortRes = await compaction.compactHistoryStable(shortMsgs, { contextSize: 8192, hasTools: false });
+    assert.equal(shortRes.compacted, false);
+    assert.equal(shortRes.messages.length, shortMsgs.length);
+    assert.deepEqual(shortRes.messages, shortMsgs);
+
+    // Once token pressure exceeds trigger, compact once and reuse the exact summary prefix on the next turn
+    const longMsgs = [];
+    for (let i = 0; i < 6; i++) {
+      longMsgs.push({ role: 'user', content: `request ${i} ` + 'a'.repeat(900) });
+      longMsgs.push({ role: 'assistant', content: `answer ${i} ` + 'b'.repeat(900) });
+    }
+    const r1 = await compaction.compactHistoryStable(longMsgs, { contextSize: 4096, hasTools: false });
+    assert.equal(r1.compacted, true);
+    assert.match(r1.messages[0].content, /\[Compacted Session Summary/);
+
+    const nextTurnMsgs = [...longMsgs, { role: 'user', content: 'short follow-up' }];
+    const r2 = await compaction.compactHistoryStable(nextTurnMsgs, { contextSize: 4096, hasTools: false });
+    assert.equal(r2.compacted, false);
+    assert.equal(r2.reusedCheckpoint, true);
+    // Prefix up through the previous turn's messages must remain byte-identical for KV-cache reuse
+    assert.deepEqual(r2.messages.slice(0, r1.messages.length), r1.messages);
+    assert.equal(r2.messages.at(-1).content, 'short follow-up');
   });
 });
 
@@ -118,6 +153,15 @@ describe('chats persistence & search', () => {
     const bodyHits = chats.search('capacitor');
     assert.equal(bodyHits.length, 1);
     assert.equal(bodyHits[0].id, c2.id);
+
+    // External modification on disk invalidates get() cache via (mtimeMs, size)
+    const c2Path = path.join(tmpDir, 'chats', `${c2.id}.json`);
+    const ext = JSON.parse(fs.readFileSync(c2Path, 'utf8'));
+    ext.title = 'Externally edited chat';
+    fs.writeFileSync(c2Path, JSON.stringify(ext), 'utf8');
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(c2Path, future, future);
+    assert.equal(chats.get(c2.id).title, 'Externally edited chat');
 
     chats.removeMany([c1.id, c2.id]);
     assert.equal(chats.list().length, 0);
@@ -187,6 +231,8 @@ describe('llama launch environment & args', () => {
     assert.equal(miniArgs.includes('--spec-type'), false);
     assert.equal(miniArgs.includes('-dev'), false);
     assert.equal(miniArgs.includes('--jinja'), true);
+    assert.equal(miniArgs[miniArgs.indexOf('--checkpoint-min-step') + 1], '512');
+    assert.equal(miniArgs.includes('--cache-reuse'), false);
     assert.equal(miniArgs[miniArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(0));
 
     // Explicit inkling_moe_ot is honored verbatim without forcing --moe-cache-mib
@@ -211,6 +257,19 @@ describe('llama launch environment & args', () => {
     assert.equal(smallArgs[smallArgs.indexOf('-fit') + 1], 'on');
     assert.equal(smallArgs[smallArgs.indexOf('-fitc') + 1], '8192');
     assert.equal(smallArgs[smallArgs.indexOf('-fa') + 1], 'on');
+    assert.equal(smallArgs[smallArgs.indexOf('--checkpoint-min-step') + 1], '512');
+    assert.equal(smallArgs[smallArgs.indexOf('--cache-reuse') + 1], '256');
+
+    // Multimodal models skip --cache-reuse; explicit user overrides are honored
+    const mmArgs = llama.buildArgs(
+      { ...DEFAULTS, extra_args: ['--jinja', '--checkpoint-min-step', '1024'] },
+      '/models/Qwen3-VL.gguf',
+      '/models/mmproj-Qwen3-VL.gguf',
+      { isInkling: false, isInkling2Mini: false, architecture: 'qwen3vl' }
+    );
+    assert.equal(mmArgs.includes('--cache-reuse'), false);
+    assert.equal(mmArgs[mmArgs.indexOf('--checkpoint-min-step') + 1], '1024');
+    assert.equal(mmArgs.filter((a) => a === '--checkpoint-min-step').length, 1);
   });
 
   it('plans WDDM-safe dynamic GPU MoE cache on 8 GiB GTX 1070 Ti and static 9-core + cache on 16 GiB GPU', () => {
@@ -293,6 +352,8 @@ describe('llama launch environment & args', () => {
       assert.ok(meta.inklingLayout.coreMoeLayerMib > 20);
       assert.ok(meta.inklingLayout.nonMoeGpuMib > 2);
       assert.ok(meta.inklingLayout.cpuBaseMib > 2);
+      assert.equal(meta.hasEmbeddedMtp, false);
+      assert.equal(ggufMeta.hasEmbeddedMtp(f), false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
