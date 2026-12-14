@@ -723,13 +723,12 @@ function isPascalOrOlderGpu(vramInfo) {
 const INKLING2_MINI_A21_GPU_CORES = 4;
 
 /**
- * Inkling 2 Mini launch profile — A21 baseline (`--op-offload`, `-ub 2048`, `core4`, `ngram-mod`)
- * augmented with GP104 idle-silicon harvesting:
- * - `--moe-cache-mib -1 --moe-cache-cpu-share 0.80` (borrow-only: 0 MiB extra VRAM, repurposes idle
- *   `-ub 2048` + ping-pong prefill compute scratch for the remaining 3x looped core layers during decode;
- *   `selectModel` auto-falls back to `--moe-cache-mib 256` on older binaries without `-1` support).
- * - Upgrades KV to `q8_0` when >= 5800 MiB free VRAM (<= 16K ctx) and adds a 5th static core layer
- *   (`blk.10`) when >= 6200 MiB free VRAM.
+ * Inkling 2 Mini launch profile — combines A28 prefill (195.5 t/s with GGML_SCHED_HOST_PREFETCH
+ * off by default) and A30 decode (Q8_0 KV + multi-group tiered MoE borrow + c72 + Copy Engine #2 D2H):
+ * - >= 6200 MiB free (<= 16K ctx): core5 + Q8_0 KV + borrow-only (-1) + c72 (~5580 MiB ded).
+ * - >= 5600 MiB free (<= 16K ctx): core4 + Q8_0 KV + 512 MiB persistent cache + borrowed scratch + c72 (~5540 MiB ded).
+ * - Tight desktop (< 5600 MiB free or > 16K ctx): core4 + Q4_0 KV + borrow-only (-1) + c72 (~4850 MiB ded).
+ * (`selectModel` auto-falls back from -1 to 256 MiB on older binaries without borrow-only support.)
  */
 function chooseInkling2MiniGpuPlan({
   freeVramMib = null,
@@ -740,16 +739,19 @@ function chooseInkling2MiniGpuPlan({
   const coreLayerMib = layout?.coreMoeLayerMib > 0 ? layout.coreMoeLayerMib : 547;
   const free = freeVramMib != null && Number.isFinite(freeVramMib) ? Number(freeVramMib) : null;
   const ctxNum = Number(ctx) || 8192;
-  const gpuCoreCount = free != null && free >= 6200 && ctxNum <= 16384 ? 5 : INKLING2_MINI_A21_GPU_CORES;
-  const kvType = free != null && free >= 5800 && ctxNum <= 16384 ? 'q8_0' : 'q4_0';
+  const canUpgrade = free != null && ctxNum <= 16384;
+  const gpuCoreCount = canUpgrade && free >= 6200 ? 5 : INKLING2_MINI_A21_GPU_CORES;
+  const kvType = canUpgrade && free >= 5600 ? 'q8_0' : 'q4_0';
   const ubatch = 2048;
   const batch = 2048;
-  const moeCacheMib = -1; // 0 MiB dedicated VRAM; borrows idle -ub 2048 prefill compute scratch across all host groups
+  // Reinvest the ~495 MiB freed by disabling WDDM host prefetch into a persistent 512 MiB dedicated
+  // cache + borrowed scratch on 5.6-6.2 GiB desktops; use 0-MiB borrow-only on core5 or tight desktops.
+  const moeCacheMib = (canUpgrade && free >= 5600 && gpuCoreCount === INKLING2_MINI_A21_GPU_CORES) ? 512 : -1;
   const moeCacheCpuShare = 0.72; // DDR4 (~30 GB/s) vs PCIe Gen3 x16 H2D (~12.5 GB/s) co-execution equilibrium
   const ctxScale = Math.max(0.25, ctxNum / 8192);
-  const kvMib = Math.round((kvType === 'q8_0' ? 300 : 160) * ctxScale);
-  // Measured #33256 + async Copy Engine ping-pong compute + CUDA runtime overhead (~1410 MiB on GP104).
-  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + 1410);
+  const kvMib = Math.round((kvType === 'q8_0' ? 344 : 160) * ctxScale);
+  // Measured A28 (#33256, GGML_SCHED_HOST_PREFETCH=0) compute + CUDA runtime overhead (~1180 MiB on GP104).
+  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + 1180);
   return {
     profile: 'a21',
     gpuCoreCount,
@@ -1376,9 +1378,9 @@ async function selectModel(settings, modelPath, mmprojPath) {
         dsparkPath: null,
         moeOtOverride: moeOtForAttempt,
       });
-      const estComputeMib = opOffload ? (ubatch >= 2048 ? 1410 : ubatch >= 1024 ? 950 : 550) : 420;
+      const estComputeMib = opOffload ? (ubatch >= 2048 ? 1180 : ubatch >= 1024 ? 850 : 500) : 420;
       const estCudaMib = inklingInfo.isInkling2Mini && gpuPlan
-        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + Math.max(0, moeCacheMib) + Math.round((kvType === 'f16' ? 620 : kvType === 'q8_0' ? 300 : 160) * Math.max(0.25, ctx / 8192)) + estComputeMib)
+        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + Math.max(0, moeCacheMib) + Math.round((kvType === 'f16' ? 620 : kvType === 'q8_0' ? 344 : 160) * Math.max(0.25, ctx / 8192)) + estComputeMib)
         : 0;
       const runtime = createRuntimeState(
         preLaunchVram,

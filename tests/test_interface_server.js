@@ -288,7 +288,7 @@ describe('llama launch environment & args', () => {
 
   it('plans A21 + borrow-only MoE cache and upgrades KV/core5 when free VRAM headroom allows', () => {
     const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 12 };
-    // Tight 8 GiB desktop (5202 MiB free): core4 + q4_0 KV + borrow-only (-1, c80)
+    // Tight 8 GiB desktop (5202 MiB free): core4 + q4_0 KV + borrow-only (-1, c72)
     const tightPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 5202, ctx: 8192, layout });
     assert.equal(tightPlan.profile, 'a21');
     assert.equal(tightPlan.gpuCoreCount, 4);
@@ -299,18 +299,20 @@ describe('llama launch environment & args', () => {
     assert.equal(tightPlan.moeCacheCpuShare, 0.72);
     assert.equal(tightPlan.opOffload, true);
     assert.equal(tightPlan.moeOt, llama.buildInkling2MiniMoeOt(4));
-    assert.ok(tightPlan.estCudaMib <= 5100, `expected realistic estCudaMib <= 5100, got ${tightPlan.estCudaMib}`);
+    assert.ok(tightPlan.estCudaMib <= 4900, `expected realistic A28 estCudaMib <= 4900, got ${tightPlan.estCudaMib}`);
 
-    // 6007 MiB free desktop: upgrades KV to q8_0 while keeping core4 + borrow-only
+    // 6007 MiB free desktop: A28+A30 sweet spot (core4 + q8_0 KV + 512 MiB persistent cache + borrowed scratch + c72)
     const midPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6007, ctx: 8192, layout });
     assert.equal(midPlan.gpuCoreCount, 4);
     assert.equal(midPlan.kvType, 'q8_0');
-    assert.equal(midPlan.moeCacheMib, -1);
+    assert.equal(midPlan.moeCacheMib, 512);
+    assert.equal(midPlan.moeCacheCpuShare, 0.72);
 
-    // >= 6200 MiB free: upgrades to 5 static core GPU layers + q8_0 KV + borrow-only
+    // >= 6200 MiB free: upgrades to 5 static core GPU layers + q8_0 KV + borrow-only (-1)
     const roomyPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6400, ctx: 8192, layout });
     assert.equal(roomyPlan.gpuCoreCount, 5);
     assert.equal(roomyPlan.kvType, 'q8_0');
+    assert.equal(roomyPlan.moeCacheMib, -1);
     assert.equal(roomyPlan.moeOt, llama.buildInkling2MiniMoeOt(5));
 
     // Large context stays conservative on core4 + q4_0 KV

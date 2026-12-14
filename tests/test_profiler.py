@@ -170,3 +170,10 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert a29_args[a29_args.index("--moe-cache-cpu-share") + 1] == "0.72"
     a30_args = cases["A30_op_offload_ub2048_core4_q8kv_borrow_only_c72"]["args"]
     assert a30_args[a30_args.index("-ctk") + 1] == "q8_0"
+    a31_args = cases["A31_best_a28_a30_core4_q8kv_cache512_c72"]["args"]
+    assert a31_args[a31_args.index("--moe-cache-mib") + 1] == "512"
+    assert a31_args[a31_args.index("--moe-cache-cpu-share") + 1] == "0.72"
+    a32_args = cases["A32_best_a28_a30_core5_q8kv_borrow_c72"]["args"]
+    assert a32_args[a32_args.index("-ot") + 1] == MOD.CORE5_INKLING_MINI_OT
+    assert a32_args[a32_args.index("--moe-cache-mib") + 1] == "-1"
+    assert "A33_best_a28_a30_core5_q8kv_cache256_c72" in cases
