@@ -14,9 +14,13 @@ Also need: ripgrep (rg) on PATH. Web search/fetch use keyless hosted Exa MCP
            (https://mcp.exa.ai/mcp). EXA_API_KEY is optional (higher limits only).
 """
 import ast
+import asyncio
 import difflib
 import fnmatch
+from functools import wraps
 import ipaddress
+import io
+from itertools import islice
 import json
 import re
 import os
@@ -86,6 +90,19 @@ READ_ONLY_WEB = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempo
 EDITS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 SHELL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+
+
+def _read_tool(annotations: ToolAnnotations):
+    """FastMCP runs synchronous handlers on its event loop. Keep direct Python calls synchronous."""
+    def register(fn):
+        @wraps(fn)
+        async def run(**kwargs):
+            return await asyncio.to_thread(fn, **kwargs)
+
+        mcp.tool(annotations=annotations)(run)
+        return fn
+
+    return register
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -363,7 +380,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
     return re.compile("".join(out))
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_read_tool(READ_ONLY)
 def glob(pattern: str, type: str = "both") -> str:
     """Find workspace files/dirs by glob (e.g. '**/*.py', 'mcp/*'). type: both|file|dir. Dirs end with '/'."""
     if type not in ("both", "file", "dir"):
@@ -445,7 +462,7 @@ def _human_size(n: int) -> str:
     return f"{n:.1f} TB"
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_read_tool(READ_ONLY)
 def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str = "",
              recursive: bool = False) -> str:
     """List any host folder read-only (accepts '~', '%USERPROFILE%\\Downloads', absolute paths). sort: name|size|mtime (size=largest first). pattern: glob filter."""
@@ -542,7 +559,7 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
     return "\n".join(lines)
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_read_tool(READ_ONLY)
 def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str = "",
          ignore_case: bool = False, context: int = 0) -> str:
     """Regex search inside workspace files via ripgrep. mode: content|files|count. Prefer a subfolder path or glob_filter (e.g. '*.py')."""
@@ -594,17 +611,46 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     # File cap, not a mid-word character cut. Small models do not open the spilled artifact.
     return cap_grep_output(out)
 
-@mcp.tool(annotations=READ_ONLY)
+# One immutable snapshot shared by paging calls. Compare actual bytes, not timestamps:
+# concurrent reads and same-size replacements must never return a stale line count.
+_last_page_source: tuple[bytes, int] | None = None
+
+
+def _file_page(p: Path, size: int, start: int, stop: int) -> tuple[list[str], int]:
+    global _last_page_source
+    if size >= 65536 and stop <= 4096:
+        data = p.read_bytes()
+        cached = _last_page_source
+        if cached and data == cached[0]:
+            total = cached[1]
+        elif data and data.isascii() and not any(sep in data for sep in b"\r\v\f\x1c\x1d\x1e"):
+            total = data.count(b"\n") + (not data.endswith(b"\n"))
+            if len(data) <= 4 * 1024 * 1024:
+                _last_page_source = (data, total)
+        else:
+            # Release the raw buffer before allocating every Unicode line.
+            text = data.decode("utf-8", errors="replace")
+            del data
+            lines = text.splitlines()
+            return lines[start:stop], len(lines)
+        rows = islice(io.BytesIO(data), start, stop)
+        return [row[:500].removesuffix(b"\n").decode("ascii") for row in rows], total
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    return lines[start:stop], len(lines)
+
+
+@_read_tool(READ_ONLY)
 def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
     """Read a text file with line numbers (1-based offset, default 200 lines). Read before editing."""
     p = _existing_file(path)
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    total, start = len(lines), max(offset, 1) - 1
-    _mark_read(p)
+    stat = p.stat()
+    start = max(offset, 1) - 1
+    lines, total = _file_page(p, stat.st_size, start, start + max(limit, 1))
+    _READ_STATE[str(p)] = stat.st_mtime_ns
     if start >= total:
         return f"[{_rel(p)} has {total} lines; offset {offset} is past the end]"
     shown, size = [], 0
-    for i, line in enumerate(lines[start:start + max(limit, 1)], start + 1):
+    for i, line in enumerate(lines, start + 1):
         row = f"{i}\t{line[:500]}"
         if shown and size + len(row) > READ_CHARS:
             break  # keep the result inside the context budget; the model pages with offset
@@ -921,7 +967,7 @@ def _exa_parse_hits(text: str, limit: int = 8) -> list[dict]:
     return hits
 
 
-@mcp.tool(annotations=READ_ONLY_WEB)
+@_read_tool(READ_ONLY_WEB)
 def web_search(query: str, num_results: int = 5, objective: str = "") -> str:
     """Search the live web via Exa for current public facts (releases, news, prices, weather, people). num_results: 1-10."""
     q = (query or "").strip()
@@ -945,7 +991,7 @@ def web_search(query: str, num_results: int = 5, objective: str = "") -> str:
     )
 
 
-@mcp.tool(annotations=READ_ONLY_WEB)
+@_read_tool(READ_ONLY_WEB)
 def web_fetch(url: str, max_chars: int = 6000) -> str:
     """Fetch clean text for a public http(s) URL via Exa when search snippets are thin."""
     u = (url or "").strip()
@@ -1009,7 +1055,7 @@ def _run_ro_ps(script: str, timeout: int = 25) -> str:
     return out.strip() or "(no output)"
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_read_tool(READ_ONLY)
 def system_info(aspect: str = "overview") -> str:
     """Read-only redacted Windows host snapshot. aspect: overview|network|cpu|memory|storage|processes."""
     asp = (aspect or "overview").strip().lower()

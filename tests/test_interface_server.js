@@ -135,6 +135,25 @@ describe('chats persistence & search', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('counts only eligible recents toward the limit and keeps all pins', () => {
+    const pinned = chats.create('Pinned');
+    chats.setPinned(pinned.id, true);
+    for (const [id, updatedAt] of [['old', 1], ['recent', 2]]) {
+      chats.save({ id, title: id, updatedAt, messages: [{ content: id }] });
+    }
+    chats.create('Empty');
+    const opts = { limit: 1, includeEmpty: false };
+    const all = chats.list({ includeEmpty: false });
+    assert.equal(all.length, 3);
+    const page = chats.list(opts);
+    assert.equal(page[0].id, pinned.id);
+    assert.deepEqual(page, all.slice(0, 2));
+    page.pop();
+    assert.deepEqual(chats.list(opts), all.slice(0, 2));
+    chats.remove(all[1].id);
+    assert.deepEqual(chats.list(opts).map(c => c.id), [pinned.id, all[2].id]);
+  });
+
   it('shortens long automatic chat titles with a single ellipsis', () => {
     const chat = chats.create('New chat');
     const saved = chats.upsertMessage(chat.id, { id: 'm1', role: 'user', content: 'a'.repeat(49) });

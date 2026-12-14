@@ -1005,11 +1005,8 @@ class FindingsLedger:
         return None
 
     def record(self, name: str, args: dict, text: str, is_err: bool = False, ran: bool = True) -> str:
-        if name in ("web_search", "web_fetch") and ran:
-            self.web_used = getattr(self, "web_used", 0) + 1
-            self.count_web(name, args)
-            if name == "web_search" and not is_err:
-                self.note_cited(text)
+        if name == "web_search" and ran and not is_err:
+            self.note_cited(text)
         digest = A.digest_result(name, args, text, is_err)
         self.lines.append(digest)
         del self.lines[:-A.LEDGER_MAX]
@@ -1348,8 +1345,6 @@ class LiveSession:
         self.last_activity = time.monotonic()
         self._last_hb = 0.0
         self._stalled = False
-        self._tool_timed_out = False
-        self._tool_started = 0.0
         self._stalls = 0
         self.log_path: Path | None = None
         try:
@@ -1364,7 +1359,6 @@ class LiveSession:
         self.state = "idle"                   # idle | thinking | tool
         self.worker: asyncio.Task | None = None
         self.gen_task: asyncio.Task | None = None
-        self.tool_task: asyncio.Task | None = None
         self._active_tool_tasks: set[asyncio.Task] = set()
         self._call_digests: dict[str, str] = {}
         self._http: httpx.AsyncClient | None = None
@@ -1383,7 +1377,6 @@ class LiveSession:
         self._preload_text = ""   # always empty now; kept so the checklist context code is unchanged
         self._burst_user_seen = False
         self._compaction_fallbacks = 0
-        self._last_digest = ""
         self._manifest = workspace_manifest(getattr(ws, "root", None))
         self._agents_md = self._load_agents_md()
         self.warmup_task: asyncio.Task | None = None
@@ -1414,7 +1407,6 @@ class LiveSession:
         self.pending.clear()
         self._recent_calls.clear()
         self.ledger.reset()
-        self._last_digest = ""
         self._post_compact_est = 0
         self._new_burst_state()
 
@@ -1496,7 +1488,6 @@ class LiveSession:
             self.ledger.reset()
             self.ledger.lines = list(saved["ledger_lines"])
             self.ledger.searches = list(saved["ledger_searches"])
-            self._last_digest = ""
             self._post_compact_est = int(saved.get("post_compact_est") or 0)
             self._new_burst_state()
             return "restored"
@@ -1712,7 +1703,7 @@ class LiveSession:
             return False
 
     async def _watchdog(self) -> None:
-        """Heartbeats while busy; cancels a generation only after real silence, and a tool only after tool_limit."""
+        """Heartbeats while busy; cancel a generation only after real silence."""
         try:
             while True:
                 await asyncio.sleep(1.0)
@@ -1733,11 +1724,6 @@ class LiveSession:
                     self._stalled = True
                     self.emit({"type": "stalled", "idle_s": round(idle, 1), "what": "model"})
                     self.gen_task.cancel()
-                elif (self.state == "tool" and self._tool_started and now - self._tool_started > self.tool_limit
-                      and self.tool_task and not self.tool_task.done()):
-                    self._tool_timed_out = True
-                    self.emit({"type": "stalled", "idle_s": round(now - self._tool_started, 1), "what": "tool"})
-                    self.tool_task.cancel()
         except asyncio.CancelledError:
             return
 
@@ -2128,7 +2114,7 @@ class LiveSession:
             return False
         self._stop = True
         self.pending.clear()
-        for t in (self.gen_task, self.tool_task, *list(self._active_tool_tasks)):
+        for t in (self.gen_task, *self._active_tool_tasks):
             if t is not None and not t.done():
                 t.cancel()
         self._wake.set()
@@ -2562,7 +2548,7 @@ class LiveSession:
         if (held := self._tool_withheld(name)):
             self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "pending",
                        "risky": not bool(getattr(tool, "read_only", False))})
-            self._last_digest = self.ledger.record(name, args, held, True, ran=False)
+            self._call_digests[call_id] = self.ledger.record(name, args, held, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": held, "status": "error", "ms": 0})
             return held, True
         exec_name, exec_args, note = self._redirect_explore(name, args)
@@ -2611,7 +2597,7 @@ class LiveSession:
                        "Use read_file, grep, edit_file, write_file or run_command inside the project, or reply to the user.")
             msg += self._refusal_note(name)
             self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "pending", "risky": risky})
-            self._last_digest = self.ledger.record(name, args, msg, True, ran=False)
+            self._call_digests[call_id] = self.ledger.record(name, args, msg, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
             return msg, True
         if name in ("edit_file", "write_file"):
@@ -2651,12 +2637,12 @@ class LiveSession:
             msg = ("Blocked: you already made this exact call twice and got the same result. "
                    "Change approach, or answer with what you have and say what is unknown.")
             msg += self._refusal_note(name)
-            self._last_digest = self.ledger.record(name, args, msg, True, ran=False)
+            self._call_digests[call_id] = self.ledger.record(name, args, msg, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
             return msg, True
         if (hold := self.ledger.gate(name, args)):
             hold += self._refusal_note(name)
-            self._last_digest = self.ledger.record(name, args, hold, True, ran=False)
+            self._call_digests[call_id] = self.ledger.record(name, args, hold, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": hold, "status": "error", "ms": 0})
             return hold, True
         self._recent_calls.append(sig)
@@ -2671,37 +2657,33 @@ class LiveSession:
         else:
             ok, why = await asyncio.to_thread(self.perms.check, tool, args)
         if not ok:
-            dig = self.ledger.record(name, args, why, True, ran=False)
-            self._last_digest = dig
-            self._call_digests[call_id] = dig
+            self._call_digests[call_id] = self.ledger.record(name, args, why, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": why, "status": "denied", "ms": 0})
             return why, False
         self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "running", "risky": risky})
         if risky:
             self.running_tool_effectful = True
-        if not self._tool_started:
-            self._tool_started = time.monotonic()
-        self._tool_timed_out = False
+        # Reserve before yielding so concurrent calls cannot spend the same quota.
+        if name in ("web_search", "web_fetch"):
+            self.ledger.web_used += 1
+            self.ledger.count_web(name, args)
         task = asyncio.ensure_future(tool.run(args))
-        self.tool_task = task
         self._active_tool_tasks.add(task)
         try:
-            text, is_err = await task
+            text, is_err = await asyncio.wait_for(task, timeout=self.tool_limit)
+        except asyncio.TimeoutError:
+            self.emit({"type": "stalled", "idle_s": self.tool_limit, "what": "tool", "id": call_id})
+            text, is_err = f"This tool ran longer than {self.tool_limit:g}s and was abandoned. Try a narrower or faster command.", True
         except asyncio.CancelledError:
             if self._stop:  # explicit interrupt: abandon the tool
                 text, is_err = "Interrupted by the user before this finished.", True
-            elif self._tool_timed_out:
-                text, is_err = f"This tool ran longer than {int(self.tool_limit)}s and was abandoned. Try a narrower or faster command.", True
             else:
                 raise
         except Exception as e:
             text, is_err = f"Tool crashed: {e}", True
         finally:
             self._active_tool_tasks.discard(task)
-            if self.tool_task is task:
-                self.tool_task = None
             if not self._active_tool_tasks:
-                self._tool_started = 0.0
                 self.running_tool_effectful = False
         text = self._shape(name, args, text)
         if name == "run_command":
@@ -2724,9 +2706,7 @@ class LiveSession:
                 )
             else:
                 text = text[: self.cfg.inline_limit] + f"\n[truncated; full output saved at {handle}]"
-        dig = self.ledger.record(name, args, text, is_err)
-        self._last_digest = dig
-        self._call_digests[call_id] = dig
+        self._call_digests[call_id] = self.ledger.record(name, args, text, is_err)
         root = getattr(self.ws, "root", None)
         request = self._last_user_text()
         if name == "read_file" and not is_err:
@@ -2906,7 +2886,7 @@ class LiveSession:
                     if call_obj["id"] in bad_calls:
                         return False
                     nm = call_obj["function"]["name"]
-                    if nm in ("grep", "glob", "list_dir", "run_command"):
+                    if nm not in A.PARALLEL_READS or nm in SEARCH_TOOLS:
                         return False
                     t_obj = self.toolbox.tools.get(nm)
                     return t_obj is not None and bool(getattr(t_obj, "read_only", False))
@@ -2940,7 +2920,7 @@ class LiveSession:
                             _pth = _a.get("path") if isinstance(_a, dict) else None
                         except (json.JSONDecodeError, TypeError):
                             _pth = None
-                    dig = self._call_digests.pop(call_obj["id"], self._last_digest)
+                    dig = self._call_digests.pop(call_obj["id"], text[:160])
                     self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
                                         "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
 
@@ -2951,7 +2931,7 @@ class LiveSession:
                     # Run contiguous batches of independent read-only calls concurrently.
                     if _can_parallel_ro(calls[idx_c]):
                         j = idx_c + 1
-                        while j < len(calls) and _can_parallel_ro(calls[j]):
+                        while j < min(len(calls), idx_c + A.MAX_PARALLEL_READS) and _can_parallel_ro(calls[j]):
                             j += 1
                         if j - idx_c >= 2:
                             batch = calls[idx_c:j]

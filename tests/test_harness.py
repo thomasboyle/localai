@@ -217,6 +217,147 @@ def test_mcp_tools_characterization(ws_env):
     assert "WARNING" in m._unix_flag_warning("mkdir -p foo/bar")
 
 
+def test_file_paging_preserves_line_boundaries_and_freshness(ws_env):
+    m = _load_mod("paging_mcp", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    path = ws_env / "page.txt"
+    path.write_bytes(b"first\r\n\rsecond\x0bthird\n" + b"x\n" * 50000 + b"last")
+    assert m.read_file("page.txt", 2, 3) == (
+        "2\t\n3\tsecond\n4\tthird\n[lines 2-4 of 50005. Use offset=5 to continue.]"
+    )
+    assert m.read_file("page.txt", 50005) == "50005\tlast\n[lines 50005-50005 of 50005.]"
+    path.write_bytes(b"x\n" * 50000 + b"end\n")
+    assert m.read_file("page.txt", 2, 1) == "2\tx\n[lines 2-2 of 50001. Use offset=3 to continue.]"
+    assert m.read_file("page.txt", 50000) == "50000\tx\n50001\tend\n[lines 50000-50001 of 50001.]"
+    assert m.read_file("page.txt", 50002) == "[page.txt has 50001 lines; offset 50002 is past the end]"
+    stamp = path.stat().st_mtime_ns
+    path.write_bytes(b"y" * 100003 + b"\n")
+    os.utime(path, ns=(stamp, stamp))
+    assert m.read_file("page.txt") == "1\t" + "y" * 500 + "\n[lines 1-1 of 1.]"
+    assert m.read_file("page.txt", 2) == "[page.txt has 1 lines; offset 2 is past the end]"
+    path.write_text("new\u2028page\n", encoding="utf-8")
+    assert m.read_file("page.txt") == "1\tnew\n2\tpage\n[lines 1-2 of 2.]"
+
+
+def test_registered_mcp_reads_overlap(ws_env, monkeypatch):
+    m = _load_mod("threaded_mcp", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    barrier = threading.Barrier(2, timeout=2)
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path.parent == ws_env / "app":
+            barrier.wait()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+
+    async def run():
+        async def call(path):
+            if hasattr(m.mcp, "call_tool"):
+                return await m.mcp.call_tool("read_file", {"path": path})
+            return await m.mcp._tools["read_file"](path=path)
+
+        results = await asyncio.gather(call("app/main.py"), call("app/util.py"))
+        assert "greet" in str(results[0])
+        assert "VALUE" in str(results[1])
+
+    asyncio.run(run())
+
+
+def test_cli_parallel_reads_preserve_order_and_edit_barriers(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+
+    async def run():
+        cfg = a.Config(workdir=ws_env, light_context=True)
+        tb = a.ToolBox()
+        agent = a.Agent(cfg, a.Workspace(ws_env), None, tb, a.Permissions("yolo"), out=lambda _: None)
+        trace = []
+        ready = asyncio.Event()
+
+        async def read(args):
+            path = args["path"]
+            if path == "first":
+                await asyncio.wait_for(ready.wait(), timeout=2)
+            elif path == "second":
+                ready.set()
+            trace.append(path)
+            return path, False
+
+        async def edit(args):
+            trace.append("edit")
+            await asyncio.sleep(0)
+            trace.append("edited")
+            return "done", False
+
+        schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+        tb.add(a.Tool("read_file", "", schema, read, read_only=True))
+        tb.add(a.Tool("edit_file", "", schema, edit))
+        calls = [{"id": path, "function": {"name": "edit_file" if path == "edit" else "read_file",
+                                         "arguments": json.dumps({"path": path})}}
+                 for path in ("first", "second", "edit", "last")]
+        events = []
+        await agent._execute_calls(calls, set(tb.tools), a.LoopGuard(), a.TurnState(), False, events)
+        assert trace == ["second", "first", "edit", "edited", "last"]
+        assert [e["tool_call_id"] for e in events] == ["first", "second", "edit", "last"]
+        assert [e["content"] for e in events] == ["first", "second", "done", "last"]
+
+    asyncio.run(run())
+
+
+def test_live_parallel_fetches_reserve_remaining_quota(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    async def run():
+        fetched = []
+
+        async def fetch(args):
+            fetched.append(args["url"])
+            await asyncio.sleep(0)
+            return "page", False
+
+        tb = a.ToolBox()
+        tb.add(a.Tool("web_fetch", "", {"type": "object"}, fetch, read_only=True))
+        session = live.LiveSession(a.Config(workdir=ws_env), a.Workspace(ws_env), tb,
+                                   a.Permissions("ask"), on_event=lambda _: None)
+        session.ledger.located = True
+        session.ledger.web_fetches = session.ledger.WEB_FETCHES - 1
+        results = await asyncio.gather(*(
+            session._run_tool("web_fetch", json.dumps({"url": f"https://example.org/{i}"}), str(i))
+            for i in range(2)
+        ))
+        assert fetched == ["https://example.org/0"]
+        assert not results[0][1] and "limit" in results[1][0]
+
+    asyncio.run(run())
+
+
+def test_live_timeout_is_per_read(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    async def run():
+        async def read(args):
+            if args["path"] == "slow":
+                await asyncio.Event().wait()
+            return "ok", False
+
+        tb = a.ToolBox()
+        tb.add(a.Tool("read_file", "", {"type": "object"}, read, read_only=True))
+        events = []
+        session = live.LiveSession(a.Config(workdir=ws_env), a.Workspace(ws_env), tb,
+                                   a.Permissions("ask"), on_event=events.append, tool_limit=0.05)
+        slow, fast = await asyncio.wait_for(asyncio.gather(
+            session._run_tool("read_file", '{"path":"slow"}', "1"),
+            session._run_tool("read_file", '{"path":"fast"}', "2"),
+        ), timeout=2)
+        assert slow[1] and "abandoned" in slow[0]
+        assert not fast[1] and "ok" in fast[0]
+        assert [e["id"] for e in events if e["type"] == "stalled"] == ["1"]
+        assert not session._active_tool_tasks
+
+    asyncio.run(run())
+
+
 def test_agent_helpers_characterization(ws_env):
     a = _load_mod("agent", MCP_DIR / "agent.py")
 

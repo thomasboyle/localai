@@ -7,6 +7,8 @@ Design is grounded in published guidance:
               Gemini function-calling docs
 
 What the harness does (and why):
+  * Independent read-only tools overlap in groups of up to four. Results stay in request order;
+    commands, edits, memory operations and delegation are barriers between groups.
   * Context is a COMPILED VIEW of a durable event log (Google): every call rebuilds the prompt from
     stored events through deterministic processors; the log itself is never mutated by trimming.
   * Tool-result clearing + compaction (Anthropic): old raw results are cleared first; at ~75% of the
@@ -51,6 +53,7 @@ import sys
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -76,6 +79,8 @@ EDIT_TOOLS = {"edit_file", "write_file"}
 # Tools that CHANGE something outside the conversation. A turn that claims work was done must
 # have at least one of these in its transcript, or the claim is narration.
 EFFECTFUL_TOOLS = {"write_file", "edit_file", "run_command"}
+MAX_PARALLEL_READS = 4
+PARALLEL_READS = frozenset({"read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "system_info"})
 SUBAGENT_TOOLS = ("glob", "grep", "read_file")
 # Read-only commands that never need approval. Anything with shell metacharacters is excluded.
 SAFE_CMD_PREFIXES = ("git status", "git diff", "git log", "git branch", "git show", "ls", "dir", "pwd", "echo", "python --version")
@@ -967,7 +972,17 @@ def build_session_context(ws: Workspace, light: bool = False, mem_chars: int = 2
         if agents.is_file():
             parts.append("Project instructions (AGENTS.md):\n" + agents.read_text(encoding="utf-8", errors="replace")[:2500])
         return "<session_context>\n" + "\n\n".join(parts) + "\n</session_context>"
-    files = ws.git("ls-files") if ws.git("rev-parse", "--is-inside-work-tree") == "true" else None
+    files = None
+    git_context = ""
+    if ws.git("rev-parse", "--is-inside-work-tree") == "true":
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            tracked = pool.submit(ws.git, "ls-files")
+            changes = pool.submit(ws.git, "status", "--short")
+            commits = pool.submit(ws.git, "log", "--oneline", "-5")
+            files = tracked.result()
+            status = changes.result() or "clean"
+            log = commits.result() or "(no commits)"
+        git_context = f"Git status:\n{status[:600]}\nRecent commits:\n{log}"
     if files is None:
         found = []
         for dirpath, dirs, names in os.walk(ws.root):
@@ -981,10 +996,8 @@ def build_session_context(ws: Workspace, light: bool = False, mem_chars: int = 2
     flist = [f for f in files.splitlines() if f]
     shown = "\n".join(flist[:60]) + (f"\n... and {len(flist) - 60} more (use glob)" if len(flist) > 60 else "")
     parts.append(f"Files ({len(flist)}):\n{shown or '(empty workspace)'}")
-    if ws.git("rev-parse", "--is-inside-work-tree") == "true":
-        status = ws.git("status", "--short") or "clean"
-        log = ws.git("log", "--oneline", "-5") or "(no commits)"
-        parts.append(f"Git status:\n{status[:600]}\nRecent commits:\n{log}")
+    if git_context:
+        parts.append(git_context)
     agents = ws.root / "AGENTS.md"
     if agents.is_file():
         parts.append("Project instructions (AGENTS.md):\n" + agents.read_text(encoding="utf-8", errors="replace")[:2500])
@@ -2324,7 +2337,10 @@ class Agent:
                        "status": ("error" if hard else "ok"), "ms": 0})
             return blocked, not hard
         t0 = time.time()
-        ok, why = await asyncio.to_thread(self.perms.check, tool, args)
+        if tool.read_only:
+            ok, why = self.perms.check(tool, args)
+        else:
+            ok, why = await asyncio.to_thread(self.perms.check, tool, args)
         if not ok:
             meta["digest"] = digest_result(name, args, why, True)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": why, "status": "denied", "ms": 0})
@@ -2356,6 +2372,45 @@ class Agent:
                 m = re.search(r"\[exit code (-?\d+)\]\s*$", text)
                 state.last_exit = int(m.group(1)) if m else None
         return text, not is_err
+
+    async def _execute_calls(self, calls: list[dict], allowed: set[str], guard: LoopGuard,
+                             state: TurnState, main: bool, events: list[dict]) -> None:
+        async def run(call: dict):
+            fn = call["function"]
+            meta = {"name": fn["name"], "call_id": call["id"]}
+            text, ok = await self.execute(fn["name"], fn["arguments"], allowed, guard, state, meta)
+            return text, ok, meta
+
+        i = 0
+        while i < len(calls):
+            end = i
+            while end < min(len(calls), i + MAX_PARALLEL_READS):
+                name = calls[end]["function"]["name"]
+                tool = self.toolbox.tools.get(name)
+                if name not in PARALLEL_READS or name not in allowed or not tool or not tool.read_only:
+                    break
+                # A successful file read restores search allowance outside coding modes.
+                if (name in ("grep", "glob") and self.source_mode not in guard.CODE_MODES
+                        and any(c["function"]["name"] == "read_file" for c in calls[i:end])):
+                    break
+                end += 1
+            end = max(i + 1, end)
+            batch = calls[i:end]
+            results = ([await run(batch[0])] if len(batch) == 1
+                       else await asyncio.gather(*(run(c) for c in batch)))
+            for c, (text, ok, meta) in zip(batch, results):
+                name, raw = c["function"]["name"], c["function"]["arguments"]
+                guard.record(name, ok)
+                shift = guard.note_result(name, text, ok, self.source_mode)
+                shown = self.present(name, text, meta)
+                if shift:
+                    shown += "\n" + shift
+                if guard.consecutive_errors >= 4:
+                    shown += "\n[harness] Several tool calls in a row have failed. Change evidence strategy or stop and state unknowns — do not repeat the same failing approach."
+                self.out(f"  > {name}({trim(raw, 90)}) -> {trim(shown.replace(chr(10), ' '), 90)}")
+                self.record({"role": "tool", "tool_call_id": c["id"], "content": shown, "_meta": meta}, main, events)
+                close_recall_if_spent(allowed, guard)
+            i = end
 
     def completion_gate(self, state: TurnState) -> str | None:
         issues = []
@@ -2615,20 +2670,7 @@ class Agent:
                         "The steps above are text only — ask again to retry, or narrow the request."
                     )
                 return content
-            for c in calls:
-                name, raw = c["function"]["name"], c["function"]["arguments"]
-                meta: dict[str, Any] = {"name": name, "call_id": c["id"]}
-                text, ok = await self.execute(name, raw, allowed, guard, state, meta)
-                guard.record(name, ok)
-                shift = guard.note_result(name, text, ok, self.source_mode)
-                shown = self.present(name, text, meta)
-                if shift:
-                    shown += "\n" + shift
-                if guard.consecutive_errors >= 4:
-                    shown += "\n[harness] Several tool calls in a row have failed. Change evidence strategy or stop and state unknowns — do not repeat the same failing approach."
-                self.out(f"  > {name}({trim(raw, 90)}) -> {trim(shown.replace(chr(10), ' '), 90)}")
-                self.record({"role": "tool", "tool_call_id": c["id"], "content": shown, "_meta": meta}, main, events)
-                close_recall_if_spent(allowed, guard)
+            await self._execute_calls(calls, allowed, guard, state, main, events)
             if unproductive(guard, self.source_mode, main):
                 if main and state.think_extends < MAX_THINK_EXTENDS:
                     state.think_extends += 1
@@ -2776,6 +2818,22 @@ async def repl(agent: Agent) -> None:
                 print(f"\n[error] {e}")
 
 
+async def _load_clients(session: ClientSession, url: str, simulate: bool = False) -> tuple[ToolBox, Any]:
+    toolbox = ToolBox()
+    if simulate:
+        await toolbox.load_mcp(session)
+        return toolbox, SimulatedLLM()
+    # Drain discovery before closing stdio even if client initialization fails first.
+    discovery, client = await asyncio.gather(
+        toolbox.load_mcp(session), asyncio.to_thread(_make_openai_client, url), return_exceptions=True
+    )
+    if isinstance(discovery, BaseException):
+        raise discovery
+    if isinstance(client, BaseException):
+        raise client
+    return toolbox, client
+
+
 async def amain(cfg: Config) -> None:
     ws = Workspace(cfg.workdir)
     params = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).parent / "mcp.py")],
@@ -2784,9 +2842,8 @@ async def amain(cfg: Config) -> None:
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            toolbox = ToolBox()
-            await toolbox.load_mcp(session)
-            agent = Agent(cfg, ws, _make_openai_client(cfg.url), toolbox, Permissions(cfg.mode))
+            toolbox, client = await _load_clients(session, cfg.url)
+            agent = Agent(cfg, ws, client, toolbox, Permissions(cfg.mode))
             await repl(agent)
 
 
@@ -2970,9 +3027,7 @@ async def bridge_main(simulate: bool = False) -> None:
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            toolbox = ToolBox()
-            await toolbox.load_mcp(session)
-            llm = SimulatedLLM() if simulate else _make_openai_client(cfg.url)
+            toolbox, llm = await _load_clients(session, cfg.url, simulate)
             perms = Permissions(cfg.mode, ask=ask_ui)
             perms.always |= always
             agent = Agent(

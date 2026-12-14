@@ -11,6 +11,7 @@ function chatPath(id) {
 /** In-memory metadata index — avoids readdir+parse of every chat on each list(). */
 let index = null; // Map id -> meta
 let sortedCache = null; // cached sorted array of meta values, invalidated on write/delete
+let recentPage = null;
 let indexMtimeHint = 0;
 let dirsEnsured = false;
 
@@ -114,6 +115,7 @@ function invalidate(id, metaOrNull) {
 function getSortedMetas() {
   if (!sortedCache) {
     sortedCache = sortMetas([...ensureIndex().values()]);
+    recentPage = null;
   }
   return sortedCache;
 }
@@ -124,18 +126,18 @@ function list({ limit = null, includeEmpty = true } = {}) {
     return base.slice();
   }
   const lim = limit != null && Number(limit) > 0 ? Number(limit) : Infinity;
-  const pinned = [];
-  const recents = [];
+  if (!includeEmpty && recentPage?.limit === lim) return recentPage.rows.slice();
+  const result = [];
+  let recentCount = 0;
   for (let i = 0; i < base.length; i++) {
     const c = base[i];
     if (!includeEmpty && (c.messageCount || 0) === 0 && !c.pinned) continue;
-    if (c.pinned) {
-      pinned.push(c);
-    } else if (recents.length < lim) {
-      recents.push(c);
-    }
+    result.push(c);
+    // sortMetas places every pin before the first unpinned chat.
+    if (!c.pinned && ++recentCount >= lim) break;
   }
-  return pinned.length ? pinned.concat(recents) : recents;
+  if (!includeEmpty && result.length <= 100) recentPage = { limit: lim, rows: result.slice() };
+  return result;
 }
 
 function get(id) {
