@@ -719,131 +719,39 @@ function isPascalOrOlderGpu(vramInfo) {
   return /\bGTX\s*10\d{2}\b|\bGP10\d\b|\bTITAN\s*X[p]?\b|\bP[12456]000\b/i.test(name);
 }
 
+/** Looped-core MoE layers on GPU for profiler case A21 (static 4 of 12 on GP104). */
+const INKLING2_MINI_A21_GPU_CORES = 4;
+
 /**
- * Choose a WDDM-safe GPU allocation, micro-batch size, KV cache dtype, and MoE cache size
- * for Inkling 2 Mini on rebased llama.cpp (#33256 + #33963 + #33130 + #33473 + #31234):
- * - PR #33256 shrinks CUDA0 compute buffer from ~6.7 GiB -> ~788 MiB (-ub 512), ~1600 MiB (-ub 1024),
- *   ~3150 MiB (-ub 2048), unlocking --op-offload GPU prefill (500-1000+ tok/s) on 8 GB cards.
- * - PR #33130 deduplicates the 12 looped core layers (6..17) across all 3 passes (3x effective slots).
- * - PR #33963 runs MoE cache lookup + overlapped pinned-host DMA in-graph (cpu_share=0, -lm none).
- * - PR #33473 borrows idle prefill compute scratch as extra MoE cache during decode, eliminating
- *   the trade-off between -ub 1024/2048 prefill speed and decode MoE cache capacity.
- * - PR #31234 + fattn-vec make Q4_0 KV fast on both prefill and decode while saving ~460 MiB VRAM.
+ * Fixed Inkling 2 Mini launch profile — matches scripts/profile_inference.py
+ * `A21_op_offload_ub2048_core4_q4kv` on every load (GP104 profiler winner).
  */
 function chooseInkling2MiniGpuPlan({
   freeVramMib = null,
-  totalVramMib = null,
   ctx = 8192,
   layout = null,
-  platform = process.platform,
-  hasDspark = false,
 } = {}) {
   const nonMoeGpuMib = layout?.nonMoeGpuMib > 0 ? layout.nonMoeGpuMib : 1266;
   const coreLayerMib = layout?.coreMoeLayerMib > 0 ? layout.coreMoeLayerMib : 547;
-  const maxCore = layout?.coreLayers > 0 ? Math.min(12, layout.coreLayers) : 12;
-  const dsparkMib = hasDspark ? 260 : 0;
-  const runtimeOverheadMib = 320;
-  const ctxScale = Math.max(0.25, (Number(ctx) || 8192) / 8192);
-  const kvMibFor = (kvType) => Math.round((kvType === 'f16' ? 620 : 160) * ctxScale);
-  const computeMibFor = (ubatch, opOffload) => {
-    if (!opOffload) return ubatch >= 1024 ? 640 : 420;
-    if (ubatch >= 2048) return 3150;
-    if (ubatch >= 1024) return 1600;
-    return 800;
-  };
-  const floor64 = (v) => Math.max(0, Math.floor(v / 64) * 64);
-
-  if (freeVramMib == null || !Number.isFinite(freeVramMib) || freeVramMib <= 0) {
-    const kvType = 'q4_0';
-    const ubatch = 1024;
-    const batch = 2048;
-    const opOffload = true;
-    const moeCacheMib = 1792;
-    const estCudaMib = Math.round(nonMoeGpuMib + kvMibFor(kvType) + dsparkMib + computeMibFor(ubatch, opOffload) + moeCacheMib + runtimeOverheadMib);
-    return {
-      gpuCoreCount: 0,
-      kvType,
-      ubatch,
-      batch,
-      moeCacheMib,
-      moeCacheCpuShare: 0,
-      opOffload,
-      estCudaMib,
-      budgetMib: null,
-      moeOt: buildInkling2MiniMoeOt(0),
-    };
-  }
-
-  const reserveFree = platform === 'win32' ? 850 : 512;
-  let budgetMib = Math.max(1500, freeVramMib - reserveFree);
-  if (platform === 'win32' && totalVramMib != null && Number.isFinite(totalVramMib) && totalVramMib > 0) {
-    // Keep >=1.2 GiB total VRAM outside llama-server on Windows WDDM so desktop compositing
-    // cannot reclaim CUDA0 tensors and trigger PCIe thrashing (A13 ran cleanly at 798 MiB free).
-    budgetMib = Math.min(budgetMib, Math.max(1500, totalVramMib - 1200));
-  }
-
-  const kvType = budgetMib >= 13500 ? 'f16' : 'q4_0';
-  const fixedMib = nonMoeGpuMib + kvMibFor(kvType) + dsparkMib + runtimeOverheadMib;
-  const avail = budgetMib - fixedMib;
-
-  // High-VRAM GPUs (>= 12+ GiB free): if all 12 core layers + -ub 2048 fit statically on GPU, do it.
-  if (avail >= maxCore * coreLayerMib + computeMibFor(2048, true)) {
-    const remForCache = floor64(avail - maxCore * coreLayerMib - computeMibFor(2048, true));
-    const moeCacheMib = remForCache >= 512 ? Math.min(remForCache, 9600) : 0;
-    const estCudaMib = Math.round(fixedMib + maxCore * coreLayerMib + computeMibFor(2048, true) + moeCacheMib);
-    return {
-      gpuCoreCount: maxCore,
-      kvType,
-      ubatch: 2048,
-      batch: 2048,
-      moeCacheMib,
-      moeCacheCpuShare: 0,
-      opOffload: true,
-      estCudaMib,
-      budgetMib: Math.round(budgetMib),
-      moeOt: buildInkling2MiniMoeOt(maxCore),
-    };
-  }
-
-  // Hybrid 8-12 GiB GPUs (e.g. GTX 1070 Ti 8 GB):
-  // Full GPU MoE cache (#33130 + #33963 + #33473) + --op-offload (#33256) with the largest -ub that
-  // leaves a solid dedicated cache (PR #33473 additionally borrows ~65-70% of the compute buffer
-  // during decode, so -ub 2048 + 768 MiB dedicated gives ~3.0 GiB effective decode cache).
-  let ubatch = 512;
+  const gpuCoreCount = INKLING2_MINI_A21_GPU_CORES;
+  const kvType = 'q4_0';
+  const ubatch = 2048;
   const batch = 2048;
-  let opOffload = true;
-  let moeCacheMib = 0;
-
-  if (avail >= computeMibFor(2048, true) + 512) {
-    ubatch = 2048;
-    moeCacheMib = floor64(avail - computeMibFor(2048, true));
-  } else if (avail >= computeMibFor(1024, true) + 1024) {
-    ubatch = 1024;
-    moeCacheMib = floor64(avail - computeMibFor(1024, true));
-  } else if (avail >= computeMibFor(512, true) + 512) {
-    ubatch = 512;
-    moeCacheMib = floor64(avail - computeMibFor(512, true));
-  } else {
-    ubatch = 512;
-    opOffload = false;
-    moeCacheMib = floor64(Math.max(0, avail - computeMibFor(512, false)));
-  }
-
-  // Cap cache at physical host experts size (~14.5 GiB)
-  moeCacheMib = Math.min(moeCacheMib, 14848);
-  const estCudaMib = Math.round(fixedMib + computeMibFor(ubatch, opOffload) + moeCacheMib);
-
+  const ctxScale = Math.max(0.25, (Number(ctx) || 8192) / 8192);
+  const kvMib = Math.round(160 * ctxScale);
+  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + 3150 + 320);
   return {
-    gpuCoreCount: 0,
+    profile: 'a21',
+    gpuCoreCount,
     kvType,
     ubatch,
     batch,
-    moeCacheMib,
+    moeCacheMib: 0,
     moeCacheCpuShare: 0,
-    opOffload,
+    opOffload: true,
     estCudaMib,
-    budgetMib: Math.round(budgetMib),
-    moeOt: buildInkling2MiniMoeOt(0),
+    budgetMib: freeVramMib != null && Number.isFinite(freeVramMib) ? Math.round(freeVramMib) : null,
+    moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
   };
 }
 
@@ -1101,24 +1009,17 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
   }
   if (isInkling2Mini) {
     extrasRaw = stripExtrasFlags(extrasRaw, ['-fit', '--fit', '-fitt', '--fit-target', '-fitc', '--fit-ctx', '-b', '--batch-size', '-ub', '--ubatch-size', '-tb', '--threads-batch', '-ot', '--override-tensor', '-lm', '--load-mode', '--no-op-offload', '--op-offload', '--spec-type', '--spec-draft-n-max', '--spec-ngram-simple-size-n', '--spec-ngram-simple-size-m', '-md', '--model-draft', '-ngld', '--gpu-layers-draft', '-ctk', '--cache-type-k', '-ctv', '--cache-type-v', '--moe-cache-mib', '--moe-cache-cpu-share']);
-    const customOt = settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim();
     const kvType = (opts && opts.kvType) || 'q4_0';
-    const ubatch = (opts && opts.ubatch != null) ? Number(opts.ubatch) : 1024;
-    const batch = (opts && opts.batch != null) ? Number(opts.batch) : Math.max(2048, ubatch);
+    const ubatch = (opts && opts.ubatch != null) ? Number(opts.ubatch) : 2048;
+    const batch = (opts && opts.batch != null) ? Number(opts.batch) : 2048;
     const opOffload = (opts && opts.opOffload != null) ? Boolean(opts.opOffload) : true;
-    const moeCacheMib = customOt ? 0 : (opts && opts.moeCacheMib != null ? Number(opts.moeCacheMib) : 1792);
+    const moeCacheMib = (opts && opts.moeCacheMib != null) ? Number(opts.moeCacheMib) : 0;
     const moeCacheCpuShare = (opts && opts.moeCacheCpuShare != null) ? Number(opts.moeCacheCpuShare) : 0;
     const moeOt = (opts && opts.moeOtOverride) ||
-      customOt ||
-      buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : 0);
-    const dsparkPath = (opts && opts.dsparkPath !== undefined)
-      ? opts.dsparkPath
-      : findInkling2DsparkDraft(modelPath);
+      buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : INKLING2_MINI_A21_GPU_CORES);
+    const dsparkPath = (opts && opts.dsparkPath !== undefined) ? opts.dsparkPath : null;
 
-    // Rebased llama.cpp (#33256 + #33963 + #33130 + #33473 + #31234):
-    // --op-offload + large -ub (1024/2048) drives GPU DP4A prefill (500-1000+ t/s) from pinned
-    // CUDA_Host RAM (--load-mode none), while deduplicated in-graph GPU MoE cache + borrowed
-    // prefill scratch drives 23-35+ t/s decode (+ optional DSpark Markov-RNN n_max=1).
+    // A21: --op-offload + -ub 2048 + Q4_0 KV + 4 static loop-core MoE layers + ngram-mod (no MoE cache).
     extrasRaw.push(
       '-fit', 'off',
       opOffload ? '--op-offload' : '--no-op-offload',
@@ -1417,7 +1318,6 @@ async function selectModel(settings, modelPath, mmprojPath) {
     const binDir = path.dirname(serverPath);
     fs.mkdirSync(DATA, { recursive: true });
     const logPath = state.logPath;
-    const customMoeOt = Boolean(settings.inkling_moe_ot && String(settings.inkling_moe_ot).trim());
     const preLaunchVram = await queryNvidiaFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
@@ -1430,31 +1330,29 @@ async function selectModel(settings, modelPath, mmprojPath) {
 
     const ctx = Number(settings.context_size) || 8192;
     const inklingLayout = inklingInfo.isInkling2Mini ? readInklingWeightLayout(modelPath) : null;
-    const dsparkPath = inklingInfo.isInkling2Mini ? findInkling2DsparkDraft(modelPath) : null;
     const gpuPlan = inklingInfo.isInkling2Mini
       ? chooseInkling2MiniGpuPlan({
           freeVramMib: preLaunchVram?.freeMib ?? null,
-          totalVramMib: preLaunchVram?.totalMib ?? null,
           ctx,
           layout: inklingLayout,
-          hasDspark: Boolean(dsparkPath),
         })
       : null;
 
     let gpuCoreCount = gpuPlan ? gpuPlan.gpuCoreCount : 0;
     const kvType = gpuPlan ? gpuPlan.kvType : 'q4_0';
-    let ubatch = gpuPlan ? gpuPlan.ubatch : 1024;
+    let ubatch = gpuPlan ? gpuPlan.ubatch : 2048;
     const batch = gpuPlan ? gpuPlan.batch : 2048;
-    let moeCacheMib = (!customMoeOt && gpuPlan) ? gpuPlan.moeCacheMib : 0;
-    const moeCacheCpuShare = (!customMoeOt && gpuPlan) ? gpuPlan.moeCacheCpuShare : 0;
-    let opOffload = (!customMoeOt && gpuPlan) ? gpuPlan.opOffload : false;
+    let moeCacheMib = gpuPlan ? gpuPlan.moeCacheMib : 0;
+    const moeCacheCpuShare = gpuPlan ? gpuPlan.moeCacheCpuShare : 0;
+    let opOffload = gpuPlan ? gpuPlan.opOffload : true;
+    const lockA21Profile = Boolean(inklingInfo.isInkling2Mini && gpuPlan && gpuPlan.profile === 'a21');
     let attempt = 0;
-    const maxAttempts = (inklingInfo.isInkling2Mini && !customMoeOt) ? 2 : 1;
+    const maxAttempts = (inklingInfo.isInkling2Mini && !lockA21Profile) ? 2 : 1;
 
     while (attempt < maxAttempts) {
       attempt += 1;
       const moeOtForAttempt = inklingInfo.isInkling2Mini
-        ? (customMoeOt ? String(settings.inkling_moe_ot).trim() : buildInkling2MiniMoeOt(gpuCoreCount))
+        ? (gpuPlan?.moeOt || buildInkling2MiniMoeOt(gpuCoreCount))
         : null;
       const args = buildArgs(settings, modelPath, mmprojPath, inklingInfo, {
         gpuCoreCount,
@@ -1464,12 +1362,12 @@ async function selectModel(settings, modelPath, mmprojPath) {
         moeCacheMib,
         moeCacheCpuShare,
         opOffload,
-        dsparkPath,
+        dsparkPath: null,
         moeOtOverride: moeOtForAttempt,
       });
       const estComputeMib = opOffload ? (ubatch >= 2048 ? 3150 : ubatch >= 1024 ? 1600 : 800) : 420;
       const estCudaMib = inklingInfo.isInkling2Mini && gpuPlan
-        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + moeCacheMib + Math.round((kvType === 'f16' ? 620 : 160) * Math.max(0.25, ctx / 8192)) + estComputeMib + (dsparkPath ? 260 : 0) + 320)
+        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + moeCacheMib + Math.round((kvType === 'f16' ? 620 : 160) * Math.max(0.25, ctx / 8192)) + estComputeMib + 320)
         : 0;
       const runtime = createRuntimeState(
         preLaunchVram,
@@ -1484,7 +1382,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
         ? ` [inkling2-cuda-kernel${disableCudaGraphs ? ' pascal-no-graphs' : ''}${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
         : '';
       const vramNote = preLaunchVram
-        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}${inklingInfo.isInkling2Mini ? ` core=${gpuCoreCount}/12 ub=${ubatch} cache=${moeCacheMib}MiB kv=${kvType} opOffload=${opOffload ? 1 : 0}${dsparkPath ? ' dspark=1' : ''} est=${estCudaMib}MiB` : ''}]`
+        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}${inklingInfo.isInkling2Mini ? ` profile=a21 core=${gpuCoreCount}/12 ub=${ubatch} cache=${moeCacheMib}MiB kv=${kvType} opOffload=${opOffload ? 1 : 0} est=${estCudaMib}MiB` : ''}]`
         : '';
       fs.appendFileSync(logPath, `\n==== start gen=${gen} attempt=${attempt} ${new Date().toISOString()}${kernelNote}${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
@@ -1587,14 +1485,14 @@ async function selectModel(settings, modelPath, mmprojPath) {
         isInkling: inklingInfo.isInkling,
         isInkling2Mini: inklingInfo.isInkling2Mini,
         gpuCoreCount,
-        customMoeOt,
+        customMoeOt: false,
       });
 
-      const canShrinkCore = health.recommendedGpuCoreCount != null && health.recommendedGpuCoreCount < gpuCoreCount;
-      const nextUbatch = (!canShrinkCore && health.vramOverflowMib > 0 && opOffload && ubatch > 512)
+      const canShrinkCore = !lockA21Profile && health.recommendedGpuCoreCount != null && health.recommendedGpuCoreCount < gpuCoreCount;
+      const nextUbatch = (!lockA21Profile && !canShrinkCore && health.vramOverflowMib > 0 && opOffload && ubatch > 512)
         ? (ubatch >= 2048 ? 1024 : 512)
         : null;
-      const nextCacheMib = (!canShrinkCore && nextUbatch == null && moeCacheMib > 512 && health.vramOverflowMib > 0)
+      const nextCacheMib = (!lockA21Profile && !canShrinkCore && nextUbatch == null && moeCacheMib > 512 && health.vramOverflowMib > 0)
         ? Math.max(256, Math.floor((moeCacheMib - health.vramOverflowMib) / 64) * 64)
         : null;
       const canShrinkCache = nextCacheMib != null && nextCacheMib < moeCacheMib;
@@ -1837,6 +1735,7 @@ module.exports = {
   resolveServerBinary,
   inspectInklingKernelState,
   isAcceleratedInklingProcess,
+  INKLING2_MINI_A21_GPU_CORES,
   buildInkling2MiniMoeOt,
   findInkling2DsparkDraft,
   isPascalOrOlderGpu,
