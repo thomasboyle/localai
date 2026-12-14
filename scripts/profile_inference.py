@@ -1150,10 +1150,9 @@ def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
         },
         {
             "id": "A10_moe_cache_2048_c80",
-            "desc": "Dynamic 2048 MiB GPU MoE cache (cpu_share=0.80) + F16 KV + --op-offload + graphs OFF",
+            "desc": "Dynamic 2048 MiB GPU MoE cache (cpu_share=0.80) + F16 KV + --no-op-offload + graphs OFF",
             "args": [
-                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
-                "--load-mode", "none", "-ub", "512",
+                *base_common,
                 "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
                 "-ot", ALL_CPU_MOE_OT,
                 "--moe-cache-mib", "2048", "--moe-cache-cpu-share", "0.80",
@@ -1163,10 +1162,9 @@ def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
         },
         {
             "id": "A11_moe_cache_2048_c50",
-            "desc": "Dynamic 2048 MiB GPU MoE cache (cpu_share=0.50) + F16 KV + --op-offload + graphs OFF",
+            "desc": "Dynamic 2048 MiB GPU MoE cache (cpu_share=0.50) + F16 KV + --no-op-offload + graphs OFF",
             "args": [
-                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
-                "--load-mode", "none", "-ub", "512",
+                *base_common,
                 "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
                 "-ot", ALL_CPU_MOE_OT,
                 "--moe-cache-mib", "2048", "--moe-cache-cpu-share", "0.50",
@@ -1176,14 +1174,48 @@ def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
         },
         {
             "id": "A12_moe_cache_2048_c80_ngram",
-            "desc": "Dynamic 2048 MiB MoE cache (cpu_share=0.80) + ngram-mod spec decode + F16 KV + graphs OFF",
+            "desc": "Dynamic 2048 MiB MoE cache (cpu_share=0.80) + ngram-mod + F16 KV + --no-op-offload + graphs OFF",
             "args": [
-                "-ngl", "99", "-fa", "on", "-np", "1", "--no-ui", "--jinja", "-fit", "off",
-                "--load-mode", "none", "-ub", "512",
+                *base_common,
                 "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
                 "-ot", ALL_CPU_MOE_OT,
                 "--moe-cache-mib", "2048", "--moe-cache-cpu-share", "0.80",
                 "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 24,
+        },
+        {
+            "id": "A13_hybrid_core4_cache1024",
+            "desc": "Hybrid: static 4 core GPU layers + 1024 MiB MoE cache (cpu_share=0.80) + F16 KV + --no-op-offload",
+            "args": [
+                *base_common,
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--moe-cache-mib", "1024", "--moe-cache-cpu-share", "0.80",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 24,
+        },
+        {
+            "id": "A14_core4_ngram_mod",
+            "desc": "Static 4 core GPU layers + ngram-mod spec decode + F16 KV + --no-op-offload + graphs OFF",
+            "args": [
+                *base_common,
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+        },
+        {
+            "id": "A15_moe_cache_2560_c0",
+            "desc": "Dynamic 2560 MiB GPU MoE cache (cpu_share=0.0, pure GPU hits/uploads) + F16 KV + --no-op-offload",
+            "args": [
+                *base_common,
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "f16", "-ctv", "f16",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "2560", "--moe-cache-cpu-share", "0.0",
             ],
             "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
             "warmup_tokens": 24,
@@ -1410,7 +1442,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     lines.append("## 2. Binaries & GGUF Layout")
     bins = report.get("binaries") or {}
-    for label in ("llama_server", "ggml_cuda", "ggml_cpu", "repo_inkling2_cu", "llama_inkling2_cu"):
+    for label in ("llama_server", "llama_dll", "ggml_cuda", "ggml_cpu", "repo_inkling2_cu", "llama_inkling2_cu"):
         bi = bins.get(label) or {}
         if bi.get("exists"):
             lines.append(f"- `{label}`: `{bi['path']}` ({bi['size_mib']} MiB, mtime `{bi['mtime']}`, sha `{bi.get('sha256_16')}`)")
@@ -1606,6 +1638,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[profiler] server={server_path} | model={model_path} | live_port={port}", flush=True)
 
     bin_dir = server_path.parent if server_path else None
+    llama_dll_name = "llama.dll" if os.name == "nt" else ("libllama.dylib" if sys.platform == "darwin" else "libllama.so")
     cuda_dll_name = "ggml-cuda.dll" if os.name == "nt" else ("libggml-cuda.dylib" if sys.platform == "darwin" else "libggml-cuda.so")
     cpu_dll_name = "ggml-cpu.dll" if os.name == "nt" else ("libggml-cpu.dylib" if sys.platform == "darwin" else "libggml-cpu.so")
     repo_cu = REPO_ROOT / "kernels" / "inkling2.cu"
@@ -1613,6 +1646,7 @@ def main(argv: list[str] | None = None) -> int:
 
     binaries = {
         "llama_server": file_info(server_path),
+        "llama_dll": file_info(bin_dir / llama_dll_name if bin_dir else None),
         "ggml_cuda": file_info(bin_dir / cuda_dll_name if bin_dir else None),
         "ggml_cpu": file_info(bin_dir / cpu_dll_name if bin_dir else None),
         "repo_inkling2_cu": file_info(repo_cu),

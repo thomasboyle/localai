@@ -700,10 +700,12 @@ function isPascalOrOlderGpu(vramInfo) {
  * Calibrated from GTX 1070 Ti profiling:
  * - Reserving ~1.4 GiB free VRAM (and >=2.6 GiB total desktop/browser margin on Windows WDDM)
  *   prevents active browser UI compositing (e.g. Dia/Chrome) from evicting GPU tensors over PCIe.
+ * - Always enforces --no-op-offload: on inkling2_loop, --op-offload forces ggml_gallocr to keep
+ *   all 9 looped core layers' GPU copies live across passes (~6.8 GiB single buffer -> OOM on 8 GiB,
+ *   and -14% slower prefill even at 5 CPU core layers).
  * - On 8 GiB GPUs where all 9 loop-core layers do not fit statically, puts MoE experts in pinned
  *   host RAM and allocates a dynamic ClassLRU GPU expert cache (--moe-cache-mib + --moe-cache-cpu-share 0.80)
- *   with --op-offload enabled for prefill, so GPU hits (272 GB/s GDDR5) and CPU misses (40 GB/s DDR4)
- *   run in parallel across all 24 layers while GP104 dp4a MMQ accelerates prefill.
+ *   with --no-op-offload, giving the full headroom to the GPU expert cache.
  * - On >=12 GiB GPUs where all 9 core layers fit statically, pins all 9 core layers and uses any
  *   leftover budget for a dynamic prelude/epilogue MoE cache.
  */
@@ -719,20 +721,19 @@ function chooseInkling2MiniGpuPlan({
   const maxCore = layout?.coreLayers > 0 ? Math.min(9, layout.coreLayers) : 9;
   const totalCoreMib = maxCore * coreLayerMib;
   const runtimeOverheadMib = 420;
-  const opOffloadStageMib = 650;
   const ctxScale = Math.max(0.25, (Number(ctx) || 8192) / 8192);
   const kvMibFor = (kvType) => Math.round((kvType === 'f16' ? 620 : 160) * ctxScale);
   const roundDown64 = (v) => Math.max(0, Math.floor(v / 64) * 64);
 
   if (freeVramMib == null || !Number.isFinite(freeVramMib) || freeVramMib <= 0) {
     const kvType = (Number(ctx) || 8192) <= 8192 ? 'f16' : 'q4_0';
-    const moeCacheMib = 1984;
+    const moeCacheMib = 2048;
     return {
       gpuCoreCount: 0,
       kvType,
       moeCacheMib,
       moeCacheCpuShare: 0.8,
-      opOffload: true,
+      opOffload: false,
       estCudaMib: Math.round(nonMoeGpuMib + kvMibFor(kvType) + runtimeOverheadMib + moeCacheMib),
       budgetMib: null,
       moeOt: buildInkling2MiniMoeOt(0),
@@ -758,31 +759,27 @@ function chooseInkling2MiniGpuPlan({
   if (availMoeMib >= totalCoreMib) {
     // Large GPU: pin all 9 looped core layers statically; spend surplus VRAM on dynamic prelude/epilogue cache.
     const leftover = availMoeMib - totalCoreMib;
-    const opOffload = leftover >= opOffloadStageMib;
-    const cacheBudget = opOffload ? leftover - opOffloadStageMib : leftover;
-    const moeCacheMib = cacheBudget >= 512 ? roundDown64(cacheBudget) : 0;
+    const moeCacheMib = leftover >= 512 ? roundDown64(leftover) : 0;
     return {
       gpuCoreCount: maxCore,
       kvType,
       moeCacheMib,
       moeCacheCpuShare: moeCacheMib > 0 ? 0.8 : 0,
-      opOffload,
+      opOffload: false,
       estCudaMib: Math.round(nonMoeGpuMib + totalCoreMib + kvMibFor(kvType) + runtimeOverheadMib + moeCacheMib),
       budgetMib: Math.round(budgetMib),
       moeOt: buildInkling2MiniMoeOt(maxCore),
     };
   }
 
-  // 8 GiB desktop GPU: dynamic ClassLRU GPU expert cache across all 24 physical layers + parallel CPU misses.
-  const opOffload = availMoeMib >= opOffloadStageMib + 512;
-  const cacheBudget = opOffload ? availMoeMib - opOffloadStageMib : availMoeMib;
-  const moeCacheMib = cacheBudget >= 256 ? roundDown64(cacheBudget) : 0;
+  // 8 GiB desktop GPU: dynamic ClassLRU GPU expert cache across all 24 physical layers + --no-op-offload.
+  const moeCacheMib = availMoeMib >= 256 ? roundDown64(availMoeMib) : 0;
   return {
     gpuCoreCount: 0,
     kvType,
     moeCacheMib,
     moeCacheCpuShare: moeCacheMib > 0 ? 0.8 : 0,
-    opOffload,
+    opOffload: false,
     estCudaMib: Math.round(nonMoeGpuMib + kvMibFor(kvType) + runtimeOverheadMib + moeCacheMib),
     budgetMib: Math.round(budgetMib),
     moeOt: buildInkling2MiniMoeOt(0),
@@ -1040,14 +1037,15 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
     const kvType = (opts && opts.kvType) || 'f16';
     const moeCacheMib = customOt ? 0 : (opts && opts.moeCacheMib != null ? Number(opts.moeCacheMib) : 0);
     const moeCacheCpuShare = (opts && opts.moeCacheCpuShare != null) ? Number(opts.moeCacheCpuShare) : 0.8;
-    const opOffload = customOt ? false : Boolean(opts && opts.opOffload);
     const moeOt = (opts && opts.moeOtOverride) ||
       customOt ||
       buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : (moeCacheMib > 0 ? 0 : 5));
-    // GP104 profiling: F16 KV (+10% decode), no ngram-simple (+2.5x prefill/TTFT),
-    // and dynamic ClassLRU GPU MoE cache + parallel CPU misses + op-offload prefill.
+    // GP104 profiling: always keep --no-op-offload (op-offload balloons inkling2_loop compute
+    // buffers to 6.8 GiB / OOM and regresses prefill by -14%), F16 KV (+10% decode), and
+    // dynamic ClassLRU GPU MoE cache when no custom inkling_moe_ot is set.
     extrasRaw.push(
       '-fit', 'off',
+      '--no-op-offload',
       '--load-mode', 'none',
       '-tb', '16',
       '-ub', '512',
@@ -1055,9 +1053,6 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
       '-ctv', kvType,
       '-ot', moeOt
     );
-    if (!opOffload) {
-      extrasRaw.push('--no-op-offload');
-    }
     if (moeCacheMib > 0) {
       extrasRaw.push('--moe-cache-mib', String(moeCacheMib), '--moe-cache-cpu-share', String(moeCacheCpuShare));
     }
