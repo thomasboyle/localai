@@ -135,6 +135,12 @@ describe('chats persistence & search', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('shortens long automatic chat titles with a single ellipsis', () => {
+    const chat = chats.create('New chat');
+    const saved = chats.upsertMessage(chat.id, { id: 'm1', role: 'user', content: 'a'.repeat(49) });
+    assert.equal(saved.title, 'a'.repeat(48) + '\u2026');
+  });
+
   it('creates, upserts, pins, lists, searches, and deletes chats', () => {
     const c1 = chats.create('Alpha chat');
     const c2 = chats.create('New chat');

@@ -7,6 +7,7 @@ const state = {
   settings: null,
   models: [],
   streaming: false,
+  startingChatId: null,
   waitingForModel: false,
   streamAsst: null,
   streamChatId: null,
@@ -1094,16 +1095,21 @@ function makeChatRow(c, { pinnedSection }) {
   const row = document.createElement('div');
   row.className = 'chat-row' + (c.id === state.activeId ? ' active' : '') + (state.selectedChatIds.has(c.id) ? ' selected' : '');
   row.dataset.id = c.id;
+  row.tabIndex = 0;
+  row.onkeydown = (e) => {
+    if (e.target !== row || !['Enter', ' '].includes(e.key)) return;
+    e.preventDefault();
+    row.click();
+  };
   if (state.selectMode) {
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.className = 'chat-check';
     cb.checked = state.selectedChatIds.has(c.id);
-    cb.tabIndex = -1;
-    cb.onclick = (e) => e.stopPropagation();
-    cb.onchange = (e) => {
+    cb.setAttribute('aria-label', 'Select ' + (c.title || 'New chat'));
+    cb.onclick = (e) => {
       e.stopPropagation();
-      toggleChatSelected(c.id, { shift: false, force: cb.checked });
+      toggleChatSelected(c.id, { shift: e.shiftKey, force: cb.checked });
     };
     row.appendChild(cb);
   } else if (pinnedSection) {
@@ -1141,7 +1147,7 @@ function makeChatRow(c, { pinnedSection }) {
   };
   actions.appendChild(pin);
   actions.appendChild(del);
-  row.appendChild(actions);
+  if (!state.selectMode) row.appendChild(actions);
   row.onclick = (e) => {
     if (state.selectMode) {
       toggleChatSelected(c.id, { shift: e.shiftKey });
@@ -1176,12 +1182,18 @@ function toggleChatSelected(id, { shift = false, force = null } = {}) {
   else set.delete(id);
   state.lastSelectedChatId = id;
   updateSelectToolbar();
-  refreshChats();
+  for (const row of document.querySelectorAll('.chat-row')) {
+    const selected = set.has(row.dataset.id);
+    row.classList.toggle('selected', selected);
+    const checkbox = row.querySelector('.chat-check');
+    if (checkbox) checkbox.checked = selected;
+  }
 }
 
 function visibleChatOrder() {
-  const pinned = (state.chats || []).filter((c) => c.pinned).map((c) => c.id);
-  const recents = (state.chats || []).filter((c) => !c.pinned).map((c) => c.id);
+  const pinned = state.pinnedOpen ? state.chats.filter((c) => c.pinned).map((c) => c.id) : [];
+  const recents = state.recentsOpen ? state.chats.filter((c) => !c.pinned).map((c) => c.id) : [];
+  if (!state.showAllRecents) return pinned.concat(recents.slice(0, 30));
   return pinned.concat(recents);
 }
 
@@ -1198,32 +1210,33 @@ function updateSelectToolbar() {
 
 async function deleteChats(ids) {
   if (!ids || !ids.length) return;
-  if (state.streamChatId && ids.includes(state.streamChatId)) {
-    state.abort?.abort();
+  if (ids.includes(state.streamChatId) || ids.includes(state.startingChatId)) {
+    alert('Stop the current response before deleting its chat.');
+    return;
   }
+  await api('/api/chats/delete', { method: 'POST', body: JSON.stringify({ ids }) });
   if (state.queuedSends.length) {
     state.queuedSends = state.queuedSends.filter((q) => !ids.includes(q.chatId));
     renderQueuedPreview();
   }
-  await api('/api/chats/delete', { method: 'POST', body: JSON.stringify({ ids }) });
-  for (const id of ids) state.selectedChatIds.delete(id);
+  for (const id of ids) composerDrafts.delete(id);
+  if (state.selectMode) setSelectMode(false);
   if (ids.includes(state.activeId)) {
     state.activeId = null;
-    state.messages = [];
-    state.draftChat = null;
-    $('chat-title').textContent = 'LocalAI';
-    vlist.setItems([]);
+    await newChat();
   }
   await refreshChats();
-  updateSelectToolbar();
+  if (state.searchOpen) await runSearch($('search-input').value);
 }
 
 function setSelectMode(on) {
   state.selectMode = !!on;
+  state.lastSelectedChatId = null;
   if (!state.selectMode) state.selectedChatIds.clear();
   $('btn-select-chats')?.classList.toggle('active', state.selectMode);
+  $('btn-select-chats').setAttribute('aria-pressed', String(state.selectMode));
   updateSelectToolbar();
-  refreshChats();
+  renderChats();
 }
 
 function startOfDay(ts) {
@@ -1256,7 +1269,7 @@ function updateEmptyState() {
   if (!empty) return;
   const hasMsgs = Array.isArray(state.messages) && state.messages.length > 0;
   const noChat = !state.activeId;
-  const show = (noChat || !hasMsgs) && !state.streaming;
+  const show = noChat || !hasMsgs;
   empty.classList.toggle('hidden', !show);
   empty.classList.toggle('visible', show);
   empty.setAttribute('aria-hidden', show ? 'false' : 'true');
@@ -1302,9 +1315,11 @@ function ensureChatListVirtual() {
     overscan: 12,
     getKey: (c) => c.id,
     renderItem: (c, existing) => {
-      if (existing && existing.dataset.id === c.id) {
+      if (existing && existing.dataset.id === c.id && !!existing.querySelector('.chat-check') === state.selectMode) {
         existing.classList.toggle('active', c.id === state.activeId);
         existing.classList.toggle('selected', state.selectedChatIds.has(c.id));
+        const checkbox = existing.querySelector('.chat-check');
+        if (checkbox) checkbox.checked = state.selectedChatIds.has(c.id);
         const t = existing.querySelector('.title');
         if (t && t.textContent !== (c.title || 'New chat')) t.textContent = c.title || 'New chat';
         return existing;
@@ -1317,13 +1332,20 @@ function ensureChatListVirtual() {
 async function refreshChats() {
   const data = await api('/api/chats' + (state.showAllRecents ? '?all=1' : '?limit=80&empty=0'));
   state.chats = data.chats;
+  renderChats();
+}
+
+function renderChats() {
   const pinned = state.chats.filter((c) => c.pinned);
   let recents = state.chats.filter((c) => !c.pinned);
   renderPinned(pinned);
   const listEl = $('chat-list');
+  if (!state.recentsOpen || !state.showAllRecents || recents.length <= 80) {
+    state.chatListVirtual?.destroy();
+    state.chatListVirtual = null;
+  }
   if (!state.recentsOpen) {
     listEl.replaceChildren();
-    state.chatListVirtual = null;
   } else {
     const limit = state.showAllRecents ? recents.length : Math.min(30, recents.length);
     const slice = recents.slice(0, limit);
@@ -1332,7 +1354,6 @@ async function refreshChats() {
       const vl = ensureChatListVirtual();
       vl.setItems(slice, { stickToBottom: false });
     } else {
-      state.chatListVirtual = null;
       listEl.replaceChildren();
       const groups = groupRecents(slice);
       for (const g of groups) {
@@ -1349,16 +1370,21 @@ async function refreshChats() {
   }
   updateEmptyState();
   $('btn-view-all').textContent = state.showAllRecents ? 'Show less' : 'View all';
-  $('btn-view-all').style.display = recents.length > 30 || state.showAllRecents ? '' : (recents.length ? '' : 'none');
+  $('btn-view-all').hidden = !state.recentsOpen || (!state.showAllRecents && recents.length <= 30);
 }
 
+let searchRequest = 0;
 async function runSearch(q) {
+  const request = ++searchRequest;
   const box = $('search-results');
   if (!q.trim()) { box.replaceChildren(); return; }
   const data = await api('/api/chats/search?q=' + encodeURIComponent(q));
+  if (request !== searchRequest || q !== $('search-input').value) return;
   box.replaceChildren();
+  if (!data.hits.length) box.textContent = 'No matching chats';
   for (const h of data.hits || []) {
-    const div = document.createElement('div');
+    const div = document.createElement('button');
+    div.type = 'button';
     div.className = 'search-hit';
     div.innerHTML = '';
     const t = document.createElement('div');
@@ -1375,7 +1401,19 @@ async function runSearch(q) {
   }
 }
 
+const composerDrafts = new Map();
+let chatRequest = 0;
+
 function markActiveChat(id) {
+  const input = $('input');
+  if (state.activeId && state.messages.length && (input.value || state.attachments.length)) {
+    composerDrafts.set(state.activeId, { text: input.value, attachments: state.attachments });
+  }
+  const draft = composerDrafts.get(id);
+  input.value = draft?.text || '';
+  state.attachments = draft?.attachments || [];
+  composerDrafts.delete(id);
+  renderAttachPreview();
   state.activeId = id;
   document.querySelectorAll('.chat-row.active').forEach((el) => el.classList.remove('active'));
   try {
@@ -1389,9 +1427,12 @@ function markActiveChat(id) {
 }
 
 async function selectChat(id) {
-  markActiveChat(id);
+  closeMobileSidebar();
+  const request = ++chatRequest;
   const t0 = performance.now();
   const chat = await api('/api/chats/' + id);
+  if (request !== chatRequest) return;
+  markActiveChat(id);
   state.messages = chat.messages || [];
   if (state.streaming && state.streamChatId === id && state.streamAsst && !state.messages.some((m) => m.id === state.streamAsst.id)) {
     state.messages.push(state.streamAsst);
@@ -1400,6 +1441,7 @@ async function selectChat(id) {
   $('chat-title').textContent = chat.title || 'Chat';
   vlist.setItems(state.messages, { stickToBottom: true });
   renderQueuedPreview();
+  syncSendEnabled();
   updateEmptyState();
   // Do not re-list all chats on every switch — that was the multi-second hitch.
   updatePerfHud();
@@ -1407,6 +1449,7 @@ async function selectChat(id) {
 }
 
 async function newChat() {
+  chatRequest++;
   // Draft only — do not persist empty chats. First user message calls ensureDurable.
   const now = Date.now();
   const chat = {
@@ -1455,25 +1498,18 @@ async function persistMessage(msg, targetChatId = state.activeId) {
       method: 'POST',
       body: JSON.stringify({ chat: { ...state.draftChat, _draft: undefined } }),
     });
-    state.draftChat = null;
+    if (state.draftChat?.id === chatId) state.draftChat = null;
     if (state.activeId === chatId) state.activeId = saved.id;
     chatId = saved.id;
-    // Insert into local list without full reload
-    const meta = {
-      id: saved.id,
-      title: saved.title || 'New chat',
-      updatedAt: saved.updatedAt,
-      createdAt: saved.createdAt,
-      messageCount: (saved.messages || []).length,
-      pinned: false,
-    };
-    state.chats = [meta, ...(state.chats || []).filter((c) => c.id !== meta.id)];
-    await refreshChats();
   }
-  await api('/api/chats/message', {
+  const saved = await api('/api/chats/message', {
     method: 'POST',
     body: JSON.stringify({ chatId, message: payloadMsg }),
   });
+  if (msg.role === 'user') {
+    if (state.activeId === chatId) $('chat-title').textContent = saved.title;
+    await refreshChats();
+  }
   return chatId;
 }
 
@@ -1521,9 +1557,10 @@ function clipboardImageFiles(data) {
 }
 
 async function addAttachmentFiles(files) {
+  const attachments = state.attachments;
   for (const file of files) {
     if (!file) continue;
-    state.attachments.push(await fileToAttachment(file));
+    attachments.push(await fileToAttachment(file));
   }
   renderAttachPreview();
 }
@@ -1544,6 +1581,7 @@ function renderAttachPreview() {
     chip.appendChild(span);
     const x = document.createElement('button');
     x.type = 'button';
+    x.setAttribute('aria-label', 'Remove ' + a.name);
     x.textContent = '×';
     x.className = 'ghost';
     x.onclick = () => { state.attachments.splice(i, 1); renderAttachPreview(); };
@@ -1579,7 +1617,10 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
     body: JSON.stringify(body),
     signal,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const error = await res.json();
+    throw new Error(`${error.error || res.statusText}. Check MCP settings in Customize or turn off MCP tools.`);
+  }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -1905,7 +1946,20 @@ function ensureWaiterStatusPoll() {
   }, 500);
 }
 
-async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null }) {
+async function executeTurn(turn) {
+  state.startingChatId = turn.chatId;
+  syncSendEnabled();
+  try {
+    await runTurn(turn);
+  } catch (error) {
+    alert('Could not complete the message: ' + error.message);
+  } finally {
+    if (state.startingChatId === turn.chatId) state.startingChatId = null;
+    syncSendEnabled();
+  }
+}
+
+async function runTurn({ chatId, text, atts, thinkingLevel, draftChat = null }) {
   let targetChatId = chatId || state.activeId;
   if (!targetChatId) {
     await newChat();
@@ -1930,12 +1984,8 @@ async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null
       await refreshChats();
       history = [...(saved.messages || []), userMsg];
     } else {
-      try {
-        const chat = await api('/api/chats/' + targetChatId);
-        history = [...(chat.messages || []), userMsg];
-      } catch {
-        return;
-      }
+      const chat = await api('/api/chats/' + targetChatId);
+      history = [...(chat.messages || []), userMsg];
     }
   }
 
@@ -1964,9 +2014,11 @@ async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null
   });
 
   state.streaming = true;
+  state.startingChatId = null;
   state.waitingForModel = false;
   state.streamAsst = asst;
   state.streamChatId = turnChatId;
+  syncSendEnabled();
   $('btn-stop').classList.remove('hidden');
   const ac = new AbortController();
   state.abort = ac;
@@ -1978,6 +2030,7 @@ async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null
   try {
     if (!modelGate.ready) {
       state.waitingForModel = true;
+      syncSendEnabled();
       setModelWaitNote(asst, modelGate.waitingLabel());
       updateVisibleMessage(asst);
       if (state.messages.includes(asst)) vlist.scrollToBottom();
@@ -1995,6 +2048,7 @@ async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null
         throw err;
       } finally {
         state.waitingForModel = false;
+        syncSendEnabled();
         if (unsubGate) {
           unsubGate();
           unsubGate = null;
@@ -2053,11 +2107,13 @@ async function executeTurn({ chatId, text, atts, thinkingLevel, draftChat = null
     endThinking(asst);
     updateVisibleMessage(asst);
     $('btn-stop').classList.add('hidden');
+    updateEmptyState();
+    syncSendEnabled();
     updatePerfHud();
     if (!aborted && !waitFailed && state.queuedSends.length && canSendNow()) {
       const next = state.queuedSends.shift();
       renderQueuedPreview();
-      executeTurn(next);
+      await executeTurn(next);
     }
   }
 }
@@ -2069,7 +2125,8 @@ async function sendMessage() {
   if (!state.activeId) await newChat();
 
   if (state.streaming) {
-    if (!state.waitingForModel && state.settings?.mcp_enabled && state.streamAsst) {
+    if (!state.waitingForModel && state.settings?.mcp_enabled && state.streamAsst && state.activeId === state.streamChatId) {
+      const asst = state.streamAsst;
       const atts = state.attachments.slice();
       state.attachments = [];
       renderAttachPreview();
@@ -2077,8 +2134,8 @@ async function sendMessage() {
       try {
         await bargeIn(text, atts);
       } catch (e) {
-        appendText(state.streamAsst, `\n\n[agent error] ${e.message}`);
-        updateVisibleMessage(state.streamAsst);
+        appendText(asst, `\n\n[agent error] ${e.message}`);
+        updateVisibleMessage(asst);
       }
       return;
     }
@@ -2163,7 +2220,7 @@ function updateModelSelectFace(path) {
   const raw = path || sel?.value || '';
   const { name, quant } = parseModelLabel(raw);
   if (nameEl) {
-    nameEl.textContent = name || (raw ? String(raw).split(/[/\\]/).pop() : 'Select model');
+    nameEl.textContent = raw ? name : (state.models.length ? 'Select model' : 'No models found');
     nameEl.title = nameEl.textContent;
   }
   if (tag) {
@@ -2180,7 +2237,9 @@ function updateModelSelectFace(path) {
     const m = (state.models || []).find((x) => x.path === raw);
     const mode = state.settings?.gpu_layers;
     const isAuto = mode == null || mode === '' || String(mode).toLowerCase() === 'auto' || Number(mode) < 0;
-    metaEl.textContent = describeOffloadHint(m, isAuto ? 'auto' : 'manual');
+    metaEl.textContent = !raw && !state.models.length
+      ? 'Set the models folder in Customize, then save to rescan.'
+      : describeOffloadHint(m, isAuto ? 'auto' : 'manual');
   }
 }
 
@@ -2279,6 +2338,7 @@ const SETTINGS_FIELDS = [
   ['inkling_moe_ot', 'text', 'Inkling 2 Mini -ot override (blank = default 8 GB GP104 split)'],
   ['llama_port', 'number', 'llama-server port'],
   ['models_folder', 'text', 'Models folder'],
+  ['mcp_python_path', 'text', 'MCP Python interpreter (python prefers the project .venv)'],
   ['default_model', 'model-default', 'Default model (fresh session)'],
   ['ui_port', 'number', 'UI port (restart required)'],
   ['unload_on_tab_close', 'checkbox', "Unload model when all tabs close (includes adopted server on this UI's port)"],
@@ -2316,6 +2376,7 @@ function renderMcpToggle(host) {
   const path = document.createElement('input');
   path.type = 'text';
   path.name = 'mcp_server_path';
+  pathLab.htmlFor = path.id = 'setting-mcp-server';
   path.value = state.settings?.mcp_server_path || '';
   host.append(pathLab, path);
 }
@@ -2326,6 +2387,7 @@ function openSettings() {
   for (const [key, type, label] of SETTINGS_FIELDS) {
     const lab = document.createElement('label');
     lab.textContent = label;
+    lab.htmlFor = 'setting-' + key;
     form.appendChild(lab);
     let input;
     if (type === 'model-default') {
@@ -2354,6 +2416,7 @@ function openSettings() {
       input = document.createElement('div');
       input.className = 'gpu-offload-field';
       const mode = document.createElement('select');
+      mode.id = lab.htmlFor;
       mode.name = 'gpu_layers_mode';
       const optAuto = document.createElement('option');
       optAuto.value = 'auto';
@@ -2368,6 +2431,7 @@ function openSettings() {
       const num = document.createElement('input');
       num.type = 'number';
       num.name = 'gpu_layers_manual';
+      num.setAttribute('aria-label', 'Manual GPU layers');
       num.min = '0';
       num.step = '1';
       num.value = isAuto ? '99' : String(cur);
@@ -2395,6 +2459,7 @@ function openSettings() {
       if (type === 'checkbox') input.checked = Boolean(state.settings?.[key]);
     }
     input.name = key;
+    input.id = lab.htmlFor;
     if (type !== 'checkbox' && type !== 'model-default') input.value = state.settings?.[key] ?? '';
     form.appendChild(input);
   }
@@ -2412,6 +2477,7 @@ function openSettings() {
   const dbg = document.createElement('input');
   dbg.type = 'checkbox';
   dbg.name = 'debug_telemetry';
+  dbgLab.htmlFor = dbg.id = 'setting-debug';
   dbg.checked = localStorage.getItem('localai_debug') === '1';
   dbg.onchange = () => {
     localStorage.setItem('localai_debug', dbg.checked ? '1' : '0');
@@ -2419,11 +2485,12 @@ function openSettings() {
   };
   form.appendChild(dbgLab);
   form.appendChild(dbg);
-  $('settings').classList.remove('hidden');
+  $('settings').showModal();
 }
 
 async function saveSettings() {
   const form = $('settings-form');
+  if (!form.reportValidity()) return;
   const body = { ...state.settings };
   for (const [key, type] of SETTINGS_FIELDS) {
     if (type === 'gpu-offload') {
@@ -2445,8 +2512,8 @@ async function saveSettings() {
   const mcpPath = form.parentElement.querySelector('#mcp-panel input[name="mcp_server_path"]');
   if (mcpPath) body.mcp_server_path = mcpPath.value;
   state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
-  $('settings').classList.add('hidden');
   await loadModels();
+  $('settings').close();
 }
 
 async function loadModels() {
@@ -2455,6 +2522,10 @@ async function loadModels() {
   state.models = data.models || [];
   const sel = $('model-select');
   sel.replaceChildren();
+  const placeholder = new Option(state.models.length ? 'Select model' : 'No models found', '');
+  placeholder.disabled = true;
+  sel.appendChild(placeholder);
+  sel.disabled = !state.models.length;
   const prefer = preferredPickerPath();
   for (const m of state.models) {
     const opt = document.createElement('option');
@@ -2466,11 +2537,7 @@ async function loadModels() {
     if (prefer && prefer === m.path) opt.selected = true;
     sel.appendChild(opt);
   }
-  if (prefer && !modelExists(prefer)) {
-    sel.value = '';
-  } else if (!sel.value && prefer && modelExists(prefer)) {
-    sel.value = prefer;
-  }
+  sel.value = prefer && modelExists(prefer) ? prefer : '';
   updateModelQuantTag(sel.value);
 }
 
@@ -2491,6 +2558,7 @@ async function refreshLlamaStatus() {
         setLoadUi({ phase: 'ready', percent: 100, message: '', error: '' });
       }
       setModelStatusDot('ready', 'Model status: ready');
+      if (modelExists(st.modelPath)) $('model-select').value = st.modelPath;
       updateModelQuantTag(st.modelPath || $('model-select')?.value);
       const errEl = $('model-load-error');
       const warnText = st.inklingKernel?.warning || st.runtime?.warning || '';
@@ -2532,7 +2600,9 @@ async function refreshLlamaStatus() {
 }
 
 function canSendNow() {
-  return modelGate.canSend();
+  if (state.startingChatId || !modelGate.canSend()) return false;
+  return !state.streaming || state.waitingForModel ||
+    (state.settings?.mcp_enabled && state.activeId === state.streamChatId);
 }
 
 function setSendEnabled(on) {
@@ -2547,7 +2617,9 @@ function syncSendEnabled() {
   const btn = $('btn-send');
   if (btn) {
     const waiting = !modelGate.ready && modelGate.loading;
-    const label = waiting ? 'Send (will run once model finishes loading)' : 'Send';
+    const label = !modelGate.canSend() ? 'Select a model to send messages'
+      : !on ? 'Wait for the current response'
+      : waiting ? 'Send (will run once model finishes loading)' : 'Send';
     btn.title = label;
     btn.setAttribute('aria-label', label);
   }
@@ -2601,6 +2673,7 @@ function setThinkingLevel(level) {
 
 /** Brief colour-matched particle burst from the Ultra thinking button (no layout impact). */
 function playUltraSpark(fromEl) {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const btn = fromEl || document.querySelector('#think-levels button[data-level="ultra"]');
   if (!btn) return;
   const rect = btn.getBoundingClientRect();
@@ -2804,6 +2877,10 @@ async function selectModelAuto(modelPath, { reason } = {}) {
   } finally {
     if (myToken === modelGate.loadToken) {
       if (state.loadAbort === ac) state.loadAbort = null;
+      if (modelGate.phase === 'error') {
+        $('model-select').value = '';
+        updateModelQuantTag('');
+      }
       await refreshLlamaStatus();
     }
   }
@@ -2815,12 +2892,58 @@ async function loadModel() {
   if (modelPath) await selectModelAuto(modelPath, { reason: 'manual' });
 }
 
+const compactLayout = window.matchMedia('(max-width: 760px)');
+
+function setSidebarOpen(open) {
+  $('sidebar').hidden = !open;
+  $('sidebar-toggle').setAttribute('aria-expanded', String(open));
+  $('main').inert = compactLayout.matches && open;
+  if ($('main').inert) $('btn-new').focus();
+}
+
+function closeMobileSidebar() {
+  if (compactLayout.matches && !$('sidebar').hidden) {
+    setSidebarOpen(false);
+    $('sidebar-toggle').focus();
+  }
+}
+
 function wire() {
-  $('btn-new').onclick = () => newChat();
+  setSidebarOpen(!compactLayout.matches);
+  compactLayout.addEventListener('change', () => setSidebarOpen(!compactLayout.matches));
+  $('sidebar-toggle').onclick = () => setSidebarOpen($('sidebar').hidden);
+  $('sidebar-dismiss').onclick = closeMobileSidebar;
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if ($('settings').open) {
+      event.preventDefault();
+      $('settings').close();
+    } else if (state.selectMode) setSelectMode(false);
+    else if (state.searchOpen) $('btn-search').click();
+    else closeMobileSidebar();
+  });
+  $('btn-select-chats').onclick = () => setSelectMode(!state.selectMode);
+  $('btn-select-cancel').onclick = () => setSelectMode(false);
+  $('btn-bulk-delete').onclick = async () => {
+    const ids = [...state.selectedChatIds];
+    if (!ids.length || !confirm(`Delete ${ids.length} selected chat${ids.length === 1 ? '' : 's'}?`)) return;
+    try {
+      await deleteChats(ids);
+    } catch (error) {
+      alert('Could not delete chats: ' + error.message);
+    }
+  };
+  $('btn-new').onclick = () => {
+    closeMobileSidebar();
+    return newChat();
+  };
   $('btn-search').onclick = () => {
     state.searchOpen = !state.searchOpen;
     $('search-panel').classList.toggle('hidden', !state.searchOpen);
-    if (state.searchOpen) $('search-input').focus();
+    if (state.searchOpen) {
+      $('search-input').focus();
+      runSearch($('search-input').value);
+    }
   };
   let searchTimer = null;
   $('search-input').addEventListener('input', () => {
@@ -2872,6 +2995,7 @@ function wire() {
     const btn = e.target.closest('button[data-prompt]');
     if (!btn) return;
     $('input').value = btn.dataset.prompt || '';
+    $('input').dispatchEvent(new Event('input'));
     $('input').focus();
   });
   // debug telemetry: localStorage flag
@@ -2895,9 +3019,22 @@ function wire() {
       setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
     }
   });
-  $('btn-settings').onclick = () => openSettings();
-  $('btn-close-settings').onclick = () => $('settings').classList.add('hidden');
-  $('btn-save-settings').onclick = () => saveSettings();
+  $('btn-settings').onclick = () => {
+    closeMobileSidebar();
+    openSettings();
+  };
+  $('btn-close-settings').onclick = () => $('settings').close();
+  $('settings-form').onsubmit = async (event) => {
+    event.preventDefault();
+    $('btn-save-settings').disabled = true;
+    try {
+      await saveSettings();
+    } catch (error) {
+      alert('Settings update failed: ' + error.message);
+    } finally {
+      $('btn-save-settings').disabled = false;
+    }
+  };
   $('file-input').onchange = async (e) => {
     await addAttachmentFiles([...e.target.files]);
     e.target.value = '';
@@ -2926,7 +3063,7 @@ function wire() {
     await addAttachmentFiles([images[0]]);
   });
   $('input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       sendMessage();
     }

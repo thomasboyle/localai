@@ -247,7 +247,7 @@ function upsertMessage(chatId, message) {
   else chat.messages.push(message);
   if ((chat.title === 'New chat' || !chat.title) && message.role === 'user' && message.content) {
     const t = String(message.content).replace(/\s+/g, ' ').trim().slice(0, 48);
-    if (t) chat.title = t + (String(message.content).trim().length > 48 ? 'â€¦' : '');
+    if (t) chat.title = t + (String(message.content).trim().length > 48 ? '\u2026' : '');
   }
   return save(chat);
 }

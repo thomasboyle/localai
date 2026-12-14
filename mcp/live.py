@@ -3151,9 +3151,11 @@ async def live_bridge_main(simulate: bool = False) -> None:
         light_context=True,
     )
     ws = A.Workspace(cfg.workdir)
+    if A.StdioServerParameters is None:
+        raise RuntimeError(f"MCP SDK not installed for {sys.executable}; install mcp[cli] or disable MCP tools")
     params = A.StdioServerParameters(
         command=sys.executable,
-        args=[str(Path(A.__file__).parent / "mcp.py")],
+        args=[init.get("server_path") or str(Path(A.__file__).parent / "mcp.py")],
         env={**os.environ, "AI_WORKSPACE": str(ws.root), "AGENT_READ_CHARS": str(cfg.inline_limit * 2),
              "AGENT_FETCH_RAW": "40000"},   # pc3ac: whole page to the excerpt, not its first 6000 chars
     )

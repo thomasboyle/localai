@@ -91,6 +91,7 @@ class AgentBridge {
 
   async start({
     pythonPath,
+    serverPath,
     agentPath,
     workdir,
     url,
@@ -105,7 +106,7 @@ class AgentBridge {
   }) {
     if (this._startPromise) return this._startPromise;
     this._startPromise = this._startInner({
-      pythonPath, agentPath, workdir, url, ctx, mode, alwaysAllow, datetime,
+      pythonPath, serverPath, agentPath, workdir, url, ctx, mode, alwaysAllow, datetime,
       simulate, noThink, maxTokens, thinkBudget,
     }).finally(() => { this._startPromise = null; });
     return this._startPromise;
@@ -122,7 +123,8 @@ class AgentBridge {
     this.status = {
       running: false,
       error: null,
-      serverPath: path.join(path.dirname(agent), 'mcp.py'),
+      pythonPath: py,
+      serverPath: opts.serverPath || path.join(path.dirname(agent), 'mcp.py'),
       agentPath: agent,
       simulate: Boolean(opts.simulate),
       live: true,
@@ -182,6 +184,7 @@ class AgentBridge {
     await new Promise((r) => setTimeout(r, 50));
     const init = {
       op: 'init',
+      server_path: this.status.serverPath,
       url: opts.url,
       workdir: opts.workdir,
       ctx: opts.ctx,

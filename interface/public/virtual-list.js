@@ -41,15 +41,22 @@ class VirtualList {
     for (let i = 0; i < items.length; i++) {
       map.set(getKey(items[i]), i);
     }
+
+  }
+
+  destroy() {
+    this.el.removeEventListener('scroll', this._onScroll);
+    if (this._raf) cancelAnimationFrame(this._raf);
   }
 
   setItems(items, { stickToBottom } = {}) {
     const nearBottom = this._nearBottom();
     this.items = items;
+    this._itemsChanged = true;
     this._rebuildIndex();
     this._prefixDirty = true;
     this._scheduleRender();
-    if (stickToBottom || nearBottom) this.scrollToBottom();
+    if (stickToBottom ?? nearBottom) this.scrollToBottom();
   }
 
   updateItem(item) {
@@ -174,10 +181,12 @@ class VirtualList {
     const nextKeys = [];
     for (let i = start; i < end; i++) nextKeys.push(this.getKey(this.items[i]));
     const same =
+      !this._itemsChanged &&
       nextKeys.length === this._visible.length &&
       nextKeys.every((k, idx) => k === this._visible[idx]);
 
     if (!same) {
+      this._itemsChanged = false;
       const used = new Set(nextKeys);
       // Reuse existing nodes; only rebuild mid children when the window changed
       const frag = document.createDocumentFragment();

@@ -64,8 +64,16 @@ function scheduleAgentWarmup(s, { force = false } = {}) {
 }
 
 async function ensureAgentBridge(s, { simulate = false } = {}) {
+  const localPython = path.join(REPO_ROOT, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  const pythonPath = (!s.mcp_python_path || s.mcp_python_path === 'python') && fs.existsSync(localPython)
+    ? localPython : s.mcp_python_path || 'python';
+  const agentPath = s.mcp_agent_path || path.join(REPO_ROOT, 'mcp', 'agent.py');
+  const serverPath = s.mcp_server_path || path.join(path.dirname(agentPath), 'mcp.py');
   if (
     agentBridge.status.running &&
+    agentBridge.status.pythonPath === pythonPath &&
+    agentBridge.status.agentPath === agentPath &&
+    agentBridge.status.serverPath === serverPath &&
     Boolean(agentBridge.status.simulate) === Boolean(simulate) &&
     agentBridge.status.live &&
     !agentBridge.stale()
@@ -78,9 +86,9 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
   const alwaysAllow = Object.entries(s.mcp_always_allow || {})
     .filter(([, v]) => v)
     .map(([k]) => k);
-  const agentPath = s.mcp_agent_path || path.join(REPO_ROOT, 'mcp', 'agent.py');
   await agentBridge.start({
-    pythonPath: s.mcp_python_path || 'python',
+    pythonPath,
+    serverPath,
     agentPath,
     workdir,
     url: 'http://127.0.0.1:' + port + '/v1',

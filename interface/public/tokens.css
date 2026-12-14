@@ -1,15 +1,15 @@
 /* Thomas palette  exact review tokens (2026-11-02) */
 :root {
-  --forest: #44624a;
-  --moss: #8ba888;
-  --sage: #c0cfb2;
-  --cream: #f1ebe1;
+  --forest: #126453;
+  --moss: #538b7b;
+  --sage: #edf2ee;
+  --cream: #fafbf8;
   --white: #fff;
-  --ink: #1f2d22;
-  --ink-muted: #4f6554;
-  --line: rgba(68, 98, 74, 0.18);
-  --hover: rgba(68, 98, 74, 0.10);
-  --active: rgba(255, 255, 255, 0.55);
+  --ink: #18332f;
+  --ink-muted: #546963;
+  --line: rgba(28, 71, 60, 0.14);
+  --hover: rgba(28, 100, 83, 0.08);
+  --active: #fff;
   --focus: 0 0 0 3px rgba(139, 168, 136, 0.45);
   --radius: 12px;
 
@@ -36,7 +36,7 @@
   --user: color-mix(in srgb, var(--sage) 75%, var(--white));
   --asst: transparent;
   --ok: var(--forest);
-  --color-danger: #5c4033;
+  --color-danger: #a63d35;
   --color-warn: #7e6c3c;
   --color-warn-text: #5c4a20;
   --danger: var(--color-danger);
@@ -50,7 +50,7 @@
   --side-hover: var(--hover);
   --side-active: var(--active);
   --side-border: var(--line);
-  --side-width: 275px;
+  --side-width: min(264px, 85vw);
   --side-row: 34px;
   --card: var(--white);
   --input-bg: var(--white);
