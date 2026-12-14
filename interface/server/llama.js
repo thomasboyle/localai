@@ -663,7 +663,19 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
  *   profiling showed +35% faster decode with graphs off), sets GGML_CUDA_DISABLE_GRAPHS='1';
  *   otherwise removes the variable (because llama.cpp checks `getenv(...) != nullptr`).
  */
-function buildChildEnv(baseEnv, binDir, { isInkling = false, disableCudaGraphs = false, moeDynTopP = null, moeDynMinK = null, platform = process.platform, cudaDirs = null } = {}) {
+function buildChildEnv(baseEnv, binDir, {
+  isInkling = false,
+  disableCudaGraphs = false,
+  moeDynTopP = null,
+  moeDynMinK = null,
+  moeCacheLoopedOnly = false,
+  moeDecodeKCore = null,
+  moeDecodeKOuter = null,
+  moeDecodeKPass0 = null,
+  moeDecodeKPass1 = null,
+  platform = process.platform,
+  cudaDirs = null,
+} = {}) {
   const childEnv = { ...(baseEnv || {}) };
   const sep = platform === 'win32' ? ';' : ':';
 
@@ -676,7 +688,22 @@ function buildChildEnv(baseEnv, binDir, { isInkling = false, disableCudaGraphs =
     if (disableCudaGraphs) {
       childEnv.GGML_CUDA_DISABLE_GRAPHS = '1';
     }
-    // Honor explicit caller/parent LLAMA_MOE_DYN_TOP_P override (e.g. =1 for exact k=8); otherwise apply plan.
+    // Honor explicit caller/parent env overrides; otherwise apply the GPU plan.
+    if (moeCacheLoopedOnly && !childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY) {
+      childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY = '1';
+    }
+    if (moeDecodeKCore != null && Number.isInteger(Number(moeDecodeKCore)) && !childEnv.LLAMA_MOE_DECODE_K_CORE) {
+      childEnv.LLAMA_MOE_DECODE_K_CORE = String(moeDecodeKCore);
+    }
+    if (moeDecodeKOuter != null && Number.isInteger(Number(moeDecodeKOuter)) && !childEnv.LLAMA_MOE_DECODE_K_OUTER) {
+      childEnv.LLAMA_MOE_DECODE_K_OUTER = String(moeDecodeKOuter);
+    }
+    if (moeDecodeKPass0 != null && Number.isInteger(Number(moeDecodeKPass0)) && !childEnv.LLAMA_MOE_DECODE_K_PASS0) {
+      childEnv.LLAMA_MOE_DECODE_K_PASS0 = String(moeDecodeKPass0);
+    }
+    if (moeDecodeKPass1 != null && Number.isInteger(Number(moeDecodeKPass1)) && !childEnv.LLAMA_MOE_DECODE_K_PASS1) {
+      childEnv.LLAMA_MOE_DECODE_K_PASS1 = String(moeDecodeKPass1);
+    }
     if (moeDynTopP != null && Number.isFinite(Number(moeDynTopP)) && Number(moeDynTopP) < 1.0 && !childEnv.LLAMA_MOE_DYN_TOP_P) {
       childEnv.LLAMA_MOE_DYN_TOP_P = String(moeDynTopP);
     }
@@ -730,12 +757,13 @@ function isPascalOrOlderGpu(vramInfo) {
 const INKLING2_MINI_A21_GPU_CORES = 4;
 
 /**
- * Inkling 2 Mini launch profile — Expert-Granular Dynamic Core-12 (2x VRAM efficiency):
- * - Instead of statically locking 4-6 layers (wasting ~50% of VRAM on cold tail experts), packs
- *   ALL available VRAM into a persistent dedicated MoE cache + full T<=2 borrowed `-ub 2048` compute
- *   scratch (~850 MiB) + CUDA `n_zero=0` negative-slot skipping across ALL 12 looped core layers
- *   (`blk.6..17`, 36 virtual layers = 75% of model) while keeping 3x core persistent across prefill.
- * - On 16+ GiB GPUs (>= 11500 MiB free), fits all 12 core layers statically (`core12`).
+ * Inkling 2 Mini launch profile — Static-Core-First + Zero-Sync #33963 In-Graph Borrowed Core:
+ * - Profiling proved static GPU core layers beat dynamic core0 by avoiding ~0.40 ms/layer WDDM
+ *   host-sync tax. Packs as many static looped-core layers as fit (core4..core7 on 8 GiB, core12
+ *   on 16+ GiB) at 100% exact k=8, then runs ALL remaining looped-core layers (`blk.12..17` / `13..17`)
+ *   through zero-sync `#33963` in-graph GPU cache (`cpu_share=0`, `LLAMA_MOE_CACHE_LOOPED_ONLY=1`)
+ *   so all 36 core virtual layers execute as ONE uninterrupted GPU graph.
+ * - Outer 1x prelude/epilogue layers run cleanly on CPU with GPU-native decode k_eff (prefill stays k=8).
  */
 function chooseInkling2MiniGpuPlan({
   freeVramMib = null,
@@ -750,46 +778,29 @@ function chooseInkling2MiniGpuPlan({
   const ubatch = 2048;
   const batch = 2048;
   const computeMib = 1180; // Measured A28 (#33256, GGML_SCHED_HOST_PREFETCH=0) compute + CUDA runtime overhead
-  const kvType = (free != null && free >= 5600 && ctxNum <= 16384) ? 'q8_0' : 'q4_0';
+  const kvType = (free != null && free >= 5500 && ctxNum <= 16384) ? 'q8_0' : 'q4_0';
   const kvMib = Math.round((kvType === 'q8_0' ? 344 : 160) * ctxScale);
+  const safetyMarginMib = 320;
 
-  // 16+ GiB GPU: fit all 12 looped core layers statically + borrow-only for prelude/epilogue
-  if (free != null && free >= 11500 && ctxNum <= 16384) {
-    const gpuCoreCount = 12;
-    const moeCacheMib = -1;
-    const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + computeMib);
-    return {
-      profile: 'a21',
-      gpuCoreCount,
-      kvType,
-      ubatch,
-      batch,
-      moeCacheMib,
-      moeCacheCpuShare: 0.72,
-      moeDynTopP: 0.65,
-      moeDynMinK: 2,
-      specDecode: false,
-      opOffload: true,
-      estCudaMib,
-      budgetMib: Math.round(free),
-      moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
-    };
-  }
-
-  // 8 GiB GP104 (Dynamic Core-12): expert-granular persistent cache + full T<=2 borrowed scratch (~850 MiB).
-  // Leaves ~384 MiB WDDM safety headroom; floors to borrow-only (-1) if VRAM is critically tight.
-  const gpuCoreCount = 0;
-  const safetyMarginMib = 384;
-  let moeCacheMib = 2048; // safe default when nvidia-smi is unavailable
+  let gpuCoreCount = INKLING2_MINI_A21_GPU_CORES;
+  let moeCacheMib = -1; // borrow-only (~850 MiB T<=2 borrowed scratch)
   if (free != null) {
-    const availForCache = free - nonMoeGpuMib - kvMib - computeMib - safetyMarginMib;
-    const rounded = Math.floor(availForCache / 64) * 64;
-    moeCacheMib = rounded >= 512 ? Math.min(rounded, 6144) : -1;
+    const budget = free - nonMoeGpuMib - kvMib - computeMib - safetyMarginMib;
+    gpuCoreCount = Math.max(INKLING2_MINI_A21_GPU_CORES, Math.min(12, Math.floor(budget / coreLayerMib)));
+    if (gpuCoreCount < 12) {
+      const rem = budget - gpuCoreCount * coreLayerMib;
+      const extraCache = Math.floor(rem / 64) * 64;
+      moeCacheMib = extraCache >= 256 ? Math.min(extraCache, 1024) : -1;
+    } else {
+      moeCacheMib = 0; // all 12 core layers are static in VRAM
+    }
   }
-  const moeCacheCpuShare = 0.72; // DDR4 (~30 GB/s) vs PCIe Gen3 x16 H2D (~12.5 GB/s) co-execution equilibrium
-  const moeDynTopP = 0.65;       // Cache-Aware Dynamic-k (decode-only, free GPU hits preserved, exact weight renorm)
-  const moeDynMinK = 2;
-  const estCudaMib = Math.round(nonMoeGpuMib + kvMib + Math.max(0, moeCacheMib) + computeMib);
+
+  const moeCacheCpuShare = 0.0; // enables #33963 zero-sync in-graph GPU lookup + overlapped async fill
+  const moeCacheLoopedOnly = gpuCoreCount < 12;
+  const moeDecodeKCore = 3;
+  const moeDecodeKOuter = 2;
+  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + computeMib);
   return {
     profile: 'a21',
     gpuCoreCount,
@@ -798,8 +809,11 @@ function chooseInkling2MiniGpuPlan({
     batch,
     moeCacheMib,
     moeCacheCpuShare,
-    moeDynTopP,
-    moeDynMinK,
+    moeCacheLoopedOnly,
+    moeDecodeKCore,
+    moeDecodeKOuter,
+    moeDynTopP: null,
+    moeDynMinK: null,
     specDecode: false,
     opOffload: true,
     estCudaMib,
@@ -1391,6 +1405,9 @@ async function selectModel(settings, modelPath, mmprojPath) {
     const childEnv = buildChildEnv(process.env, binDir, {
       isInkling: inklingInfo.isInkling,
       disableCudaGraphs,
+      moeCacheLoopedOnly: Boolean(gpuPlan?.moeCacheLoopedOnly),
+      moeDecodeKCore: gpuPlan?.moeDecodeKCore ?? null,
+      moeDecodeKOuter: gpuPlan?.moeDecodeKOuter ?? null,
       moeDynTopP: gpuPlan?.moeDynTopP ?? null,
       moeDynMinK: gpuPlan?.moeDynMinK ?? null,
     });

@@ -286,44 +286,52 @@ describe('llama launch environment & args', () => {
     assert.equal(mmArgs.filter((a) => a === '--checkpoint-min-step').length, 1);
   });
 
-  it('plans Expert-Granular Dynamic Core-12 on 8 GiB GP104 and static core12 on 16 GiB GPUs', () => {
+  it('plans static-core-first + zero-sync #33963 looped-core cache across 8 GiB and 16 GiB GPUs', () => {
     const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 12 };
-    // Tight 8 GiB desktop (5202 MiB free): Dynamic Core-12 (core0 + ~2176 MiB persistent + ~850 MiB T<=2 borrow)
+    // Tight 8 GiB desktop (5202 MiB free): core4 static + Q4_0 KV + borrow-only #33963 (c0)
     const tightPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 5202, ctx: 8192, layout });
     assert.equal(tightPlan.profile, 'a21');
-    assert.equal(tightPlan.gpuCoreCount, 0);
+    assert.equal(tightPlan.gpuCoreCount, 4);
     assert.equal(tightPlan.kvType, 'q4_0');
     assert.equal(tightPlan.ubatch, 2048);
     assert.equal(tightPlan.batch, 2048);
-    assert.ok(tightPlan.moeCacheMib >= 2048, `expected >= 2048 MiB persistent cache, got ${tightPlan.moeCacheMib}`);
-    assert.equal(tightPlan.moeCacheCpuShare, 0.72);
-    assert.equal(tightPlan.moeDynTopP, 0.65);
-    assert.equal(tightPlan.moeDynMinK, 2);
+    assert.equal(tightPlan.moeCacheMib, -1);
+    assert.equal(tightPlan.moeCacheCpuShare, 0);
+    assert.equal(tightPlan.moeCacheLoopedOnly, true);
+    assert.equal(tightPlan.moeDecodeKCore, 3);
+    assert.equal(tightPlan.moeDecodeKOuter, 2);
     assert.equal(tightPlan.specDecode, false);
     assert.equal(tightPlan.opOffload, true);
-    assert.equal(tightPlan.moeOt, llama.buildInkling2MiniMoeOt(0));
-    assert.ok(tightPlan.estCudaMib <= 5202 - 320, `expected WDDM-safe estCudaMib, got ${tightPlan.estCudaMib}`);
+    assert.equal(tightPlan.moeOt, llama.buildInkling2MiniMoeOt(4));
 
-    // 6455 MiB free desktop (A38 snapshot): Dynamic Core-12 + q8_0 KV + ~3264 MiB persistent + ~850 MiB borrowed (~4.1 GiB pool)
+    // 6247 MiB free desktop (A38 snapshot): core5 + Q8_0 KV + persistent cache + #33963 borrowed scratch
+    const midPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6247, ctx: 8192, layout });
+    assert.equal(midPlan.gpuCoreCount, 5);
+    assert.equal(midPlan.kvType, 'q8_0');
+    assert.ok(midPlan.moeCacheMib >= 384, `expected >= 384 MiB persistent cache, got ${midPlan.moeCacheMib}`);
+    assert.ok(midPlan.estCudaMib <= 6247 - 256);
+
+    // 6455 MiB free desktop: core6 + Q8_0 KV + borrow-only #33963
     const desktopPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6455, ctx: 8192, layout });
-    assert.equal(desktopPlan.gpuCoreCount, 0);
+    assert.equal(desktopPlan.gpuCoreCount, 6);
     assert.equal(desktopPlan.kvType, 'q8_0');
-    assert.ok(desktopPlan.moeCacheMib >= 3200, `expected >= 3200 MiB persistent cache, got ${desktopPlan.moeCacheMib}`);
-    assert.ok(desktopPlan.estCudaMib <= 6455 - 320);
+    assert.equal(desktopPlan.moeCacheCpuShare, 0);
+    assert.equal(desktopPlan.moeCacheLoopedOnly, true);
+    assert.ok(desktopPlan.estCudaMib <= 6455 - 256);
 
     // 16 GiB GPU: fits all 12 static core layers cleanly
     const bigGpuPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 14500, ctx: 8192, layout });
     assert.equal(bigGpuPlan.gpuCoreCount, 12);
     assert.equal(bigGpuPlan.kvType, 'q8_0');
-    assert.equal(bigGpuPlan.moeCacheMib, -1);
+    assert.equal(bigGpuPlan.moeCacheMib, 0);
+    assert.equal(bigGpuPlan.moeCacheLoopedOnly, false);
     assert.equal(bigGpuPlan.moeOt, llama.buildInkling2MiniMoeOt(12));
 
-    // Large context (32K) stays WDDM-safe with Q4_0 KV + smaller persistent cache
+    // Large context (32K) stays WDDM-safe with Q4_0 KV
     const bigCtxPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6378, ctx: 32768, layout });
     assert.equal(bigCtxPlan.profile, 'a21');
-    assert.equal(bigCtxPlan.gpuCoreCount, 0);
     assert.equal(bigCtxPlan.kvType, 'q4_0');
-    assert.ok(bigCtxPlan.estCudaMib <= 6378 - 320);
+    assert.ok(bigCtxPlan.estCudaMib <= 6378 - 256);
   });
 
   it('auto-detects sidecar DSpark mainline drafter for Inkling 2 Mini with n_max=1', () => {

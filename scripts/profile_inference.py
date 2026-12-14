@@ -52,6 +52,7 @@ DEFAULT_INKLING_MINI_OT = r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU,token_e
 CORE4_INKLING_MINI_OT = r"blk\.([0-5]|1[0-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE5_INKLING_MINI_OT = r"blk\.([0-5]|1[1-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE6_INKLING_MINI_OT = r"blk\.([0-5]|1[2-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
+CORE7_INKLING_MINI_OT = r"blk\.([0-5]|1[3-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 ALL_CPU_MOE_OT = r"blk\.\d+\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 
 # GGML tensor type table (subset covering all common + Inkling 2 types): id -> (name, block_size, bytes_per_block)
@@ -1596,6 +1597,114 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
                 "--moe-cache-mib", "3584", "--moe-cache-cpu-share", "0.72",
             ],
             "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A43_30tps_core7_ingraph_k4_outer3",
+            "desc": "30tps: core7 (21/48 exact k=8) + zero-sync #33963 in-graph borrowed blk.13..17 (k=4) + pure CPU outer (k=3)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_DISABLE_GRAPHS": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_DECODE_K_CORE": "4",
+                "LLAMA_MOE_DECODE_K_OUTER": "3",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A44_30tps_core6_cache512_ingraph_k3_outer2",
+            "desc": "30tps: core6 (18/48 exact k=8) + 512M+borrow #33963 zero-sync in-graph blk.12..17 (k=3) + pure CPU outer (k=2)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE6_INKLING_MINI_OT,
+                "--moe-cache-mib", "512", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_DISABLE_GRAPHS": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_DECODE_K_CORE": "3",
+                "LLAMA_MOE_DECODE_K_OUTER": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A45_30tps_core7_ingraph_p0k2_p1k3_p2k4_outer2",
+            "desc": "30tps progressive-loop: core7 (k=8) + #33963 zero-sync blk.13..17 (pass0=k2, pass1=k3, pass2=k4) + CPU outer (k=2)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_DISABLE_GRAPHS": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_DECODE_K_CORE": "4",
+                "LLAMA_MOE_DECODE_K_PASS0": "2",
+                "LLAMA_MOE_DECODE_K_PASS1": "3",
+                "LLAMA_MOE_DECODE_K_OUTER": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A46_30tps_core6_cache512_ingraph_k4_outer4",
+            "desc": "30tps high-fidelity: core6 (k=8) + 512M+borrow #33963 zero-sync blk.12..17 (k=4) + CPU outer (k=4)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE6_INKLING_MINI_OT,
+                "--moe-cache-mib", "512", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_DISABLE_GRAPHS": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_DECODE_K_CORE": "4",
+                "LLAMA_MOE_DECODE_K_OUTER": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A47_30tps_core6_cache512_ingraph_lossless",
+            "desc": "100% lossless zero-sync #33963 control: core6 + 512M+borrow #33963 in-graph blk.12..17 (k=8) + CPU outer (k=8)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE6_INKLING_MINI_OT,
+                "--moe-cache-mib", "512", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_DISABLE_GRAPHS": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A48_30tps_core7_ingraph_k2_outer2",
+            "desc": "30tps max-velocity: core7 (21/48 exact k=8) + #33963 zero-sync blk.13..17 (k=2) + CPU outer (k=2)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_DISABLE_GRAPHS": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_DECODE_K_CORE": "2",
+                "LLAMA_MOE_DECODE_K_OUTER": "2",
+            },
             "warmup_tokens": 128,
         },
     ]

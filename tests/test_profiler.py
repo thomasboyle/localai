@@ -186,3 +186,13 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert a39["args"][a39["args"].index("--moe-cache-mib") + 1] == "3584"
     assert a39["env"]["LLAMA_MOE_DYN_TOP_P"] == "0.65"
     assert "LLAMA_MOE_DYN_TOP_P" not in cases["A42_vram2x_dyn12_3584_q8kv_lossless_c72"]["env"]
+    a44 = cases["A44_30tps_core6_cache512_ingraph_k3_outer2"]
+    assert a44["args"][a44["args"].index("--moe-cache-cpu-share") + 1] == "0.0"
+    assert a44["env"]["LLAMA_MOE_CACHE_LOOPED_ONLY"] == "1"
+    assert a44["env"]["LLAMA_MOE_DECODE_K_CORE"] == "3"
+    assert a44["env"]["LLAMA_MOE_DECODE_K_OUTER"] == "2"
+    a45 = cases["A45_30tps_core7_ingraph_p0k2_p1k3_p2k4_outer2"]
+    assert a45["args"][a45["args"].index("-ot") + 1] == MOD.CORE7_INKLING_MINI_OT
+    assert a45["env"]["LLAMA_MOE_DECODE_K_PASS0"] == "2"
+    assert "A47_30tps_core6_cache512_ingraph_lossless" in cases
+    assert "A48_30tps_core7_ingraph_k2_outer2" in cases
