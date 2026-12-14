@@ -1,0 +1,8 @@
+0.00.138.656 I srv  llama_server: initializing ...
+0.00.138.890 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.143.242 I srv  init_listene: The UI is disabled
+0.00.143.246 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.146.249 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.164.059 I srv    load_model: loading model 'D:\C++\LocalAI\localai\models\Inkling-2-Mini-UD-Q4_K_M.gguf'
+0.00.551.430 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+D:\C++\LocalAI\localai\llama.cpp\ggml\src\ggml-backend.cpp:346: GGML_ASSERT(buffer) failed
