@@ -208,6 +208,23 @@ describe('llama launch environment & args', () => {
     });
     assert.equal(pascalEnv.GGML_CUDA_DISABLE_GRAPHS, '1');
     assert.equal('GGML_CUDA_DISABLE_FUSION' in pascalEnv, false);
+
+    const pascalOptEnv = llama.buildChildEnv(baseEnv, 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin', {
+      isInkling: true,
+      disableCudaGraphs: false,
+      allowPascalGraphs: true,
+      allowPascalFusion: true,
+      inklingLoopPasses: 2,
+      moeDecodeKGpuPass0: 4,
+      platform: 'win32',
+      cudaDirs: [],
+    });
+    assert.equal(pascalOptEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
+    assert.equal(pascalOptEnv.GGML_CUDA_ALLOW_PASCAL_FUSION, '1');
+    assert.equal(pascalOptEnv.LLAMA_INKLING_LOOP_PASSES, '2');
+    assert.equal(pascalOptEnv.LLAMA_MOE_DECODE_K_GPU_PASS0, '4');
+    assert.equal('GGML_CUDA_DISABLE_GRAPHS' in pascalOptEnv, false);
+
     assert.equal(llama.isPascalOrOlderGpu({ computeCap: 6.1, name: 'GTX 1070 Ti' }), true);
     assert.equal(llama.isPascalOrOlderGpu({ computeCap: 8.6, name: 'RTX 3070' }), false);
   });
@@ -300,8 +317,10 @@ describe('llama launch environment & args', () => {
     assert.equal(tightPlan.moeCacheLoopedOnly, true);
     assert.equal(tightPlan.moeCacheAffinityBonus, 0.06);
     assert.equal(tightPlan.allowPascalGraphs, true);
+    assert.equal(tightPlan.allowPascalFusion, true);
     assert.equal(tightPlan.moeDecodeKCore, 2);
     assert.equal(tightPlan.moeDecodeKOuter, 2);
+    assert.equal(tightPlan.moeDecodeKGpuPass0, 4);
     assert.equal(tightPlan.specDecode, false);
     assert.equal(tightPlan.opOffload, true);
     assert.equal(tightPlan.moeOt, llama.buildInkling2MiniMoeOt(4));

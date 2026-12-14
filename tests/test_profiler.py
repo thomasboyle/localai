@@ -200,3 +200,14 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert "GGML_CUDA_DISABLE_GRAPHS" not in cases["A50_a48_plus_pascal_graphs"]["env"]
     assert cases["A52_30tps_a48_graphs_affinity_06"]["env"]["LLAMA_MOE_CACHE_AFFINITY_BONUS"] == "0.06"
     assert cases["A54_30tps_pure_gpu_48L_single_graph"]["env"]["LLAMA_MOE_CACHE_BORROW_ALL"] == "1"
+    assert cases["A55_50tps_a53_pascal_fusion"]["env"]["GGML_CUDA_ALLOW_PASCAL_FUSION"] == "1"
+    assert cases["A56_50tps_loop2_core7_k2_fusion_graphs"]["env"]["LLAMA_INKLING_LOOP_PASSES"] == "2"
+    a57 = cases["A57_50tps_loop2_core8_ub1024_k1o_k2c_k4g"]
+    assert a57["args"][a57["args"].index("-ot") + 1] == MOD.CORE8_INKLING_MINI_OT
+    assert a57["env"]["LLAMA_MOE_DECODE_K_OUTER"] == "1"
+    a58 = cases["A58_50tps_loop1_core8_k2_gpu8_fusion_graphs"]
+    assert a58["env"]["LLAMA_INKLING_LOOP_PASSES"] == "1"
+    assert a58["env"]["LLAMA_MOE_DECODE_K"] == "2"
+    a60 = cases["A60_50tps_loop1_core9_ub1024_pure_gpu_1graph"]
+    assert a60["args"][a60["args"].index("-ot") + 1] == MOD.CORE9_INKLING_MINI_OT
+    assert a60["env"]["LLAMA_MOE_CACHE_BORROW_ALL"] == "1"

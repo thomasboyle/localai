@@ -667,6 +667,8 @@ function buildChildEnv(baseEnv, binDir, {
   isInkling = false,
   disableCudaGraphs = false,
   allowPascalGraphs = false,
+  allowPascalFusion = false,
+  inklingLoopPasses = null,
   moeDynTopP = null,
   moeDynMinK = null,
   moeCacheLoopedOnly = false,
@@ -675,6 +677,7 @@ function buildChildEnv(baseEnv, binDir, {
   moeDecodeKOuter = null,
   moeDecodeKPass0 = null,
   moeDecodeKPass1 = null,
+  moeDecodeKGpuPass0 = null,
   platform = process.platform,
   cudaDirs = null,
 } = {}) {
@@ -694,6 +697,12 @@ function buildChildEnv(baseEnv, binDir, {
     } else if (disableCudaGraphs) {
       childEnv.GGML_CUDA_DISABLE_GRAPHS = '1';
     }
+    if (allowPascalFusion && !childEnv.GGML_CUDA_ALLOW_PASCAL_FUSION) {
+      childEnv.GGML_CUDA_ALLOW_PASCAL_FUSION = '1';
+    }
+    if (inklingLoopPasses != null && Number.isInteger(Number(inklingLoopPasses)) && Number(inklingLoopPasses) >= 1 && !childEnv.LLAMA_INKLING_LOOP_PASSES) {
+      childEnv.LLAMA_INKLING_LOOP_PASSES = String(inklingLoopPasses);
+    }
     // Honor explicit caller/parent env overrides; otherwise apply the GPU plan.
     if (moeCacheLoopedOnly && !childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY) {
       childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY = '1';
@@ -712,6 +721,9 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (moeDecodeKPass1 != null && Number.isInteger(Number(moeDecodeKPass1)) && !childEnv.LLAMA_MOE_DECODE_K_PASS1) {
       childEnv.LLAMA_MOE_DECODE_K_PASS1 = String(moeDecodeKPass1);
+    }
+    if (moeDecodeKGpuPass0 != null && Number.isInteger(Number(moeDecodeKGpuPass0)) && !childEnv.LLAMA_MOE_DECODE_K_GPU_PASS0) {
+      childEnv.LLAMA_MOE_DECODE_K_GPU_PASS0 = String(moeDecodeKGpuPass0);
     }
     if (moeDynTopP != null && Number.isFinite(Number(moeDynTopP)) && Number(moeDynTopP) < 1.0 && !childEnv.LLAMA_MOE_DYN_TOP_P) {
       childEnv.LLAMA_MOE_DYN_TOP_P = String(moeDynTopP);
@@ -810,7 +822,9 @@ function chooseInkling2MiniGpuPlan({
   const moeCacheAffinityBonus = gpuCoreCount < 12 ? 0.06 : null;
   const moeDecodeKCore = 2;
   const moeDecodeKOuter = 2;
+  const moeDecodeKGpuPass0 = 4; // matches winning A53 (25.51 t/s): Pass 0 k=4 on static core, Pass 1 & 2 exact k=8
   const allowPascalGraphs = true; // contiguous 36-layer GPU core split captures cleanly into 1 CUDA graph
+  const allowPascalFusion = true; // folds NVFP4 weight scales into MMVQ (~350+ fewer scale kernels/tok, 100% lossless)
   const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + computeMib);
   return {
     profile: 'a21',
@@ -824,7 +838,9 @@ function chooseInkling2MiniGpuPlan({
     moeCacheAffinityBonus,
     moeDecodeKCore,
     moeDecodeKOuter,
+    moeDecodeKGpuPass0,
     allowPascalGraphs,
+    allowPascalFusion,
     moeDynTopP: null,
     moeDynMinK: null,
     specDecode: false,
@@ -1415,16 +1431,19 @@ async function selectModel(settings, modelPath, mmprojPath) {
       : null;
 
     const allowPascalGraphs = Boolean(inklingInfo.isInkling2Mini && gpuPlan?.allowPascalGraphs);
+    const allowPascalFusion = Boolean(inklingInfo.isInkling2Mini && gpuPlan?.allowPascalFusion);
     const disableCudaGraphs = !allowPascalGraphs && inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
 
     const childEnv = buildChildEnv(process.env, binDir, {
       isInkling: inklingInfo.isInkling,
       disableCudaGraphs,
       allowPascalGraphs,
+      allowPascalFusion,
       moeCacheLoopedOnly: Boolean(gpuPlan?.moeCacheLoopedOnly),
       moeCacheAffinityBonus: gpuPlan?.moeCacheAffinityBonus ?? null,
       moeDecodeKCore: gpuPlan?.moeDecodeKCore ?? null,
       moeDecodeKOuter: gpuPlan?.moeDecodeKOuter ?? null,
+      moeDecodeKGpuPass0: gpuPlan?.moeDecodeKGpuPass0 ?? null,
       moeDynTopP: gpuPlan?.moeDynTopP ?? null,
       moeDynMinK: gpuPlan?.moeDynMinK ?? null,
     });

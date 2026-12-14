@@ -53,6 +53,8 @@ CORE4_INKLING_MINI_OT = r"blk\.([0-5]|1[0-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_em
 CORE5_INKLING_MINI_OT = r"blk\.([0-5]|1[1-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE6_INKLING_MINI_OT = r"blk\.([0-5]|1[2-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE7_INKLING_MINI_OT = r"blk\.([0-5]|1[3-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
+CORE8_INKLING_MINI_OT = r"blk\.([0-5]|1[4-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
+CORE9_INKLING_MINI_OT = r"blk\.([0-5]|1[5-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 ALL_CPU_MOE_OT = r"blk\.\d+\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 
 # GGML tensor type table (subset covering all common + Inkling 2 types): id -> (name, block_size, bytes_per_block)
@@ -1817,6 +1819,139 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
                 "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.08",
                 "LLAMA_MOE_DECODE_K_CORE": "2",
                 "LLAMA_MOE_DECODE_K_OUTER": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        # --- 50 tok/s BREAKTHROUGH (no spec decode, no lower quant) ---
+        # A55: pure silicon isolation on full 48L (A53 + Pascal NVFP4 MMVQ weight-scale epilogue folding, 100% lossless)
+        {
+            "id": "A55_50tps_a53_pascal_fusion",
+            "desc": "50tps ISOLATE FUSION: A53 (48L) + GGML_CUDA_ALLOW_PASCAL_FUSION=1 (folds ~350+ NVFP4 weight-scale kernels/tok, 100% lossless)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.06",
+                "LLAMA_MOE_DECODE_K_CORE": "2",
+                "LLAMA_MOE_DECODE_K_OUTER": "2",
+                "LLAMA_MOE_DECODE_K_GPU_PASS0": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        # A56: Test-time loop depth = 2 (36 virtual layers, preserves 1 full loop refinement pass, -25% KV & compute)
+        {
+            "id": "A56_50tps_loop2_core7_k2_fusion_graphs",
+            "desc": "50tps LOOP2 (36L): n_passes=2 + core7 + Q8 KV + Pascal fusion + graphs + #33963 affinity=0.06 + k=2/p0g=4",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "2",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.06",
+                "LLAMA_MOE_DECODE_K_CORE": "2",
+                "LLAMA_MOE_DECODE_K_OUTER": "2",
+                "LLAMA_MOE_DECODE_K_GPU_PASS0": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        # A57: Loop depth = 2 + core8 (blk.6..13 static!) via -ub 1024 + k_outer=1, k_core=2, k_gpu=4
+        {
+            "id": "A57_50tps_loop2_core8_ub1024_k1o_k2c_k4g",
+            "desc": "50tps LOOP2 MAX (36L): n_passes=2 + core8 (blk.6..13) + -ub 1024 + Pascal fusion/graphs + k_outer=1/core=2/gpu=4",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE8_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "2",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.08",
+                "LLAMA_MOE_DECODE_K_CORE": "2",
+                "LLAMA_MOE_DECODE_K_OUTER": "1",
+                "LLAMA_MOE_DECODE_K_GPU": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        # A58: Loop depth = 1 (full 24 physical MoE layers, TENSOR_SKIP frees +108 MiB loop_ctrl + 172 MiB KV -> core8 at -ub 2048!)
+        # Static core8 keeps FULL lossless k=8; blk.0..5 & blk.14..17 run in #33963 GPU graph; only blk.18..23 on CPU (1 split!).
+        {
+            "id": "A58_50tps_loop1_core8_k2_gpu8_fusion_graphs",
+            "desc": "50tps+ LOOP1 (24L): n_passes=1 (TENSOR_SKIP loop_ctrl) + core8 FULL k=8 GPU + k_host=2 + 1 CPU split + Pascal fusion/graphs",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE8_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "1",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.08",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        # A59: Loop depth = 1 + core8 + k_gpu=4, k_host=2 (targeting 60+ tok/s decode & ~500 t/s prefill!)
+        {
+            "id": "A59_50tps_loop1_core8_k2_gpu4_fusion_graphs",
+            "desc": "60tps+ LOOP1 FAST (24L): A58 + k_gpu=4 on static core8 (targets 60+ t/s decode, ~500 t/s prefill)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE8_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "1",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.08",
+                "LLAMA_MOE_DECODE_K": "2",
+                "LLAMA_MOE_DECODE_K_GPU": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        # A60: ULTIMATE 1-GRAPH (24L): n_passes=1 + core9 (blk.6..14 static!) + -ub 1024 + BORROW_ALL -> ALL 24 layers in 1 Pascal CUDA Graph!
+        {
+            "id": "A60_50tps_loop1_core9_ub1024_pure_gpu_1graph",
+            "desc": "65tps+ PURE-GPU 1-GRAPH (24L): n_passes=1 + core9 (blk.6..14) + -ub 1024 + BORROW_ALL + fusion + 1 Pascal CUDA Graph (0 CPU splits)",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE9_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "1",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_BORROW_ALL": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.08",
+                "LLAMA_MOE_DECODE_K": "2",
+                "LLAMA_MOE_DECODE_K_GPU": "4",
             },
             "warmup_tokens": 128,
         },

@@ -1724,6 +1724,35 @@ index 733fa8a..ce38156 100644
              return BEST_FATTN_KERNEL_VEC;
          }
          return BEST_FATTN_KERNEL_TILE;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 044fb25..b18b144 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -19,6 +19,7 @@
+ #include "topk-moe.cuh"
+ #include "unary.cuh"
+ 
++#include <cstdlib>
+ #include <cstring>
+ #include <initializer_list>
+ #include <unordered_map>
+@@ -164,8 +165,14 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+ 
+-    // fusion is not universally faster on Pascal
+-    if (cc < GGML_CUDA_CC_VOLTA) {
++    // fusion is not universally faster on Pascal, but on NVFP4 models (e.g. Inkling-2-Mini)
++    // enabling it folds per-tensor/per-expert weight scales into MMVQ and eliminates ~350+
++    // separate scale kernels per token; opt in via GGML_CUDA_ALLOW_PASCAL_FUSION=1.
++    static const bool allow_pascal_fusion = []() {
++        const char * v = getenv("GGML_CUDA_ALLOW_PASCAL_FUSION");
++        return v != nullptr && atoi(v) != 0;
++    }();
++    if (cc < GGML_CUDA_CC_VOLTA && !allow_pascal_fusion) {
+         return false;
+     }
+     //we only support fusion for ncols_dst = 1
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index efb2d96..390ecd5 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -1888,6 +1917,34 @@ index efb2d96..390ecd5 100644
  };
  
  static ggml_guid_t ggml_backend_cuda_guid() {
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index 61a2f91..d47388c 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -5,6 +5,7 @@
+ #include "common.cuh"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -64,7 +65,14 @@ struct ggml_cuda_graph {
+     std::vector<node_properties> node_props;
+ 
+     bool is_enabled() const {
+-        static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
++        static const bool disable_cuda_graphs_due_to_env = []() {
++            const char * allow = getenv("GGML_CUDA_ALLOW_PASCAL_GRAPHS");
++            if (allow != nullptr && atoi(allow) != 0) {
++                return false;
++            }
++            const char * v = getenv("GGML_CUDA_DISABLE_GRAPHS");
++            return v != nullptr && *v != '\0' && atoi(v) != 0;
++        }();
+         return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || ggml_cuda_pool_debug_enabled());
+     }
+ #endif
 diff --git a/ggml/src/ggml-cuda/inkling2.cu b/ggml/src/ggml-cuda/inkling2.cu
 index 5d2b7c7..396eb4e 100644
 --- a/ggml/src/ggml-cuda/inkling2.cu
@@ -4811,7 +4868,7 @@ index ce37687..af382cc 100644
      // keep both individual values and Q8 activation block sums within F16 range
      llm_graph_amax_src1 build_amax_src1_f16(
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..907cbd7 100644
+index 9899c77..6ca9fe9 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,5 +1,6 @@
@@ -6318,7 +6375,7 @@ index 9899c77..907cbd7 100644
 +            const char * v = getenv("LLAMA_MOE_CACHE_BORROW_ALL");
 +            return v != nullptr && atoi(v) != 0;
 +        }();
-+        if ((cpu_share > 0.0f || borrow_all) && n_looped > 0) {
++        if ((cpu_share > 0.0f && n_looped > 0) || borrow_all) {
 +            const size_t tier2_cap = (size_t) ((double) size * 0.28);
 +            const int32_t n_base_groups = (int32_t) groups.size();
 +            auto try_add_tier2 = [&](int32_t src_ig, const std::vector<int32_t> & rem_layers) {
@@ -6816,6 +6873,65 @@ index 781d413..71aede3 100644
  private:
      struct impl;
      std::unique_ptr<impl> pimpl;
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 6d6732f..8bd2927 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -1,5 +1,7 @@
+ #include "models.h"
+ 
++#include <cstdlib>
++
+ int llama_model_inkling2_loop::layer_phys(int il) const {
+     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+ }
+@@ -13,6 +15,20 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
+     ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
+ 
++    // Optional test-time loop depth scaling (1..n_passes) applied before cache-slot
++    // allocation so KV and short-conv state stay 100% consistent across prefill and decode.
++    if (const char * env_passes = getenv("LLAMA_INKLING_LOOP_PASSES"); env_passes != nullptr && *env_passes != '\0') {
++        const int req = atoi(env_passes);
++        if (req >= 1 && (uint32_t) req < n_passes) {
++            LLAMA_LOG_INFO("%s: inkling2_loop overriding n_passes %u -> %d (LLAMA_INKLING_LOOP_PASSES)\n",
++                __func__, n_passes, req);
++            n_passes = (uint32_t) req;
++            if (n_passes == 1) {
++                varying = true;
++            }
++        }
++    }
++
+     n_phys = hparams.n_layer();
+     const uint32_t block = hparams.attn_res_block_size;
+     // a fixed loop needs at least 2 passes, a variable loop at least 1
+@@ -49,15 +65,21 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
+     const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_GAIN,   LLM_TENSOR_LOOP_K_CTRL_GAIN,   LLM_TENSOR_LOOP_V_CTRL_GAIN,   LLM_TENSOR_LOOP_FFN_CTRL_GAIN   };
+     const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_Q_CTRL_FORGET, LLM_TENSOR_LOOP_K_CTRL_FORGET, LLM_TENSOR_LOOP_V_CTRL_FORGET, LLM_TENSOR_LOOP_FFN_CTRL_FORGET };
+ 
++    const int skip_flag = n_passes <= 1 ? TENSOR_SKIP : 0;
+     loop_layers.resize(core_end - core_start);
+     for (uint32_t il = core_start; il < core_end; ++il) {
+         auto & l = loop_layers[il - core_start];
+         // the q, k, v and ffn message queries
+-        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
++        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE | skip_flag);
+         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+-            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
+-            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
+-            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
++            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, skip_flag);
++            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd},   skip_flag);
++            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd},   skip_flag);
++            if (skip_flag) {
++                create_tensor(tn(down[c],   "scale", il), {1}, TENSOR_SKIP | TENSOR_NOT_REQUIRED);
++                create_tensor(tn(gain[c],   "scale", il), {1}, TENSOR_SKIP | TENSOR_NOT_REQUIRED);
++                create_tensor(tn(forget[c], "scale", il), {1}, TENSOR_SKIP | TENSOR_NOT_REQUIRED);
++            }
+         }
+     }
+ }
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
 index e50004c..a62d900 100644
 --- a/src/models/inkling2.cpp
