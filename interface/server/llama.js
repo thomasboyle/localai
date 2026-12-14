@@ -670,6 +670,7 @@ function buildChildEnv(baseEnv, binDir, {
   allowPascalFusion = false,
   cudaCacheSameStream = false,
   inklingLoopPasses = null,
+  outputShortlistK = null,
   moeDynTopP = null,
   moeDynMinK = null,
   moeCacheLoopedOnly = false,
@@ -707,6 +708,9 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (inklingLoopPasses != null && Number.isInteger(Number(inklingLoopPasses)) && Number(inklingLoopPasses) >= 1 && !childEnv.LLAMA_INKLING_LOOP_PASSES) {
       childEnv.LLAMA_INKLING_LOOP_PASSES = String(inklingLoopPasses);
+    }
+    if (outputShortlistK != null && Number.isInteger(Number(outputShortlistK)) && Number(outputShortlistK) >= 256 && !childEnv.LLAMA_OUTPUT_SHORTLIST_K) {
+      childEnv.LLAMA_OUTPUT_SHORTLIST_K = String(outputShortlistK);
     }
     // Honor explicit caller/parent env overrides; otherwise apply the GPU plan.
     if (moeCacheLoopedOnly && !childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY) {

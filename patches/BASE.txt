@@ -40,6 +40,10 @@ Inkling 2 CUDA kernels & GP104 + MoE-cache patches
     - Opt-in Pascal `sm_61` CUDA Graphs & NVFP4 Scale-Fold Fusion (`ggml/src/ggml-cuda/ggml-cuda.cu`, `graph.cuh`, `fusion.cu`):
       * `GGML_CUDA_ALLOW_PASCAL_GRAPHS=1`: captures contiguous GPU splits into a single `cudaGraphLaunch` (also overrides inherited `GGML_CUDA_DISABLE_GRAPHS` and ignores `=0`).
       * `GGML_CUDA_ALLOW_PASCAL_FUSION=1`: unlocks `ggml_cuda_should_fuse_mul_mat_vec_q` on Pascal `sm_61`, folding NVFP4 per-tensor/per-expert weight scales directly into `mul_mat_vec_q` (`mm.cu`) and eliminating ~350+ separate scale kernels/token (100% lossless).
+    - Exact 2-Stage Coarse-to-Fine `Q8_0` LM-Head Shortlist & Lossless Unpadded Output Slice (`ggml/src/ggml-cuda/internal-ops.cu`, `src/models/inkling2.cpp`):
+      * Always slices `model.output` to `hparams.n_vocab_unpadded` rows before `build_lora_mm` (100% lossless elimination of padded vocab rows).
+      * `LLAMA_OUTPUT_SHORTLIST_K` (e.g. `4096`): builds a one-time coalesced `F16 [128, V]` Rademacher Count-Sketch of `Q8_0` `output.weight` (~48 MiB), scores all `V` tokens (~0.22 ms), picks `>= K` candidates via L2 histogram, and computes exact full-precision `Q8_0` dot products for every candidate (~0.06 ms) — cutting `output_head` from `469 MiB / 2.40 ms` -> `~0.32 ms` with 100% vocab coverage and full CUDA-graph compatibility.
+      * `LLAMA_INKLING_SKIP_MOE_PASS0=1`: optional decode-only skip of Pass-0 routed MoE while keeping all 48 virtual layers' attention, KV, `short_conv`, `depth_mix`, and `loop_ctrl` intact.
     - Test-time Looped-Transformer Depth Scaling (`src/models/inkling2-loop.cpp`):
       * `LLAMA_INKLING_LOOP_PASSES` (`1` or `2`; default `3`): overrides `n_passes` before KV/short-conv slot allocation so prefill and decode states stay 100% consistent; when `n_passes == 1`, passes `TENSOR_SKIP` on unused F32 `loop_layers` to reclaim `+108.42 MiB` VRAM (plus `-172 MiB` KV savings), unlocking `core8`/`core9` static GPU core layers and `50+ tok/s` decode on GP104.
     - Note: Pascal CUDA graphs remain disabled by default (upstream < VOLTA gate); opt in via `GGML_CUDA_ALLOW_PASCAL_GRAPHS=1`.

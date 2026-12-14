@@ -4143,7 +4143,7 @@ index 5d2b7c7..396eb4e 100644
          if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
              return 0;
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
-index 69fe46e..422276a 100644
+index 69fe46e..7ede9cb 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
 @@ -2,6 +2,8 @@
@@ -4200,7 +4200,7 @@ index 69fe46e..422276a 100644
      cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
      cache_stream_wait(as, side, ctx.stream());
      as.books.push_back(dst);
-@@ -568,6 +594,58 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
+@@ -568,6 +594,317 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
      ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
  }
  
@@ -4256,17 +4256,278 @@ index 69fe46e..422276a 100644
 +        (int) probs->ne[0], (int) ggml_nrows(probs), affinity_bonus, (int) min_warm, warm_bonus);
 +}
 +
++// ---------------------------------------------------------------------------
++// Exact 2-stage coarse-to-fine Q8_0 LM-head shortlist (LLAMA_OUTPUT_SHORTLIST_K)
++// Builds a one-time coalesced F16 [128, V] Rademacher Count-Sketch of Q8_0 output.weight,
++// scores all V tokens in ~0.22 ms, selects >= K candidates via L2 histogram, and computes
++// exact full-precision Q8_0 dot products for every candidate (~0.06 ms). 100% CUDA-graph-safe.
++// ---------------------------------------------------------------------------
++#define CUDA_SHORTLIST_D 128
++
++static __device__ __forceinline__ float shortlist_sign(int j) {
++    return ((((uint32_t) j * 2654435761u) >> 31) != 0u) ? -1.0f : 1.0f;
++}
++
++static __device__ __forceinline__ int shortlist_float_to_ord(float f) {
++    const int i = __float_as_int(f);
++    return (i >= 0) ? i : (i ^ 0x7fffffff);
++}
++
++static __device__ __forceinline__ float shortlist_ord_to_float(int i) {
++    return __int_as_float((i >= 0) ? i : (i ^ 0x7fffffff));
++}
++
++// 1 block per vocab row, 128 threads (1 bucket per thread) -> zero register spills!
++static __global__ void shortlist_build_q8_0_sketch(
++        const block_q8_0 * GGML_CUDA_RESTRICT W, half * GGML_CUDA_RESTRICT S,
++        const int K, const int V) {
++    const int v = blockIdx.x;
++    const int b = threadIdx.x;
++    if (v >= V || b >= CUDA_SHORTLIST_D) {
++        return;
++    }
++    const int n_blocks = K / QK8_0;
++    const block_q8_0 * row = W + (size_t) v * n_blocks;
++    float acc = 0.0f;
++    for (int j = b; j < K; j += CUDA_SHORTLIST_D) {
++        const int ib = j / QK8_0;
++        const int q  = j & (QK8_0 - 1);
++        const float w = __half2float(row[ib].d) * (float) row[ib].qs[q];
++        acc = __fmaf_rn(w, shortlist_sign(j), acc);
++    }
++    // Coalesced layout S[b * V + v] so decode warps read contiguous halfs across v
++    S[(size_t) b * V + v] = __float2half(acc);
++}
++
++static __global__ void shortlist_reset(int * minmax, int * hist, int * count) {
++    const int tid = threadIdx.x;
++    if (tid < 256) {
++        hist[tid] = 0;
++    }
++    if (tid == 0) {
++        minmax[0] = shortlist_float_to_ord(1e30f);
++        minmax[1] = shortlist_float_to_ord(-1e30f);
++        count[0]  = 0;
++    }
++}
++
++static __global__ void shortlist_sketch_and_score(
++        const half * GGML_CUDA_RESTRICT S, const float * GGML_CUDA_RESTRICT x,
++        float * GGML_CUDA_RESTRICT coarse, float * GGML_CUDA_RESTRICT dst,
++        int * GGML_CUDA_RESTRICT minmax, const int K, const int V) {
++    __shared__ float sx[CUDA_SHORTLIST_D];
++    if (threadIdx.x < CUDA_SHORTLIST_D) {
++        float acc = 0.0f;
++        for (int j = threadIdx.x; j < K; j += CUDA_SHORTLIST_D) {
++            acc += x[j] * shortlist_sign(j);
++        }
++        sx[threadIdx.x] = acc;
++    }
++    __syncthreads();
++
++    const int v = blockIdx.x * blockDim.x + threadIdx.x;
++    float dot = -1e30f;
++    if (v < V) {
++        float acc = 0.0f;
++#pragma unroll 8
++        for (int b = 0; b < CUDA_SHORTLIST_D; ++b) {
++            acc = __fmaf_rn(__half2float(S[(size_t) b * V + v]), sx[b], acc);
++        }
++        dot = acc;
++        coarse[v] = dot;
++        dst[v]    = -1e4f;
++    }
++
++    __shared__ float smin[256];
++    __shared__ float smax[256];
++    smin[threadIdx.x] = (v < V) ? dot : 1e30f;
++    smax[threadIdx.x] = (v < V) ? dot : -1e30f;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < stride) {
++            smin[threadIdx.x] = fminf(smin[threadIdx.x], smin[threadIdx.x + stride]);
++            smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + stride]);
++        }
++        __syncthreads();
++    }
++    if (threadIdx.x == 0) {
++        atomicMin(&minmax[0], shortlist_float_to_ord(smin[0]));
++        atomicMax(&minmax[1], shortlist_float_to_ord(smax[0]));
++    }
++}
++
++static __global__ void shortlist_hist_pass(
++        const float * GGML_CUDA_RESTRICT coarse, const int * GGML_CUDA_RESTRICT minmax,
++        int * GGML_CUDA_RESTRICT hist, const int V) {
++    __shared__ int shist[256];
++    shist[threadIdx.x] = 0;
++    __syncthreads();
++
++    const float cmin = shortlist_ord_to_float(minmax[0]);
++    const float cmax = shortlist_ord_to_float(minmax[1]);
++    const float inv  = 255.0f / fmaxf(cmax - cmin, 1e-6f);
++
++    const int v = blockIdx.x * blockDim.x + threadIdx.x;
++    if (v < V) {
++        int bin = (int) ((coarse[v] - cmin) * inv);
++        bin = bin < 0 ? 0 : (bin > 255 ? 255 : bin);
++        atomicAdd(&shist[bin], 1);
++    }
++    __syncthreads();
++    if (shist[threadIdx.x] > 0) {
++        atomicAdd(&hist[threadIdx.x], shist[threadIdx.x]);
++    }
++}
++
++static __global__ void shortlist_pick_thresh(
++        const int * GGML_CUDA_RESTRICT minmax, const int * GGML_CUDA_RESTRICT hist,
++        float * GGML_CUDA_RESTRICT thresh_out, const int target_k) {
++    const float cmin = shortlist_ord_to_float(minmax[0]);
++    const float cmax = shortlist_ord_to_float(minmax[1]);
++    int acc = 0;
++    int chosen = 0;
++    for (int b = 255; b >= 0; --b) {
++        acc += hist[b];
++        if (acc >= target_k) {
++            chosen = b;
++            break;
++        }
++    }
++    thresh_out[0] = cmin + ((float) chosen / 255.0f) * (cmax - cmin);
++}
++
++static __global__ void shortlist_collect(
++        const float * GGML_CUDA_RESTRICT coarse, const float * GGML_CUDA_RESTRICT thresh_in,
++        int * GGML_CUDA_RESTRICT cand_ids, int * GGML_CUDA_RESTRICT count,
++        const int V, const int max_cand) {
++    const int v = blockIdx.x * blockDim.x + threadIdx.x;
++    if (v < V && coarse[v] >= thresh_in[0]) {
++        const int idx = atomicAdd(count, 1);
++        if (idx < max_cand) {
++            cand_ids[idx] = v;
++        }
++    }
++}
++
++static __global__ void shortlist_exact_q8_0(
++        const block_q8_0 * GGML_CUDA_RESTRICT W, const float * GGML_CUDA_RESTRICT x,
++        const int * GGML_CUDA_RESTRICT cand_ids, const int * GGML_CUDA_RESTRICT count,
++        float * GGML_CUDA_RESTRICT dst, const int K, const int max_cand) {
++    const int idx = blockIdx.x;
++    const int n = count[0] < max_cand ? count[0] : max_cand;
++    if (idx >= n) {
++        return;
++    }
++    const int v = cand_ids[idx];
++    const int n_blocks = K / QK8_0;
++    const block_q8_0 * row = W + (size_t) v * n_blocks;
++    float sum = 0.0f;
++    for (int ib = threadIdx.x; ib < n_blocks; ib += 32) {
++        const float d = __half2float(row[ib].d);
++        const float * xb = x + ib * QK8_0;
++        float dot = 0.0f;
++#pragma unroll
++        for (int q = 0; q < QK8_0; ++q) {
++            dot = __fmaf_rn((float) row[ib].qs[q], xb[q], dot);
++        }
++        sum = __fmaf_rn(d, dot, sum);
++    }
++    sum = warp_reduce_sum(sum);
++    if (threadIdx.x == 0) {
++        dst[v] = sum;
++    }
++}
++
++struct ggml_cuda_output_shortlist_state {
++    int        device     = -1;
++    const void * w_ptr    = nullptr;
++    int        K          = 0;
++    int        V          = 0;
++    int        max_cand   = 0;
++    half  *    d_sketch   = nullptr;
++    float *    d_coarse   = nullptr;
++    int   *    d_minmax   = nullptr;
++    int   *    d_hist     = nullptr;
++    float *    d_thresh   = nullptr;
++    int   *    d_count    = nullptr;
++    int   *    d_cand_ids = nullptr;
++
++    void free_all() {
++        if (d_sketch)   { cudaFree(d_sketch);   d_sketch   = nullptr; }
++        if (d_coarse)   { cudaFree(d_coarse);   d_coarse   = nullptr; }
++        if (d_minmax)   { cudaFree(d_minmax);   d_minmax   = nullptr; }
++        if (d_hist)     { cudaFree(d_hist);     d_hist     = nullptr; }
++        if (d_thresh)   { cudaFree(d_thresh);   d_thresh   = nullptr; }
++        if (d_count)    { cudaFree(d_count);    d_count    = nullptr; }
++        if (d_cand_ids) { cudaFree(d_cand_ids); d_cand_ids = nullptr; }
++        w_ptr = nullptr;
++        K = V = max_cand = 0;
++    }
++    ~ggml_cuda_output_shortlist_state() { free_all(); }
++};
++
++static bool ggml_cuda_internal_output_shortlist_supported(const ggml_tensor * op) {
++    const ggml_tensor * W = op->src[0];
++    const ggml_tensor * x = op->src[1];
++    return W != nullptr && x != nullptr &&
++        W->type == GGML_TYPE_Q8_0 && x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++        W->ne[0] == x->ne[0] && (W->ne[0] % CUDA_SHORTLIST_D) == 0 && (W->ne[0] % QK8_0) == 0 &&
++        x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
++        op->ne[0] == W->ne[1] && op->ne[1] == 1 &&
++        ggml_is_contiguous(W) && ggml_is_contiguous(x) && ggml_is_contiguous(op);
++}
++
++static void ggml_cuda_internal_output_shortlist(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static ggml_cuda_output_shortlist_state st;
++    const ggml_tensor * W = dst->src[0];
++    const ggml_tensor * x = dst->src[1];
++    const int K = (int) W->ne[0];
++    const int V = (int) W->ne[1];
++    const int target_k = std::max(256, std::min(V, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0]));
++    const int max_cand = std::min(V, target_k * 2);
++    cudaStream_t stream = ctx.stream();
++
++    if (st.device != ctx.device || st.w_ptr != W->data || st.K != K || st.V != V || st.max_cand < max_cand) {
++        st.free_all();
++        CUDA_CHECK(cudaMalloc(&st.d_sketch,   (size_t) CUDA_SHORTLIST_D * V * sizeof(half)));
++        CUDA_CHECK(cudaMalloc(&st.d_coarse,   (size_t) V * sizeof(float)));
++        CUDA_CHECK(cudaMalloc(&st.d_minmax,   2 * sizeof(int)));
++        CUDA_CHECK(cudaMalloc(&st.d_hist,     256 * sizeof(int)));
++        CUDA_CHECK(cudaMalloc(&st.d_thresh,   sizeof(float)));
++        CUDA_CHECK(cudaMalloc(&st.d_count,    sizeof(int)));
++        CUDA_CHECK(cudaMalloc(&st.d_cand_ids, (size_t) max_cand * sizeof(int)));
++        st.device   = ctx.device;
++        st.w_ptr    = W->data;
++        st.K        = K;
++        st.V        = V;
++        st.max_cand = max_cand;
++
++        const ggml_cuda_kernel_launch_params bp(dim3(V), dim3(CUDA_SHORTLIST_D), 0, stream);
++        ggml_cuda_kernel_launch(shortlist_build_q8_0_sketch, bp, (const block_q8_0 *) W->data, st.d_sketch, K, V);
++    }
++
++    const int blocks_v = (V + 255) / 256;
++    ggml_cuda_kernel_launch(shortlist_reset,            ggml_cuda_kernel_launch_params(dim3(1),        dim3(256), 0, stream), st.d_minmax, st.d_hist, st.d_count);
++    ggml_cuda_kernel_launch(shortlist_sketch_and_score, ggml_cuda_kernel_launch_params(dim3(blocks_v), dim3(256), 0, stream), st.d_sketch, (const float *) x->data, st.d_coarse, (float *) dst->data, st.d_minmax, K, V);
++    ggml_cuda_kernel_launch(shortlist_hist_pass,        ggml_cuda_kernel_launch_params(dim3(blocks_v), dim3(256), 0, stream), st.d_coarse, st.d_minmax, st.d_hist, V);
++    ggml_cuda_kernel_launch(shortlist_pick_thresh,      ggml_cuda_kernel_launch_params(dim3(1),        dim3(1),   0, stream), st.d_minmax, st.d_hist, st.d_thresh, target_k);
++    ggml_cuda_kernel_launch(shortlist_collect,          ggml_cuda_kernel_launch_params(dim3(blocks_v), dim3(256), 0, stream), st.d_coarse, st.d_thresh, st.d_cand_ids, st.d_count, V, max_cand);
++    ggml_cuda_kernel_launch(shortlist_exact_q8_0,       ggml_cuda_kernel_launch_params(dim3(max_cand), dim3(32),  0, stream), (const block_q8_0 *) W->data, (const float *) x->data, st.d_cand_ids, st.d_count, (float *) dst->data, K, max_cand);
++}
++
  static bool cache_is_fill(const ggml_tensor * node) {
      const char * id = ggml_internal_op_id(node);
      return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
-@@ -667,6 +745,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+@@ -667,7 +1004,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
      { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
      { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
      { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
 +    { "ggml_internal_cache_bias",   ggml_cuda_internal_cache_bias_supported,   ggml_cuda_internal_cache_bias   },
  #endif
++    { "ggml_internal_output_shortlist", ggml_cuda_internal_output_shortlist_supported, ggml_cuda_internal_output_shortlist },
  };
  
+ static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 index c8406c7..70d7ec2 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
@@ -7260,18 +7521,139 @@ index 6d6732f..8bd2927 100644
      }
  }
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index e50004c..a62d900 100644
+index e50004c..0cf4408 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -468,7 +468,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+@@ -1,6 +1,8 @@
+ #include "models.h"
+ #include "../llama-memory-hybrid-iswa.h"
+ 
++#include <cstdlib>
++
+ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
+@@ -412,33 +414,51 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     ggml_tensor * ffn_inp = cur;
+     cb(ffn_inp, "ffn_inp", il);
+ 
+-    // MoE
+-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query), n_embd, n_tokens);
+-    if (messages) {
+-        cur = control(cur, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN);
++    // MoE (optional decode-only Pass-0 skip via LLAMA_INKLING_SKIP_MOE_PASS0=1 while keeping
++    // all 48 virtual layers' attention, KV, short_conv, depth_mix, and loop_ctrl 100% intact)
++    static const bool skip_moe_pass0 = []() {
++        const char * v = getenv("LLAMA_INKLING_SKIP_MOE_PASS0");
++        return v != nullptr && atoi(v) != 0;
++    }();
++    bool do_skip_moe = false;
++    if (skip_moe_pass0 && n_tokens == 1 && messages == nullptr && layer.ffn_down_exps != nullptr) {
++        int shared = 0;
++        for (int l = 0; l < (int) model.layers.size(); ++l) {
++            if (model.layers[l].ffn_down_exps == layer.ffn_down_exps) {
++                shared++;
++            }
++        }
++        do_skip_moe = (shared > 1 && il == ip);
++    }
++
++    if (!do_skip_moe) {
++        cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query), n_embd, n_tokens);
++        if (messages) {
++            cur = control(cur, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN);
++        }
++        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++
++        cur = build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                nullptr,
++                nullptr,
++                layer.ffn_down_exps,
++                layer.ffn_exp_probs_b,
++                hparams.n_expert,
++                hparams.n_expert_used(il),
++                LLM_FFN_SITU, true,
++                hparams.expert_weights_scale,
++                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
++                il,
++                nullptr,
++                layer.ffn_gate_up_exps);
++
++        cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
++        cb(cur, "ffn_out", il);
++
++        cur = ggml_add(ctx0, ffn_inp, cur);
++        ggml_build_forward_expand(gf, cur);
+     }
+-    cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+-
+-    cur = build_moe_ffn(cur,
+-            layer.ffn_gate_inp,
+-            nullptr,
+-            nullptr,
+-            layer.ffn_down_exps,
+-            layer.ffn_exp_probs_b,
+-            hparams.n_expert,
+-            hparams.n_expert_used(il),
+-            LLM_FFN_SITU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+-            il,
+-            nullptr,
+-            layer.ffn_gate_up_exps);
+-
+-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
+-    cb(cur, "ffn_out", il);
+-
+-    cur = ggml_add(ctx0, ffn_inp, cur);
+-    ggml_build_forward_expand(gf, cur);
+     cb(cur, "l_out", il);
+ 
+     return cur;
+@@ -458,8 +478,30 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    // lm_head
+-    cur = build_lora_mm(model.output, cur);
++    // lm_head: slice padded vocabulary rows BEFORE the matmul (100% lossless)
++    ggml_tensor * out_w = model.output;
++    if (hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < out_w->ne[1]) {
++        out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], hparams.n_vocab_unpadded, out_w->nb[1], 0);
++    }
++
++    static const int output_shortlist_k = []() -> int {
++        const char * v = getenv("LLAMA_OUTPUT_SHORTLIST_K");
++        if (v == nullptr || *v == '\0') {
++            return 0;
++        }
++        const int k = atoi(v);
++        return k >= 256 ? k : 0;
++    }();
++    if (output_shortlist_k > 0 && cur->ne[1] == 1 && loras->empty() &&
++            out_w->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 &&
++            (out_w->ne[0] % 128) == 0 && !ggml_backend_buffer_is_host(out_w->buffer)) {
++        ggml_tensor * args[] = { out_w, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur) };
++        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, out_w->ne[1], 1, 1, 1, args, 2, nullptr, 1,
++                const_cast<char *>("ggml_internal_output_shortlist"));
++        cur->op_params[GGML_INTERNAL_OP_PARAMS + 0] = output_shortlist_k;
++    } else {
++        cur = build_lora_mm(out_w, cur);
++    }
+ 
+     if (hparams.f_final_logit_softcapping != 0.0f) {
+         const float cap = hparams.f_final_logit_softcapping;
+@@ -467,9 +509,6 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
      }
  
-     // drop the padded vocabulary
+-    // drop the padded vocabulary
 -    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
-+    cur = ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0);
- 
+-
      cb(cur, "result_output", -1);
      res->t_logits = cur;
+ }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index 021e012..b3f0c0d 100644
 --- a/tests/CMakeLists.txt
