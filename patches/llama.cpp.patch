@@ -4143,7 +4143,7 @@ index 5d2b7c7..396eb4e 100644
          if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
              return 0;
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
-index 69fe46e..7ede9cb 100644
+index 69fe46e..f2f5b17 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
 @@ -2,6 +2,8 @@
@@ -4200,7 +4200,7 @@ index 69fe46e..7ede9cb 100644
      cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
      cache_stream_wait(as, side, ctx.stream());
      as.books.push_back(dst);
-@@ -568,6 +594,317 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
+@@ -568,6 +594,425 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
      ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
  }
  
@@ -4254,6 +4254,114 @@ index 69fe46e..7ede9cb 100644
 +    ggml_cuda_kernel_launch(cache_bias, launch_params,
 +        (const float *) probs->data, (const int32_t *) map->data, (float *) dst->data,
 +        (int) probs->ne[0], (int) ggml_nrows(probs), affinity_bonus, (int) min_warm, warm_bonus);
++}
++
++// Fast 2-micro-kernel warm-locked MoE router + slot lookup (LLAMA_MOE_CACHE_FAST_WARM_ROUTE=1):
++// Replaces 14 router + #33963 ops/layer with 2 tiny GPU kernels (~3 us total) on prefill-warmed dedicated caches.
++static __global__ void warm_moe_route_kernel(
++        const float * GGML_CUDA_RESTRICT logits, const int32_t * GGML_CUDA_RESTRICT map,
++        const float * GGML_CUDA_RESTRICT bias, int32_t * GGML_CUDA_RESTRICT out,
++        const int n_expert, const int k, const int has_bias) {
++    __shared__ float   s_score[512];
++    __shared__ int32_t s_slot[512];
++    const int n = n_expert < 512 ? n_expert : 512;
++    for (int e = threadIdx.x; e < n; e += blockDim.x) {
++        const int32_t sl = map[e];
++        s_slot[e] = sl;
++        if (sl >= 0) {
++            const float p = 1.0f / (1.0f + expf(-logits[e]));
++            s_score[e] = p + (has_bias ? bias[e] : 0.0f);
++        } else {
++            s_score[e] = -1e30f;
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        for (int j = 0; j < k; ++j) {
++            float best_s = -1e29f;
++            int   best_e = -1;
++            for (int e = 0; e < n; ++e) {
++                if (s_score[e] > best_s) {
++                    best_s = s_score[e];
++                    best_e = e;
++                }
++            }
++            if (best_e >= 0) {
++                out[j]     = s_slot[best_e]; // row 0: VRAM cache slot
++                out[k + j] = best_e;         // row 1: original expert id
++                s_score[best_e] = -1e30f;
++            } else {
++                out[j]     = -1;
++                out[k + j] = 0;
++            }
++        }
++    }
++}
++
++static __global__ void warm_moe_weights_kernel(
++        const float * GGML_CUDA_RESTRICT logits, const int32_t * GGML_CUDA_RESTRICT route,
++        float * GGML_CUDA_RESTRICT weights, const int k,
++        const int norm_w, const float w_scale, const float norm_eps) {
++    float vals[16];
++    float sum = 0.0f;
++    for (int j = 0; j < k; ++j) {
++        const int32_t slot = route[j];
++        const int32_t eid  = route[k + j];
++        const float p = (slot >= 0) ? (1.0f / (1.0f + expf(-logits[eid]))) : 0.0f;
++        vals[j] = p;
++        sum += p;
++    }
++    const float inv = norm_w ? (1.0f / (norm_eps > 0.0f ? (sum + norm_eps) : fmaxf(sum, 6.103515625e-5f))) : 1.0f;
++    const float mult = inv * ((w_scale != 0.0f && w_scale != 1.0f) ? w_scale : 1.0f);
++    for (int j = 0; j < k; ++j) {
++        weights[j] = vals[j] * mult;
++    }
++}
++
++static bool ggml_cuda_internal_warm_moe_route_supported(const ggml_tensor * op) {
++    const ggml_tensor * logits = op->src[0];
++    const ggml_tensor * map    = op->src[1];
++    const ggml_tensor * bias   = op->src[2];
++    return logits != nullptr && map != nullptr && bias != nullptr &&
++        logits->type == GGML_TYPE_F32 && map->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32 &&
++        logits->ne[1] == 1 && logits->ne[0] <= 512 && map->ne[0] == logits->ne[0] &&
++        op->ne[0] >= 1 && op->ne[0] <= 16 && op->ne[1] == 2 &&
++        ggml_is_contiguous(logits) && ggml_is_contiguous(map) && ggml_is_contiguous(op);
++}
++
++static void ggml_cuda_internal_warm_moe_route(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * logits = dst->src[0];
++    const ggml_tensor * map    = dst->src[1];
++    const ggml_tensor * bias   = dst->src[2];
++    const int has_bias = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
++    const ggml_cuda_kernel_launch_params lp(dim3(1), dim3(256), 0, ctx.stream());
++    ggml_cuda_kernel_launch(warm_moe_route_kernel, lp,
++        (const float *) logits->data, (const int32_t *) map->data, (const float *) bias->data,
++        (int32_t *) dst->data, (int) logits->ne[0], (int) dst->ne[0], has_bias);
++}
++
++static bool ggml_cuda_internal_warm_moe_weights_supported(const ggml_tensor * op) {
++    const ggml_tensor * logits = op->src[0];
++    const ggml_tensor * route  = op->src[1];
++    return logits != nullptr && route != nullptr &&
++        logits->type == GGML_TYPE_F32 && route->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
++        route->ne[0] >= 1 && route->ne[0] <= 16 && route->ne[1] == 2 &&
++        op->ne[0] == 1 && op->ne[1] == route->ne[0] && op->ne[2] == 1 &&
++        ggml_is_contiguous(logits) && ggml_is_contiguous(route) && ggml_is_contiguous(op);
++}
++
++static void ggml_cuda_internal_warm_moe_weights(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * logits = dst->src[0];
++    const ggml_tensor * route  = dst->src[1];
++    const int norm_w = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
++    float w_scale = 1.0f;
++    float norm_eps = 0.0f;
++    memcpy(&w_scale,  &dst->op_params[GGML_INTERNAL_OP_PARAMS + 1], sizeof(float));
++    memcpy(&norm_eps, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], sizeof(float));
++    const ggml_cuda_kernel_launch_params lp(dim3(1), dim3(1), 0, ctx.stream());
++    ggml_cuda_kernel_launch(warm_moe_weights_kernel, lp,
++        (const float *) logits->data, (const int32_t *) route->data, (float *) dst->data,
++        (int) route->ne[0], norm_w, w_scale, norm_eps);
 +}
 +
 +// ---------------------------------------------------------------------------
@@ -4518,18 +4626,20 @@ index 69fe46e..7ede9cb 100644
  static bool cache_is_fill(const ggml_tensor * node) {
      const char * id = ggml_internal_op_id(node);
      return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
-@@ -667,7 +1004,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+@@ -667,7 +1112,11 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
      { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
      { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
      { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
 +    { "ggml_internal_cache_bias",   ggml_cuda_internal_cache_bias_supported,   ggml_cuda_internal_cache_bias   },
++    { "ggml_internal_warm_moe_route",   ggml_cuda_internal_warm_moe_route_supported,   ggml_cuda_internal_warm_moe_route   },
++    { "ggml_internal_warm_moe_weights", ggml_cuda_internal_warm_moe_weights_supported, ggml_cuda_internal_warm_moe_weights },
  #endif
 +    { "ggml_internal_output_shortlist", ggml_cuda_internal_output_shortlist_supported, ggml_cuda_internal_output_shortlist },
  };
  
  static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-index c8406c7..70d7ec2 100644
+index c8406c7..1fa7d71 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 @@ -1753,27 +1753,27 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
@@ -4539,32 +4649,35 @@ index c8406c7..70d7ec2 100644
 +        const uint32_t d4 = *(const uint32_t *) bxi->d;
          const int kqs = 16 * kbx;
          const int ksc = 4 * kbx;
-+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-+        int   * x_qs_row = x_qs + i*sram_stride + kqs;
-+        float * x_df_row = x_df + i*sram_stride + ksc;
-+#else
-+        int   * x_qs_row = x_qs + i * (2 * MMQ_TILE_NE_K + 1) + kqs;
-+        float * x_df_row = x_df + i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc;
-+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
- 
- #pragma unroll
-         for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
-             const int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
-             const int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kvalues_mxfp4);
- 
--#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+-
+-#pragma unroll
+-        for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
+-            const int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
+-            const int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kvalues_mxfp4);
+-
+ #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 -            x_qs[i*sram_stride + kqs + 4 * sub + 0] = q0.x;
 -            x_qs[i*sram_stride + kqs + 4 * sub + 1] = q1.x;
 -            x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
 -            x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
 -            x_df[i*sram_stride + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
--#else
++        int   * x_qs_row = x_qs + i*sram_stride + kqs;
++        float * x_df_row = x_df + i*sram_stride + ksc;
+ #else
 -            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 0] = q0.x;
 -            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 1] = q1.x;
 -            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 2] = q0.y;
 -            x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 3] = q1.y;
 -            x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
--#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++        int   * x_qs_row = x_qs + i * (2 * MMQ_TILE_NE_K + 1) + kqs;
++        float * x_df_row = x_df + i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc;
+ #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++
++#pragma unroll
++        for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
++            const int2 q0 = get_int_nvfp4_fast(src_qs[2 * sub + 0]);
++            const int2 q1 = get_int_nvfp4_fast(src_qs[2 * sub + 1]);
++
 +            x_qs_row[4 * sub + 0] = q0.x;
 +            x_qs_row[4 * sub + 1] = q1.x;
 +            x_qs_row[4 * sub + 2] = q0.y;
@@ -4691,10 +4804,43 @@ index 28b42d5..2558fc6 100644
          ggml_cuda_kernel_launch(l2_clip_f32<WARP_SIZE, has_w, has_f>, params, x, w, f, dst, ncols, nchannels, nsamples,
                  stride_row, stride_channel, stride_sample, w_stride_row, w_stride_channel, w_stride_sample,
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index 17266c3..a01dec7 100644
+index 17266c3..24728af 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
-@@ -338,15 +338,18 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+@@ -331,6 +331,32 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
+ #define VDR_NVFP4_Q8_1_MMVQ 4
+ #define VDR_NVFP4_Q8_1_MMQ  8
+ 
++// Fast sign-symmetric NVFP4/MXFP4 nibble lookup for Pascal/NVIDIA:
++// kvalues_mxfp4 = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12} is exact sign-symmetric in bit 3.
++// Uses compile-time magnitude immediates + __vsub4/__vadd4 two's-complement negation -> 4 __byte_perm
++// instead of 8 (2x fewer quarter-rate PRMT ops on Pascal sm_61) and 0 constant-memory table loads.
++static __device__ __forceinline__ int2 get_int_nvfp4_fast(const int & q4) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    constexpr uint32_t mag_lo = 0x03020100u; // {0, 1, 2, 3}
++    constexpr uint32_t mag_hi = 0x0c080604u; // {4, 6, 8, 12}
++    const uint32_t u = (uint32_t) q4;
++    // __byte_perm uses bits [2:0] of each 4-bit selector to index mag_lo/mag_hi (bit 3 ignored when <8? No: bit 3 selects sign-extend on PRMT! Mask bit 3 out!)
++    const uint32_t m_sel = u & 0x77777777u;
++    const uint32_t t0 = __byte_perm(mag_lo, mag_hi, m_sel);
++    const uint32_t t1 = __byte_perm(mag_lo, mag_hi, m_sel >> 16);
++    const uint32_t m_even = __byte_perm(t0, t1, 0x6420u);
++    const uint32_t m_odd  = __byte_perm(t0, t1, 0x7531u);
++
++    const uint32_t s_even = (u & 0x08080808u) >> 3;
++    const uint32_t s_odd  = (u & 0x80808080u) >> 7;
++    const uint32_t neg_even = __vsub4(0u, s_even); // 0xFF for negative bytes, 0x00 for positive
++    const uint32_t neg_odd  = __vsub4(0u, s_odd);
++    return make_int2((int) __vadd4(m_even ^ neg_even, s_even), (int) __vadd4(m_odd ^ neg_odd, s_odd));
++#else
++    return get_int_from_table_16(q4, kvalues_mxfp4);
++#endif
++}
++
+ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+                                         const void * __restrict__ vbq,
+                                         const block_q8_1 * __restrict__ bq8_1,
+@@ -338,15 +364,18 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                          const int32_t & iqs) {
  
      const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
@@ -4708,14 +4854,16 @@ index 17266c3..a01dec7 100644
          const int32_t iqs0 = iqs + 2*i;
          const int32_t iqs1 = iqs0 + 1;
 -        const int32_t is = iqs0 >> 1;
-+        const int32_t is   = iqs0 >> 1;
-         const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
-         const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+-        const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
+-        const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
 -        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
++        const int32_t is   = iqs0 >> 1;
++        const int2 v0 = get_int_nvfp4_fast(get_int_b4(bq4->qs, iqs0));
++        const int2 v1 = get_int_nvfp4_fast(get_int_b4(bq4->qs, iqs1));
          const int32_t i8 = ((is & 1) << 2);
  
          int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
-@@ -354,11 +357,11 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+@@ -354,11 +383,11 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
          sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
          sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
  
@@ -4948,7 +5096,7 @@ index d9cd4f9..7521394 100644
  
  // the backend buffers that a state write of this memory would touch - empty caches report none
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1db3be8..aa6cddb 100644
+index 1db3be8..37237a4 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -23,6 +23,98 @@
@@ -5167,7 +5315,42 @@ index 1db3be8..aa6cddb 100644
      ggml_tensor * logits = nullptr;
  
      if (probs_in == nullptr) {
-@@ -2525,6 +2695,46 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2458,6 +2628,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(logits, "ffn_moe_logits_biased", il);
+     }
+ 
++    // Fast 2-micro-kernel warm-locked route + slot lookup (LLAMA_MOE_CACHE_FAST_WARM_ROUTE=1):
++    // Bypasses 14 router + #33963 ops/layer on prefill-warmed dedicated GPU caches (-576 kernels/tok at 48L!).
++    static const bool fast_warm_route_env = []() {
++        const char * v = getenv("LLAMA_MOE_CACHE_FAST_WARM_ROUTE");
++        return v != nullptr && atoi(v) != 0;
++    }();
++    ggml_tensor * selected_experts = selected_experts_in;
++    ggml_tensor * weights = nullptr;
++    llama_moe_cache_lookup cache = {};
++    bool used_fast_warm = false;
++    if (fast_warm_route_env && moe_cache != nullptr && n_tokens == 1 &&
++            gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID &&
++            selected_experts_in == nullptr && probs_in == nullptr &&
++            arch != LLM_ARCH_GROVEMOE && !cparams.moe_random_routing) {
++        const float norm_eps = arch == LLM_ARCH_DEEPSEEK41 ? 1e-20f : hparams.expert_weights_norm_eps;
++        cache = moe_cache->build_fast_warm_route(
++                *this,
++                { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b },
++                logits, exp_probs_b, n_expert_used, norm_w, w_scale, norm_eps, &selected_experts);
++        if (cache.slots != nullptr) {
++            weights = cache.weights;
++            used_fast_warm = true;
++            ggml_build_forward_expand(gf, weights);
++            ggml_build_forward_expand(gf, cur);
++        }
++    }
++
++    if (!used_fast_warm) {
+     ggml_tensor * probs = nullptr;
+     switch (gating_op) {
+         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+@@ -2525,8 +2723,47 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(selection_probs, "ffn_moe_probs_masked", il);
      }
  
@@ -5212,18 +5395,32 @@ index 1db3be8..aa6cddb 100644
 +    }
 +
      // select experts
-     ggml_tensor * selected_experts = selected_experts_in;
+-    ggml_tensor * selected_experts = selected_experts_in;
      if (selected_experts == nullptr) {
-@@ -2605,7 +2815,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+@@ -2539,7 +2776,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+     }
+ 
+-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
++    weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+     cb(weights, "ffn_moe_weights", il);
+ 
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+@@ -2604,8 +2841,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     ggml_build_forward_expand(gf, cur);
  
      // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
 -        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
++    cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
 +        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts, weights);
++    } // !used_fast_warm
  
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
-@@ -2696,6 +2906,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2696,6 +2934,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                  {
                      // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
                      GGML_ASSERT(has_gate);
@@ -5240,7 +5437,7 @@ index 1db3be8..aa6cddb 100644
                      const float beta = hparams.situ_beta;
                      const float lb   = hparams.situ_linear_beta;
  
-@@ -2797,7 +3017,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2797,7 +3045,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      }
  
      if (!weight_before_ffn) {
@@ -5249,7 +5446,7 @@ index 1db3be8..aa6cddb 100644
          cb(experts, "ffn_moe_weighted", il);
      }
  
-@@ -2811,7 +3031,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2811,7 +3059,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // Use per-layer n_expert_used to bound the graph even during warmup (avoids
      // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
      // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
@@ -5273,7 +5470,7 @@ index ce37687..af382cc 100644
      // keep both individual values and Q8 activation block sums within F16 range
      llm_graph_amax_src1 build_amax_src1_f16(
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..62d8466 100644
+index 9899c77..edd7ecf 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,5 +1,6 @@
@@ -7200,7 +7397,7 @@ index 9899c77..62d8466 100644
      }
  };
  
-@@ -1960,14 +3089,38 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+@@ -1960,14 +3089,108 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
      return pimpl->get_experts(w);
  }
  
@@ -7229,6 +7426,76 @@ index 9899c77..62d8466 100644
 +    return ggml_view_1d(g.ctx0, dev_map, dev_map->ne[0], (size_t) key_il * dev_map->nb[1]);
 +}
 +
++llama_moe_cache_lookup llama_moe_cache::build_fast_warm_route(
++        const llm_graph_context & g,
++        const llama_moe_cache_layer & layer,
++        ggml_tensor * logits,
++        ggml_tensor * exp_probs_b,
++        int64_t n_expert_used,
++        bool norm_w,
++        float w_scale,
++        float norm_eps,
++        ggml_tensor ** selected_experts_out) const {
++    const int32_t il = layer.il;
++    if (il < 0 || il >= (int32_t) pimpl->layers.size() || logits == nullptr || logits->ne[1] != 1 ||
++            n_expert_used < 1 || n_expert_used > 16 || layer.biases || !g.loras->empty()) {
++        return {};
++    }
++    const int32_t ig = pimpl->layers[il].ig;
++    if (ig < 0 || pimpl->is_borrowed(ig) || !pimpl->lookup_in_graph(g, ig)) {
++        return {};
++    }
++    ggml_tensor * dev_map_row = get_dev_map_row(g, il);
++    if (dev_map_row == nullptr) {
++        return {};
++    }
++    for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
++        if (w != nullptr && pimpl->get_experts(w) == nullptr) {
++            return {};
++        }
++    }
++
++    ggml_context * ctx0 = g.ctx0;
++    ggml_tensor * logits_c = ggml_is_contiguous(logits) ? logits : ggml_cont(ctx0, logits);
++    ggml_tensor * bias_c   = exp_probs_b != nullptr
++        ? (ggml_is_contiguous(exp_probs_b) ? exp_probs_b : ggml_cont(ctx0, exp_probs_b))
++        : logits_c;
++
++    ggml_tensor * route_args[] = { logits_c, dev_map_row, bias_c };
++    ggml_tensor * route = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_expert_used, 2, 1, 1,
++            route_args, 3, nullptr, 1, const_cast<char *>("ggml_internal_warm_moe_route"));
++    route->op_params[GGML_INTERNAL_OP_PARAMS + 0] = exp_probs_b != nullptr ? 1 : 0;
++
++    ggml_tensor * w_args[] = { logits_c, route };
++    ggml_tensor * weights = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, n_expert_used, 1, 1,
++            w_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_warm_moe_weights"));
++    weights->op_params[GGML_INTERNAL_OP_PARAMS + 0] = norm_w ? 1 : 0;
++    memcpy(&weights->op_params[GGML_INTERNAL_OP_PARAMS + 1], &w_scale,  sizeof(float));
++    memcpy(&weights->op_params[GGML_INTERNAL_OP_PARAMS + 2], &norm_eps, sizeof(float));
++
++    ggml_backend_t dev_backend = pimpl->backend(il);
++    if (!ggml_backend_supports_op(dev_backend, route) || !ggml_backend_supports_op(dev_backend, weights)) {
++        return {};
++    }
++
++    // Ensure prefill's warmed LRU state is uploaded into dev.map before this decode graph runs
++    g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, /*in_graph=*/true));
++    ggml_backend_sched_set_tensor_backend(g.sched, route,   dev_backend);
++    ggml_backend_sched_set_tensor_backend(g.sched, weights, dev_backend);
++
++    ggml_tensor * slots = ggml_view_2d(ctx0, route, n_expert_used, 1, n_expert_used * sizeof(int32_t), 0);
++    ggml_tensor * eids  = ggml_view_2d(ctx0, route, n_expert_used, 1, n_expert_used * sizeof(int32_t), route->nb[1]);
++    if (selected_experts_out != nullptr) {
++        *selected_experts_out = eids;
++    }
++
++    llama_moe_cache_lookup res;
++    res.il      = il;
++    res.slots   = slots;
++    res.weights = weights;
++    return res;
++}
++
 +llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * weights) const {
      const int32_t il = layer.il;
      ggml_context * ctx0 = g.ctx0;
@@ -7241,7 +7508,7 @@ index 9899c77..62d8466 100644
          g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
      }
  
-@@ -1994,7 +3147,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1994,7 +3217,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
          ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
          ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
@@ -7252,7 +7519,7 @@ index 9899c77..62d8466 100644
              return {};
          }
      }
-@@ -2005,8 +3160,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2005,8 +3230,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      }
  
      if (in_graph) {
@@ -7264,7 +7531,7 @@ index 9899c77..62d8466 100644
          if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
              return {};
          }
-@@ -2015,18 +3172,34 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2015,18 +3242,34 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
  
          // the copies, each passes the lookup on: a matmul that takes its slots from the last one follows them all
          ggml_tensor * filled = assign;
@@ -7300,7 +7567,7 @@ index 9899c77..62d8466 100644
          ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
          ggml_build_forward_expand(g.gf, book);
  
-@@ -2036,8 +3209,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2036,8 +3279,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
  
          // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
          // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
@@ -7321,7 +7588,7 @@ index 9899c77..62d8466 100644
  
          llama_moe_cache_lookup res;
          res.il    = il;
-@@ -2072,7 +3255,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2072,7 +3325,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -7342,7 +7609,7 @@ index 9899c77..62d8466 100644
  }
  
  ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-@@ -2124,6 +3319,46 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
+@@ -2124,6 +3389,46 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
      }
  }
  
@@ -7390,7 +7657,7 @@ index 9899c77..62d8466 100644
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 781d413..71aede3 100644
+index 781d413..d00d7aa 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -8,6 +8,7 @@
@@ -7411,7 +7678,7 @@ index 781d413..71aede3 100644
  };
  
  // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
-@@ -53,13 +57,21 @@ public:
+@@ -53,13 +57,34 @@ public:
      ~llama_moe_cache();
  
      // the experts of w in the cache, nullptr if w is not cached
@@ -7431,10 +7698,23 @@ index 781d413..71aede3 100644
      //    returns no slots if the layer does not read its experts from the cache for this ubatch
 -    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 +    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * weights = nullptr) const;
++
++    // 1b. Fast 2-micro-kernel warm-locked router + slot lookup (LLAMA_MOE_CACHE_FAST_WARM_ROUTE=1):
++    //     Replaces 14 router + #33963 ops/layer with 2 tiny GPU kernels on prefill-warmed dedicated caches.
++    llama_moe_cache_lookup build_fast_warm_route(
++            const llm_graph_context & g,
++            const llama_moe_cache_layer & layer,
++            ggml_tensor * logits,
++            ggml_tensor * exp_probs_b,
++            int64_t n_expert_used,
++            bool norm_w,
++            float w_scale,
++            float norm_eps,
++            ggml_tensor ** selected_experts_out) const;
  
      // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
      // calls build synchronously; does not retain user_data
-@@ -85,6 +97,26 @@ public:
+@@ -85,6 +110,26 @@ public:
  
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
  

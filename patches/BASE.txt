@@ -25,8 +25,7 @@ Inkling 2 CUDA kernels & GP104 + MoE-cache patches
     - PR #34150 (avoid extra logit copy for Inkling 2 padded vocab)
     - ggml/src/ggml-cuda/inkling2.cu (GP104-tuned situ, short_conv, depth_mix, and F32/F16/BF16/Q8_0 loop_ctrl merged with upstream #33726 rel_bias, #33925/#34098 strided/in-place loop_ctrl, and #34513 fusion)
     - ggml/src/ggml-cuda/common.cuh (branchless IEEE-754 ue4m3 & f8_e4m3 -> FP32 replacing slow Pascal libm ldexpf() in NVFP4 MMQ/MMVQ)
-    - ggml/src/ggml-cuda/vecdotq.cuh (single 32-bit scale load + hoisted q8_1 scale + FMA in vec_dot_nvfp4_q8_1)
-    - ggml/src/ggml-cuda/mmq-load-tiles.cuh (single 32-bit scale load + hoisted row offsets in ggml_cuda_mmq_load_tiles_nvfp4)
+    - ggml/src/ggml-cuda/vecdotq.cuh & mmq-load-tiles.cuh (sign-symmetric `get_int_nvfp4_fast` cutting Pascal sm_61 quarter-rate `__byte_perm` PRMT ops in half 8->4 with 0 table loads + single 32-bit scale load + hoisted q8_1 scale + FMA in `vec_dot_nvfp4_q8_1` & `ggml_cuda_mmq_load_tiles_nvfp4`, 100% bit-exact for both prefill and decode)
     - ggml/src/ggml-cuda/mmvq.cu (2-row-per-block NVFP4 decode on Pascal sm_61 + batch cap 4->5)
     - ggml/src/ggml-cuda/fattn.cu & fattn-vec.cuh (in-place Q4_0 KV vec attention for T<=8 indexed-bias spec decode)
     - ggml/src/ggml-cuda/norm.cu (single-pass register-resident float4 l2_clip_f32_reg128)
@@ -35,6 +34,7 @@ Inkling 2 CUDA kernels & GP104 + MoE-cache patches
       * Zero-sync `#33963` in-graph device LRU/fill enabled on BOTH dedicated AND borrowed groups AND on per-expert scaled `NVFP4` groups (mirrors ~27 KiB of per-expert `F32` scales into a pinned `CUDA_Host` buffer so `ggml_internal_cache_fill` fills `scale_banks` directly on GPU with zero host syncs; also enables `neg_skip` `n_zero=0` on weight-scaled NVFP4 groups and `LLAMA_MOE_CACHE_SINGLE_PASS` single-pass lookup).
       * In-graph GPU Cache-Affinity & Warm-Lock Hit-Only Routing (`LLAMA_MOE_CACHE_AFFINITY_BONUS` / `LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM`): fused into a single ~2 us CUDA kernel (`ggml_internal_cache_bias` in `ggml/src/ggml-cuda/internal-ops.cu`, collapsing 9 ops/layer -> 1) that counts resident experts in `g.dev.map` and applies soft/warm-lock bias while keeping router `weights` unbiased.
       * Same-stream `#33963` mode (`GGML_CUDA_CACHE_SAME_STREAM=1` in `ggml/src/ggml-cuda/internal-ops.cu`): runs `cache_fill` and `cache_book` directly on `ctx.stream()` to eliminate hundreds of Windows WDDM cross-stream `cudaStreamWaitEvent` KMD flushes/token and produce a pure single-stream Pascal CUDA Graph.
+      * Fast 2-micro-kernel warm-locked MoE router & direct VRAM slot lookup (`LLAMA_MOE_CACHE_FAST_WARM_ROUTE=1` in `internal-ops.cu`, `llama-moe-cache.cpp`, `llama-graph.cpp`): collapses all 14 router + `#33963` assign/fill/book ops per layer into 2 tiny GPU kernels (~3 us total, -576 kernels/token at 48L) on prefill-warmed dedicated caches.
       * GPU-native decode-only expert budgets (`LLAMA_MOE_DECODE_K`, `_CORE`, `_OUTER`, `_PASS0`, `_PASS1`, `_GPU`, `_GPU_PASS0`) directly in `ggml_argsort_top_k` with automatic exact renormalization.
       * Fused single-pass AVX2+FMA CPU `SiTU` (`ggml_map_custom2` in `src/llama-graph.cpp`, collapsing 9 ops/barriers -> 1 on pure-CPU decode layers).
     - Opt-in Pascal `sm_61` CUDA Graphs & NVFP4 Scale-Fold Fusion (`ggml/src/ggml-cuda/ggml-cuda.cu`, `graph.cuh`, `fusion.cu`):

@@ -218,6 +218,7 @@ describe('llama launch environment & args', () => {
       inklingLoopPasses: 2,
       outputShortlistK: 4096,
       moeCacheHitOnlyMinWarm: 16,
+      moeCacheFastWarmRoute: true,
       moeDecodeKGpuPass0: 4,
       platform: 'win32',
       cudaDirs: [],
@@ -228,6 +229,7 @@ describe('llama launch environment & args', () => {
     assert.equal(pascalOptEnv.LLAMA_INKLING_LOOP_PASSES, '2');
     assert.equal(pascalOptEnv.LLAMA_OUTPUT_SHORTLIST_K, '4096');
     assert.equal(pascalOptEnv.LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM, '16');
+    assert.equal(pascalOptEnv.LLAMA_MOE_CACHE_FAST_WARM_ROUTE, '1');
     assert.equal(pascalOptEnv.LLAMA_MOE_DECODE_K_GPU_PASS0, '4');
     assert.equal('GGML_CUDA_DISABLE_GRAPHS' in pascalOptEnv, false);
 

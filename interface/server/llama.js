@@ -676,6 +676,7 @@ function buildChildEnv(baseEnv, binDir, {
   moeCacheLoopedOnly = false,
   moeCacheAffinityBonus = null,
   moeCacheHitOnlyMinWarm = null,
+  moeCacheFastWarmRoute = false,
   moeDecodeKCore = null,
   moeDecodeKOuter = null,
   moeDecodeKPass0 = null,
@@ -721,6 +722,9 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (moeCacheHitOnlyMinWarm != null && Number.isInteger(Number(moeCacheHitOnlyMinWarm)) && Number(moeCacheHitOnlyMinWarm) > 0 && !childEnv.LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM) {
       childEnv.LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM = String(moeCacheHitOnlyMinWarm);
+    }
+    if (moeCacheFastWarmRoute && !childEnv.LLAMA_MOE_CACHE_FAST_WARM_ROUTE) {
+      childEnv.LLAMA_MOE_CACHE_FAST_WARM_ROUTE = '1';
     }
     if (moeDecodeKCore != null && Number.isInteger(Number(moeDecodeKCore)) && !childEnv.LLAMA_MOE_DECODE_K_CORE) {
       childEnv.LLAMA_MOE_DECODE_K_CORE = String(moeDecodeKCore);
