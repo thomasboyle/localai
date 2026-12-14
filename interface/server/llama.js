@@ -730,12 +730,12 @@ function isPascalOrOlderGpu(vramInfo) {
 const INKLING2_MINI_A21_GPU_CORES = 4;
 
 /**
- * Inkling 2 Mini launch profile — combines A28 prefill (195.5 t/s with GGML_SCHED_HOST_PREFETCH
- * off by default) and A30 decode (Q8_0 KV + multi-group tiered MoE borrow + c72 + Copy Engine #2 D2H):
- * - >= 6200 MiB free (<= 16K ctx): core5 + Q8_0 KV + borrow-only (-1) + c72 (~5580 MiB ded).
- * - >= 5600 MiB free (<= 16K ctx): core4 + Q8_0 KV + 512 MiB persistent cache + borrowed scratch + c72 (~5540 MiB ded).
- * - Tight desktop (< 5600 MiB free or > 16K ctx): core4 + Q4_0 KV + borrow-only (-1) + c72 (~4850 MiB ded).
- * (`selectModel` auto-falls back from -1 to 256 MiB on older binaries without borrow-only support.)
+ * Inkling 2 Mini launch profile — Expert-Granular Dynamic Core-12 (2x VRAM efficiency):
+ * - Instead of statically locking 4-6 layers (wasting ~50% of VRAM on cold tail experts), packs
+ *   ALL available VRAM into a persistent dedicated MoE cache + full T<=2 borrowed `-ub 2048` compute
+ *   scratch (~850 MiB) + CUDA `n_zero=0` negative-slot skipping across ALL 12 looped core layers
+ *   (`blk.6..17`, 36 virtual layers = 75% of model) while keeping 3x core persistent across prefill.
+ * - On 16+ GiB GPUs (>= 11500 MiB free), fits all 12 core layers statically (`core12`).
  */
 function chooseInkling2MiniGpuPlan({
   freeVramMib = null,
@@ -746,23 +746,50 @@ function chooseInkling2MiniGpuPlan({
   const coreLayerMib = layout?.coreMoeLayerMib > 0 ? layout.coreMoeLayerMib : 547;
   const free = freeVramMib != null && Number.isFinite(freeVramMib) ? Number(freeVramMib) : null;
   const ctxNum = Number(ctx) || 8192;
-  const canUpgrade = free != null && ctxNum <= 16384;
-  const gpuCoreCount = (canUpgrade && free >= 6600 && ctxNum <= 8192)
-    ? 6
-    : (canUpgrade && free >= 6200 ? 5 : INKLING2_MINI_A21_GPU_CORES);
-  const kvType = canUpgrade && free >= 5600 ? 'q8_0' : 'q4_0';
+  const ctxScale = Math.max(0.25, ctxNum / 8192);
   const ubatch = 2048;
   const batch = 2048;
-  // Reinvest the ~495 MiB freed by disabling WDDM host prefetch into a persistent 512 MiB dedicated
-  // cache + borrowed scratch on 5.6-6.2 GiB desktops; use 0-MiB borrow-only on core5/core6 or tight desktops.
-  const moeCacheMib = (canUpgrade && free >= 5600 && gpuCoreCount === INKLING2_MINI_A21_GPU_CORES) ? 512 : -1;
-  const moeCacheCpuShare = 0.72; // DDR4 (~30 GB/s) vs PCIe Gen3 x16 H2D (~12.5 GB/s) co-execution equilibrium
-  const moeDynTopP = 0.72;       // Cache-Aware Dynamic-k (decode-only, free GPU hits preserved, exact weight renorm)
-  const moeDynMinK = 3;
-  const ctxScale = Math.max(0.25, ctxNum / 8192);
+  const computeMib = 1180; // Measured A28 (#33256, GGML_SCHED_HOST_PREFETCH=0) compute + CUDA runtime overhead
+  const kvType = (free != null && free >= 5600 && ctxNum <= 16384) ? 'q8_0' : 'q4_0';
   const kvMib = Math.round((kvType === 'q8_0' ? 344 : 160) * ctxScale);
-  // Measured A28 (#33256, GGML_SCHED_HOST_PREFETCH=0) compute + CUDA runtime overhead (~1180 MiB on GP104).
-  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + 1180);
+
+  // 16+ GiB GPU: fit all 12 looped core layers statically + borrow-only for prelude/epilogue
+  if (free != null && free >= 11500 && ctxNum <= 16384) {
+    const gpuCoreCount = 12;
+    const moeCacheMib = -1;
+    const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + computeMib);
+    return {
+      profile: 'a21',
+      gpuCoreCount,
+      kvType,
+      ubatch,
+      batch,
+      moeCacheMib,
+      moeCacheCpuShare: 0.72,
+      moeDynTopP: 0.65,
+      moeDynMinK: 2,
+      specDecode: false,
+      opOffload: true,
+      estCudaMib,
+      budgetMib: Math.round(free),
+      moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
+    };
+  }
+
+  // 8 GiB GP104 (Dynamic Core-12): expert-granular persistent cache + full T<=2 borrowed scratch (~850 MiB).
+  // Leaves ~384 MiB WDDM safety headroom; floors to borrow-only (-1) if VRAM is critically tight.
+  const gpuCoreCount = 0;
+  const safetyMarginMib = 384;
+  let moeCacheMib = 2048; // safe default when nvidia-smi is unavailable
+  if (free != null) {
+    const availForCache = free - nonMoeGpuMib - kvMib - computeMib - safetyMarginMib;
+    const rounded = Math.floor(availForCache / 64) * 64;
+    moeCacheMib = rounded >= 512 ? Math.min(rounded, 6144) : -1;
+  }
+  const moeCacheCpuShare = 0.72; // DDR4 (~30 GB/s) vs PCIe Gen3 x16 H2D (~12.5 GB/s) co-execution equilibrium
+  const moeDynTopP = 0.65;       // Cache-Aware Dynamic-k (decode-only, free GPU hits preserved, exact weight renorm)
+  const moeDynMinK = 2;
+  const estCudaMib = Math.round(nonMoeGpuMib + kvMib + Math.max(0, moeCacheMib) + computeMib);
   return {
     profile: 'a21',
     gpuCoreCount,

@@ -181,3 +181,8 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert cases["A35_nospec_lossless_core6_q8kv_borrow_c72"]["args"][cases["A35_nospec_lossless_core6_q8kv_borrow_c72"]["args"].index("-ot") + 1] == MOD.CORE6_INKLING_MINI_OT
     assert cases["A37_nospec_dynk_p72_k3_core5_q8kv_cache256_c72"]["env"]["LLAMA_MOE_DYN_TOP_P"] == "0.72"
     assert cases["A38_nospec_dynk_p65_k2_core6_q8kv_borrow_c72"]["env"]["LLAMA_MOE_DYN_MIN_K"] == "2"
+    a39 = cases["A39_vram2x_dyn12_3584_q8kv_p65_k2_c72"]
+    assert a39["args"][a39["args"].index("-ot") + 1] == MOD.ALL_CPU_MOE_OT
+    assert a39["args"][a39["args"].index("--moe-cache-mib") + 1] == "3584"
+    assert a39["env"]["LLAMA_MOE_DYN_TOP_P"] == "0.65"
+    assert "LLAMA_MOE_DYN_TOP_P" not in cases["A42_vram2x_dyn12_3584_q8kv_lossless_c72"]["env"]

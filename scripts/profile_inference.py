@@ -1546,6 +1546,58 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
             "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.65", "LLAMA_MOE_DYN_MIN_K": "2"},
             "warmup_tokens": 128,
         },
+        {
+            "id": "A39_vram2x_dyn12_3584_q8kv_p65_k2_c72",
+            "desc": "2x VRAM efficiency: Dynamic Core-12 (core0 + 3584 MiB persistent + ~850 MiB T<=2 borrow + n_zero=0) + Q8_0 KV + dynk p65 k2 c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3584", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.65", "LLAMA_MOE_DYN_MIN_K": "2"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A40_vram2x_dyn12_3840_q4kv_p65_k2_c72",
+            "desc": "2x VRAM efficiency max-slots: Dynamic Core-12 (3840 MiB persistent + ~850 MiB T<=2 borrow + n_zero=0) + Q4_0 KV + dynk p65 k2 c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3840", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.65", "LLAMA_MOE_DYN_MIN_K": "2"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A41_vram2x_dyn12_3584_q8kv_p72_k3_c72",
+            "desc": "2x VRAM efficiency high-fidelity: Dynamic Core-12 (3584 MiB + ~850 MiB borrow + n_zero=0) + Q8_0 KV + dynk p72 k3 c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3584", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.72", "LLAMA_MOE_DYN_MIN_K": "3"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A42_vram2x_dyn12_3584_q8kv_lossless_c72",
+            "desc": "2x VRAM efficiency 100% lossless (exact k=8): Dynamic Core-12 (3584 MiB + ~850 MiB borrow + n_zero=0) + Q8_0 KV + c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3584", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
     ]
     dspark = find_dspark_draft(model_path)
     if dspark is not None:
