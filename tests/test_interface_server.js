@@ -241,7 +241,7 @@ describe('llama launch environment & args', () => {
     assert.equal(miniArgs[miniArgs.indexOf('--moe-cache-cpu-share') + 1], '0.8');
     assert.equal(miniArgs.includes('--op-offload'), true);
     assert.equal(miniArgs.includes('--no-op-offload'), false);
-    assert.equal(miniArgs[miniArgs.indexOf('--spec-type') + 1], 'ngram-mod');
+    assert.equal(miniArgs.includes('--spec-type'), false);
     assert.equal(miniArgs.includes('-dev'), false);
     assert.equal(miniArgs.includes('--jinja'), true);
     assert.equal(miniArgs[miniArgs.indexOf('--checkpoint-min-step') + 1], '512');
@@ -259,7 +259,7 @@ describe('llama launch environment & args', () => {
     assert.equal(customArgs[customArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(llama.INKLING2_MINI_A21_GPU_CORES));
     assert.equal(customArgs.includes('--moe-cache-mib'), false);
     assert.equal(customArgs.includes('--op-offload'), true);
-    assert.equal(customArgs[customArgs.indexOf('--spec-type') + 1], 'ngram-mod');
+    assert.equal(customArgs.includes('--spec-type'), false);
 
     const smallArgs = llama.buildArgs(
       { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
@@ -313,7 +313,17 @@ describe('llama launch environment & args', () => {
     assert.equal(roomyPlan.gpuCoreCount, 5);
     assert.equal(roomyPlan.kvType, 'q8_0');
     assert.equal(roomyPlan.moeCacheMib, -1);
+    assert.equal(roomyPlan.moeDynTopP, 0.72);
+    assert.equal(roomyPlan.moeDynMinK, 3);
+    assert.equal(roomyPlan.specDecode, false);
     assert.equal(roomyPlan.moeOt, llama.buildInkling2MiniMoeOt(5));
+
+    // >= 6600 MiB free (<=8K ctx): upgrades to 6 static core GPU layers (18/48 virt layers on GPU)
+    const maxPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6700, ctx: 8192, layout });
+    assert.equal(maxPlan.gpuCoreCount, 6);
+    assert.equal(maxPlan.kvType, 'q8_0');
+    assert.equal(maxPlan.moeCacheMib, -1);
+    assert.equal(maxPlan.moeOt, llama.buildInkling2MiniMoeOt(6));
 
     // Large context stays conservative on core4 + q4_0 KV
     const bigCtxPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6378, ctx: 32768, layout });

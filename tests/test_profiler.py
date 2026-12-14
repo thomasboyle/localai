@@ -177,3 +177,7 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert a32_args[a32_args.index("-ot") + 1] == MOD.CORE5_INKLING_MINI_OT
     assert a32_args[a32_args.index("--moe-cache-mib") + 1] == "-1"
     assert "A33_best_a28_a30_core5_q8kv_cache256_c72" in cases
+    assert "--spec-type" not in cases["A34_nospec_lossless_core5_q8kv_cache256_c72"]["args"]
+    assert cases["A35_nospec_lossless_core6_q8kv_borrow_c72"]["args"][cases["A35_nospec_lossless_core6_q8kv_borrow_c72"]["args"].index("-ot") + 1] == MOD.CORE6_INKLING_MINI_OT
+    assert cases["A37_nospec_dynk_p72_k3_core5_q8kv_cache256_c72"]["env"]["LLAMA_MOE_DYN_TOP_P"] == "0.72"
+    assert cases["A38_nospec_dynk_p65_k2_core6_q8kv_borrow_c72"]["env"]["LLAMA_MOE_DYN_MIN_K"] == "2"

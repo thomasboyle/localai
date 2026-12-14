@@ -663,7 +663,7 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
  *   profiling showed +35% faster decode with graphs off), sets GGML_CUDA_DISABLE_GRAPHS='1';
  *   otherwise removes the variable (because llama.cpp checks `getenv(...) != nullptr`).
  */
-function buildChildEnv(baseEnv, binDir, { isInkling = false, disableCudaGraphs = false, platform = process.platform, cudaDirs = null } = {}) {
+function buildChildEnv(baseEnv, binDir, { isInkling = false, disableCudaGraphs = false, moeDynTopP = null, moeDynMinK = null, platform = process.platform, cudaDirs = null } = {}) {
   const childEnv = { ...(baseEnv || {}) };
   const sep = platform === 'win32' ? ';' : ':';
 
@@ -675,6 +675,13 @@ function buildChildEnv(baseEnv, binDir, { isInkling = false, disableCudaGraphs =
     }
     if (disableCudaGraphs) {
       childEnv.GGML_CUDA_DISABLE_GRAPHS = '1';
+    }
+    // Honor explicit caller/parent LLAMA_MOE_DYN_TOP_P override (e.g. =1 for exact k=8); otherwise apply plan.
+    if (moeDynTopP != null && Number.isFinite(Number(moeDynTopP)) && Number(moeDynTopP) < 1.0 && !childEnv.LLAMA_MOE_DYN_TOP_P) {
+      childEnv.LLAMA_MOE_DYN_TOP_P = String(moeDynTopP);
+    }
+    if (moeDynMinK != null && Number.isInteger(Number(moeDynMinK)) && !childEnv.LLAMA_MOE_DYN_MIN_K) {
+      childEnv.LLAMA_MOE_DYN_MIN_K = String(moeDynMinK);
     }
   }
 
@@ -740,14 +747,18 @@ function chooseInkling2MiniGpuPlan({
   const free = freeVramMib != null && Number.isFinite(freeVramMib) ? Number(freeVramMib) : null;
   const ctxNum = Number(ctx) || 8192;
   const canUpgrade = free != null && ctxNum <= 16384;
-  const gpuCoreCount = canUpgrade && free >= 6200 ? 5 : INKLING2_MINI_A21_GPU_CORES;
+  const gpuCoreCount = (canUpgrade && free >= 6600 && ctxNum <= 8192)
+    ? 6
+    : (canUpgrade && free >= 6200 ? 5 : INKLING2_MINI_A21_GPU_CORES);
   const kvType = canUpgrade && free >= 5600 ? 'q8_0' : 'q4_0';
   const ubatch = 2048;
   const batch = 2048;
   // Reinvest the ~495 MiB freed by disabling WDDM host prefetch into a persistent 512 MiB dedicated
-  // cache + borrowed scratch on 5.6-6.2 GiB desktops; use 0-MiB borrow-only on core5 or tight desktops.
+  // cache + borrowed scratch on 5.6-6.2 GiB desktops; use 0-MiB borrow-only on core5/core6 or tight desktops.
   const moeCacheMib = (canUpgrade && free >= 5600 && gpuCoreCount === INKLING2_MINI_A21_GPU_CORES) ? 512 : -1;
   const moeCacheCpuShare = 0.72; // DDR4 (~30 GB/s) vs PCIe Gen3 x16 H2D (~12.5 GB/s) co-execution equilibrium
+  const moeDynTopP = 0.72;       // Cache-Aware Dynamic-k (decode-only, free GPU hits preserved, exact weight renorm)
+  const moeDynMinK = 3;
   const ctxScale = Math.max(0.25, ctxNum / 8192);
   const kvMib = Math.round((kvType === 'q8_0' ? 344 : 160) * ctxScale);
   // Measured A28 (#33256, GGML_SCHED_HOST_PREFETCH=0) compute + CUDA runtime overhead (~1180 MiB on GP104).
@@ -760,6 +771,9 @@ function chooseInkling2MiniGpuPlan({
     batch,
     moeCacheMib,
     moeCacheCpuShare,
+    moeDynTopP,
+    moeDynMinK,
+    specDecode: false,
     opOffload: true,
     estCudaMib,
     budgetMib: free != null ? Math.round(free) : null,
@@ -1043,9 +1057,10 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
       '-ctv', kvType,
       '-ot', moeOt
     );
+    const specDecode = (opts && opts.specDecode != null) ? Boolean(opts.specDecode) : Boolean(dsparkPath);
     if (dsparkPath) {
       extrasRaw.push('-md', dsparkPath, '--spec-type', 'draft-dspark', '--spec-draft-n-max', '1', '-ngld', 'all');
-    } else {
+    } else if (specDecode) {
       extrasRaw.push('--spec-type', 'ngram-mod');
     }
     if (moeCacheMib > 0 || moeCacheMib === -1) {
@@ -1335,10 +1350,6 @@ async function selectModel(settings, modelPath, mmprojPath) {
 
     // GP104 (Pascal, cc < 7.0) + hybrid CPU/GPU MoE decodes ~35% faster with CUDA graphs off.
     const disableCudaGraphs = inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
-    const childEnv = buildChildEnv(process.env, binDir, {
-      isInkling: inklingInfo.isInkling,
-      disableCudaGraphs,
-    });
 
     const ctx = Number(settings.context_size) || 8192;
     const inklingLayout = inklingInfo.isInkling2Mini ? readInklingWeightLayout(modelPath) : null;
@@ -1349,6 +1360,13 @@ async function selectModel(settings, modelPath, mmprojPath) {
           layout: inklingLayout,
         })
       : null;
+
+    const childEnv = buildChildEnv(process.env, binDir, {
+      isInkling: inklingInfo.isInkling,
+      disableCudaGraphs,
+      moeDynTopP: gpuPlan?.moeDynTopP ?? null,
+      moeDynMinK: gpuPlan?.moeDynMinK ?? null,
+    });
 
     let gpuCoreCount = gpuPlan ? gpuPlan.gpuCoreCount : 0;
     const kvType = gpuPlan ? gpuPlan.kvType : 'q4_0';

@@ -51,6 +51,7 @@ SERVER_LOG_PATH = DATA_DIR / "server.log"
 DEFAULT_INKLING_MINI_OT = r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE4_INKLING_MINI_OT = r"blk\.([0-5]|1[0-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE5_INKLING_MINI_OT = r"blk\.([0-5]|1[1-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
+CORE6_INKLING_MINI_OT = r"blk\.([0-5]|1[2-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 ALL_CPU_MOE_OT = r"blk\.\d+\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 
 # GGML tensor type table (subset covering all common + Inkling 2 types): id -> (name, block_size, bytes_per_block)
@@ -1478,6 +1479,71 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
                 "--spec-type", "ngram-mod",
             ],
             "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A34_nospec_lossless_core5_q8kv_cache256_c72",
+            "desc": "No-spec 100% lossless: core5 + Q8_0 KV + 256 MiB cache + borrow c72 + AVX2 SiTU + flat CPU mul_mat_id",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE5_INKLING_MINI_OT,
+                "--moe-cache-mib", "256", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A35_nospec_lossless_core6_q8kv_borrow_c72",
+            "desc": "No-spec 100% lossless max-GPU: core6 (18/48 virt layers on GPU) + Q8_0 KV + borrow-only c72 + AVX2 SiTU",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE6_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A36_nospec_dynk_p80_k3_core5_q8kv_cache256_c72",
+            "desc": "No-spec Cache-Aware Dynamic-k (top_p=0.80, min_k=3, free hits kept) + core5 + Q8_0 KV + 256 MiB cache c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE5_INKLING_MINI_OT,
+                "--moe-cache-mib", "256", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.80", "LLAMA_MOE_DYN_MIN_K": "3"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A37_nospec_dynk_p72_k3_core5_q8kv_cache256_c72",
+            "desc": "No-spec Cache-Aware Dynamic-k (top_p=0.72, min_k=3, free hits kept) + core5 + Q8_0 KV + 256 MiB cache c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE5_INKLING_MINI_OT,
+                "--moe-cache-mib", "256", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.72", "LLAMA_MOE_DYN_MIN_K": "3"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A38_nospec_dynk_p65_k2_core6_q8kv_borrow_c72",
+            "desc": "No-spec 2x-target: Cache-Aware Dynamic-k (top_p=0.65, min_k=2, free hits kept) + core6 + Q8_0 KV + borrow c72",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE6_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.72",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "LLAMA_MOE_DYN_TOP_P": "0.65", "LLAMA_MOE_DYN_MIN_K": "2"},
             "warmup_tokens": 128,
         },
     ]
