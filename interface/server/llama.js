@@ -697,17 +697,18 @@ function isPascalOrOlderGpu(vramInfo) {
 
 /**
  * Choose a WDDM-safe GPU MoE allocation and KV cache dtype for Inkling 2 Mini.
- * Calibrated from GTX 1070 Ti profiling:
- * - Reserving ~1.4 GiB free VRAM (and >=2.6 GiB total desktop/browser margin on Windows WDDM)
+ * Calibrated from GTX 1070 Ti profiling (A8-A15):
+ * - Reserving ~1.1 GiB free VRAM (and >=2.2 GiB total desktop/browser margin on Windows WDDM)
  *   prevents active browser UI compositing (e.g. Dia/Chrome) from evicting GPU tensors over PCIe.
  * - Always enforces --no-op-offload: on inkling2_loop, --op-offload forces ggml_gallocr to keep
  *   all 9 looped core layers' GPU copies live across passes (~6.8 GiB single buffer -> OOM on 8 GiB,
  *   and -14% slower prefill even at 5 CPU core layers).
- * - On 8 GiB GPUs where all 9 loop-core layers do not fit statically, puts MoE experts in pinned
- *   host RAM and allocates a dynamic ClassLRU GPU expert cache (--moe-cache-mib + --moe-cache-cpu-share 0.80)
- *   with --no-op-offload, giving the full headroom to the GPU expert cache.
- * - On >=12 GiB GPUs where all 9 core layers fit statically, pins all 9 core layers and uses any
- *   leftover budget for a dynamic prelude/epilogue MoE cache.
+ * - Static looped-core layer offload (A14) decisively beat pure dynamic --moe-cache-mib (A10-A12, A15)
+ *   on both prefill (+23%) and decode (+9%), because each static core layer eliminates 3 CPU MoE visits
+ *   with zero per-layer CUDA sync / PCIe upload overhead.
+ * - Picks the highest static GPU core count (0..9) that fits in budget, preferring F16 KV when it
+ *   does not cost a whole core layer and automatically switching to Q4_0 KV when that unlocks
+ *   an additional static core layer on GPU.
  */
 function chooseInkling2MiniGpuPlan({
   freeVramMib = null,
@@ -719,70 +720,57 @@ function chooseInkling2MiniGpuPlan({
   const nonMoeGpuMib = layout?.nonMoeGpuMib > 0 ? layout.nonMoeGpuMib : 1266;
   const coreLayerMib = layout?.coreMoeLayerMib > 0 ? layout.coreMoeLayerMib : 547;
   const maxCore = layout?.coreLayers > 0 ? Math.min(9, layout.coreLayers) : 9;
-  const totalCoreMib = maxCore * coreLayerMib;
   const runtimeOverheadMib = 420;
   const ctxScale = Math.max(0.25, (Number(ctx) || 8192) / 8192);
   const kvMibFor = (kvType) => Math.round((kvType === 'f16' ? 620 : 160) * ctxScale);
-  const roundDown64 = (v) => Math.max(0, Math.floor(v / 64) * 64);
+  const estTotalMib = (coreCount, kvType) =>
+    Math.round(nonMoeGpuMib + coreCount * coreLayerMib + kvMibFor(kvType) + runtimeOverheadMib);
 
   if (freeVramMib == null || !Number.isFinite(freeVramMib) || freeVramMib <= 0) {
     const kvType = (Number(ctx) || 8192) <= 8192 ? 'f16' : 'q4_0';
-    const moeCacheMib = 2048;
+    const gpuCoreCount = Math.min(maxCore, 5);
     return {
-      gpuCoreCount: 0,
+      gpuCoreCount,
       kvType,
-      moeCacheMib,
-      moeCacheCpuShare: 0.8,
+      moeCacheMib: 0,
+      moeCacheCpuShare: 0,
       opOffload: false,
-      estCudaMib: Math.round(nonMoeGpuMib + kvMibFor(kvType) + runtimeOverheadMib + moeCacheMib),
+      estCudaMib: estTotalMib(gpuCoreCount, kvType),
       budgetMib: null,
-      moeOt: buildInkling2MiniMoeOt(0),
+      moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
     };
   }
 
-  const reserveFree = platform === 'win32' ? 1400 : 512;
+  const reserveFree = platform === 'win32' ? 1100 : 512;
   let budgetMib = Math.max(1500, freeVramMib - reserveFree);
   if (platform === 'win32' && totalVramMib != null && Number.isFinite(totalVramMib) && totalVramMib > 0) {
-    // Keep >=2.6 GiB of total VRAM outside llama-server on Windows WDDM so foreground browser
+    // Keep >=2.2 GiB of total VRAM outside llama-server on Windows WDDM so foreground browser
     // compositing (Dia/Chrome/Edge + DWM) cannot reclaim VRAM and trigger 0.4 t/s PCIe thrashing.
-    budgetMib = Math.min(budgetMib, Math.max(1500, totalVramMib - 2600));
+    budgetMib = Math.min(budgetMib, Math.max(1500, totalVramMib - 2200));
   }
 
-  const availFor = (kvType) => budgetMib - nonMoeGpuMib - kvMibFor(kvType) - runtimeOverheadMib;
-  const availF16 = availFor('f16');
-  const availQ4 = availFor('q4_0');
-  // Prefer F16 KV (+10% decode on GP104, zero KV quant loss) unless it leaves <1600 MiB for MoE
-  // while Q4_0 KV opens meaningfully more headroom (e.g. 32k context on 8 GiB VRAM).
-  const kvType = (availF16 >= 1600 || availF16 >= availQ4) ? 'f16' : 'q4_0';
-  const availMoeMib = Math.max(0, kvType === 'f16' ? availF16 : availQ4);
+  const fitCores = (kvType) => {
+    const avail = budgetMib - nonMoeGpuMib - kvMibFor(kvType) - runtimeOverheadMib;
+    if (avail <= 0) return 0;
+    return Math.max(0, Math.min(maxCore, Math.floor(avail / coreLayerMib)));
+  };
 
-  if (availMoeMib >= totalCoreMib) {
-    // Large GPU: pin all 9 looped core layers statically; spend surplus VRAM on dynamic prelude/epilogue cache.
-    const leftover = availMoeMib - totalCoreMib;
-    const moeCacheMib = leftover >= 512 ? roundDown64(leftover) : 0;
-    return {
-      gpuCoreCount: maxCore,
-      kvType,
-      moeCacheMib,
-      moeCacheCpuShare: moeCacheMib > 0 ? 0.8 : 0,
-      opOffload: false,
-      estCudaMib: Math.round(nonMoeGpuMib + totalCoreMib + kvMibFor(kvType) + runtimeOverheadMib + moeCacheMib),
-      budgetMib: Math.round(budgetMib),
-      moeOt: buildInkling2MiniMoeOt(maxCore),
-    };
-  }
+  const coresF16 = fitCores('f16');
+  const coresQ4 = fitCores('q4_0');
+  // Prefer F16 KV when it fits the same number of static core layers; switch to Q4_0 KV
+  // whenever the ~460 MiB savings unlocks at least one additional static looped-core layer on GPU.
+  const kvType = coresQ4 > coresF16 ? 'q4_0' : 'f16';
+  const gpuCoreCount = kvType === 'q4_0' ? coresQ4 : coresF16;
 
-  // 8 GiB desktop GPU: dynamic ClassLRU GPU expert cache across all 24 physical layers + --no-op-offload.
-  const moeCacheMib = availMoeMib >= 256 ? roundDown64(availMoeMib) : 0;
   return {
-    gpuCoreCount: 0,
+    gpuCoreCount,
     kvType,
-    moeCacheMib,
-    moeCacheCpuShare: moeCacheMib > 0 ? 0.8 : 0,
+    moeCacheMib: 0,
+    moeCacheCpuShare: 0,
     opOffload: false,
-    estCudaMib: Math.round(nonMoeGpuMib + kvMibFor(kvType) + runtimeOverheadMib + moeCacheMib),
+    estCudaMib: estTotalMib(gpuCoreCount, kvType),
     budgetMib: Math.round(budgetMib),
-    moeOt: buildInkling2MiniMoeOt(0),
+    moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
   };
 }
 
@@ -1040,9 +1028,8 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
     const moeOt = (opts && opts.moeOtOverride) ||
       customOt ||
       buildInkling2MiniMoeOt(opts && opts.gpuCoreCount != null ? opts.gpuCoreCount : (moeCacheMib > 0 ? 0 : 5));
-    // GP104 profiling: always keep --no-op-offload (op-offload balloons inkling2_loop compute
-    // buffers to 6.8 GiB / OOM and regresses prefill by -14%), F16 KV (+10% decode), and
-    // dynamic ClassLRU GPU MoE cache when no custom inkling_moe_ot is set.
+    // GP104 profiling (A14 winner): static looped-core GPU layers + --no-op-offload + ngram-mod
+    // speculative decoding (zero prefill penalty unlike ngram-simple, real decode speedup on code/chat).
     extrasRaw.push(
       '-fit', 'off',
       '--no-op-offload',
@@ -1051,7 +1038,8 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
       '-ub', '512',
       '-ctk', kvType,
       '-ctv', kvType,
-      '-ot', moeOt
+      '-ot', moeOt,
+      '--spec-type', 'ngram-mod'
     );
     if (moeCacheMib > 0) {
       extrasRaw.push('--moe-cache-mib', String(moeCacheMib), '--moe-cache-cpu-share', String(moeCacheCpuShare));
