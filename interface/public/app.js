@@ -2903,28 +2903,27 @@ function wire() {
     e.target.value = '';
   };
   document.addEventListener('paste', async (e) => {
+    const input = $('input');
     const target = e.target;
-    if (target && target !== $('input')) {
+    if (target && target !== input) {
       const tag = target.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
     }
-    // Cancel default paste to prevent the browser from also pasting the image
-    e.preventDefault();
-    const images = clipboardImageFiles(e.clipboardData);
+    const data = e.clipboardData;
+    const images = clipboardImageFiles(data);
+    // Leave text-only paste to the browser. Cancel only when attaching an image.
     if (!images.length) return;
-    if (target === $('input')) {
-      const text = e.clipboardData.getData('text/plain');
+    e.preventDefault();
+    if (target === input && data) {
+      const text = data.getData('text/plain');
       if (text) {
-        const el = $('input');
-        const start = el.selectionStart ?? el.value.length;
-        const end = el.selectionEnd ?? el.value.length;
-        el.setRangeText(text, start, end, 'end');
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? input.value.length;
+        input.setRangeText(text, start, end, 'end');
       }
     }
     // Attach only the first image to avoid duplicate attachments
     await addAttachmentFiles([images[0]]);
-    // Dispose clipboardData before preventDefault is called again elsewhere
-    e.clipboardData.dispose();
   });
   $('input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
