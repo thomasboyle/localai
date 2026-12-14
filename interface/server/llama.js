@@ -666,9 +666,11 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
 function buildChildEnv(baseEnv, binDir, {
   isInkling = false,
   disableCudaGraphs = false,
+  allowPascalGraphs = false,
   moeDynTopP = null,
   moeDynMinK = null,
   moeCacheLoopedOnly = false,
+  moeCacheAffinityBonus = null,
   moeDecodeKCore = null,
   moeDecodeKOuter = null,
   moeDecodeKPass0 = null,
@@ -685,12 +687,19 @@ function buildChildEnv(baseEnv, binDir, {
         delete childEnv[k];
       }
     }
-    if (disableCudaGraphs) {
+    if (allowPascalGraphs && !disableCudaGraphs) {
+      if (!childEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS) {
+        childEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS = '1';
+      }
+    } else if (disableCudaGraphs) {
       childEnv.GGML_CUDA_DISABLE_GRAPHS = '1';
     }
     // Honor explicit caller/parent env overrides; otherwise apply the GPU plan.
     if (moeCacheLoopedOnly && !childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY) {
       childEnv.LLAMA_MOE_CACHE_LOOPED_ONLY = '1';
+    }
+    if (moeCacheAffinityBonus != null && Number.isFinite(Number(moeCacheAffinityBonus)) && Number(moeCacheAffinityBonus) > 0 && !childEnv.LLAMA_MOE_CACHE_AFFINITY_BONUS) {
+      childEnv.LLAMA_MOE_CACHE_AFFINITY_BONUS = String(moeCacheAffinityBonus);
     }
     if (moeDecodeKCore != null && Number.isInteger(Number(moeDecodeKCore)) && !childEnv.LLAMA_MOE_DECODE_K_CORE) {
       childEnv.LLAMA_MOE_DECODE_K_CORE = String(moeDecodeKCore);
@@ -798,8 +807,10 @@ function chooseInkling2MiniGpuPlan({
 
   const moeCacheCpuShare = 0.0; // enables #33963 zero-sync in-graph GPU lookup + overlapped async fill
   const moeCacheLoopedOnly = gpuCoreCount < 12;
-  const moeDecodeKCore = 3;
+  const moeCacheAffinityBonus = gpuCoreCount < 12 ? 0.06 : null;
+  const moeDecodeKCore = 2;
   const moeDecodeKOuter = 2;
+  const allowPascalGraphs = true; // contiguous 36-layer GPU core split captures cleanly into 1 CUDA graph
   const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + computeMib);
   return {
     profile: 'a21',
@@ -810,8 +821,10 @@ function chooseInkling2MiniGpuPlan({
     moeCacheMib,
     moeCacheCpuShare,
     moeCacheLoopedOnly,
+    moeCacheAffinityBonus,
     moeDecodeKCore,
     moeDecodeKOuter,
+    allowPascalGraphs,
     moeDynTopP: null,
     moeDynMinK: null,
     specDecode: false,
@@ -1389,9 +1402,8 @@ async function selectModel(settings, modelPath, mmprojPath) {
     const preLaunchVram = await queryNvidiaFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    // GP104 (Pascal, cc < 7.0) + hybrid CPU/GPU MoE decodes ~35% faster with CUDA graphs off.
-    const disableCudaGraphs = inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
-
+    // With the contiguous zero-sync 36-layer GPU core (no spec decode, fixed T=1), allow Pascal CUDA
+    // graphs when the plan enables them; otherwise keep graphs off on Pascal hybrid splits.
     const ctx = Number(settings.context_size) || 8192;
     const inklingLayout = inklingInfo.isInkling2Mini ? readInklingWeightLayout(modelPath) : null;
     const gpuPlan = inklingInfo.isInkling2Mini
@@ -1402,10 +1414,15 @@ async function selectModel(settings, modelPath, mmprojPath) {
         })
       : null;
 
+    const allowPascalGraphs = Boolean(inklingInfo.isInkling2Mini && gpuPlan?.allowPascalGraphs);
+    const disableCudaGraphs = !allowPascalGraphs && inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
+
     const childEnv = buildChildEnv(process.env, binDir, {
       isInkling: inklingInfo.isInkling,
       disableCudaGraphs,
+      allowPascalGraphs,
       moeCacheLoopedOnly: Boolean(gpuPlan?.moeCacheLoopedOnly),
+      moeCacheAffinityBonus: gpuPlan?.moeCacheAffinityBonus ?? null,
       moeDecodeKCore: gpuPlan?.moeDecodeKCore ?? null,
       moeDecodeKOuter: gpuPlan?.moeDecodeKOuter ?? null,
       moeDynTopP: gpuPlan?.moeDynTopP ?? null,

@@ -32,9 +32,11 @@ Inkling 2 CUDA kernels & GP104 + MoE-cache patches
     - ggml/src/ggml-cuda/norm.cu (single-pass register-resident float4 l2_clip_f32_reg128)
     - ggml/src/ggml-cpu/* (AVX2 NVFP4, Q8_0, and Q5_K multi-row GEMV / multi-col strip GEMM CPU MoE offload with prefetch, static 4-row-aligned T=1 GEMV partitioning with zero atomic contention, skip src1 quant for -1/masked experts, and AVX2+FMA vectorized ggml_vec_tanh_f32 / ggml_vec_sigmoid_f32 for CPU SiTU)
     - Cache-Aware Dynamic-k & GPU-Native Decode k_eff Routing (src/llama-moe-cache.cpp, src/llama-moe-cache.h, src/llama-graph.cpp):
-      * Zero-sync `#33963` in-graph device LRU/fill enabled on borrowed compute-buffer groups (`init_dev_state` + `borrow_prepare` reset) and `LLAMA_MOE_CACHE_LOOPED_ONLY=1` so all 36 looped core virtual layers execute in ONE uninterrupted GPU graph.
-      * GPU-native decode-only off-GPU expert budgets (`LLAMA_MOE_DECODE_K`, `_CORE`, `_OUTER`, `_PASS0`, `_PASS1`) directly in `ggml_argsort_top_k` with automatic exact renormalization (zero host syncs; prefill & static GPU layers stay exact k=8).
-      * Host-managed Cache-Aware Dynamic-k (`LLAMA_MOE_DYN_TOP_P` / `LLAMA_MOE_DYN_MIN_K`) preserving top min_k + cumulative mass + all free GPU cache hits.
+      * Zero-sync `#33963` in-graph device LRU/fill enabled on borrowed compute-buffer groups (`init_dev_state` + `borrow_prepare` reset), `LLAMA_MOE_CACHE_LOOPED_ONLY=1` (36-layer contiguous GPU core), and `LLAMA_MOE_CACHE_BORROW_ALL=1` (48-layer pure-GPU single graph).
+      * In-graph GPU Cache-Affinity Routing (`LLAMA_MOE_CACHE_AFFINITY_BONUS`): adds a tie-breaker bonus to `selection_probs` for experts already resident in `g.dev.map` while keeping router `weights` unbiased (100% GPU, zero host syncs, CUDA-graph-capturable).
+      * GPU-native decode-only expert budgets (`LLAMA_MOE_DECODE_K`, `_CORE`, `_OUTER`, `_PASS0`, `_PASS1`, `_GPU`, `_GPU_PASS0`) directly in `ggml_argsort_top_k` with automatic exact renormalization.
+      * Fused single-pass AVX2+FMA CPU `SiTU` (`ggml_map_custom2` in `src/llama-graph.cpp`, collapsing 9 ops/barriers -> 1 on pure-CPU decode layers).
+    - Opt-in Pascal `sm_61` CUDA Graphs (`GGML_CUDA_ALLOW_PASCAL_GRAPHS=1` in `ggml/src/ggml-cuda/ggml-cuda.cu`): captures the contiguous 36-layer/48-layer `T=1` GPU split into a single `cudaGraphLaunch`.
     - Note: Pascal CUDA graphs remain disabled (upstream < VOLTA gate); GP104 profiling showed +35% faster decode with CUDA graphs off on hybrid CPU/GPU MoE.
 
 Apply from the project root with:

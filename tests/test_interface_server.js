@@ -298,7 +298,9 @@ describe('llama launch environment & args', () => {
     assert.equal(tightPlan.moeCacheMib, -1);
     assert.equal(tightPlan.moeCacheCpuShare, 0);
     assert.equal(tightPlan.moeCacheLoopedOnly, true);
-    assert.equal(tightPlan.moeDecodeKCore, 3);
+    assert.equal(tightPlan.moeCacheAffinityBonus, 0.06);
+    assert.equal(tightPlan.allowPascalGraphs, true);
+    assert.equal(tightPlan.moeDecodeKCore, 2);
     assert.equal(tightPlan.moeDecodeKOuter, 2);
     assert.equal(tightPlan.specDecode, false);
     assert.equal(tightPlan.opOffload, true);

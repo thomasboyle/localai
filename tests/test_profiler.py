@@ -196,3 +196,7 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert a45["env"]["LLAMA_MOE_DECODE_K_PASS0"] == "2"
     assert "A47_30tps_core6_cache512_ingraph_lossless" in cases
     assert "A48_30tps_core7_ingraph_k2_outer2" in cases
+    assert cases["A50_a48_plus_pascal_graphs"]["env"]["GGML_CUDA_ALLOW_PASCAL_GRAPHS"] == "1"
+    assert "GGML_CUDA_DISABLE_GRAPHS" not in cases["A50_a48_plus_pascal_graphs"]["env"]
+    assert cases["A52_30tps_a48_graphs_affinity_06"]["env"]["LLAMA_MOE_CACHE_AFFINITY_BONUS"] == "0.06"
+    assert cases["A54_30tps_pure_gpu_48L_single_graph"]["env"]["LLAMA_MOE_CACHE_BORROW_ALL"] == "1"

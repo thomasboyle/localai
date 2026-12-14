@@ -1725,7 +1725,7 @@ index 733fa8a..ce38156 100644
          }
          return BEST_FATTN_KERNEL_TILE;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index efb2d96..317dbf0 100644
+index efb2d96..390ecd5 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1002,6 +1002,26 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -1864,7 +1864,20 @@ index efb2d96..317dbf0 100644
      CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
  
      GGML_UNUSED(backend);
-@@ -3174,6 +3293,10 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -2795,7 +2914,11 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        static const bool allow_pascal_graphs = []() {
++            const char * v = getenv("GGML_CUDA_ALLOW_PASCAL_GRAPHS");
++            return v != nullptr && atoi(v) != 0;
++        }();
++        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && !allow_pascal_graphs) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+             }
+@@ -3174,6 +3297,10 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
      /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
@@ -4492,10 +4505,109 @@ index d9cd4f9..7521394 100644
  
  // the backend buffers that a state write of this memory would touch - empty caches report none
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1db3be8..f2e3973 100644
+index 1db3be8..fe06159 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1818,6 +1818,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -23,6 +23,98 @@
+ #include <array>
+ #include <cstring>
+ #include <numeric>
++#if defined(__AVX2__) && defined(__FMA__)
++#include <immintrin.h>
++#endif
++
++namespace {
++
++#if defined(__AVX2__) && defined(__FMA__)
++// Fast AVX2+FMA expf (1.5 ULP, range-safe for [-88, 88]) for fused single-pass CPU SiTU.
++static inline __m256 llama_situ_v_expf(__m256 x) {
++    const __m256 r = _mm256_set1_ps(0x1.8p23f);
++    const __m256 z = _mm256_fmadd_ps(x, _mm256_set1_ps(0x1.715476p+0f), r);
++    const __m256 n = _mm256_sub_ps(z, r);
++    const __m256 b = _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.7f7d1cp-20f),
++                                      _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.62e4p-1f), x));
++    const __m256i e = _mm256_slli_epi32(_mm256_castps_si256(z), 23);
++    const __m256  k = _mm256_castsi256_ps(_mm256_add_epi32(e, _mm256_castps_si256(_mm256_set1_ps(1.0f))));
++    const __m256  u = _mm256_mul_ps(b, b);
++    const __m256  j = _mm256_fmadd_ps(
++        _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_set1_ps(0x1.0e4020p-7f), b, _mm256_set1_ps(0x1.573e2ep-5f)), u,
++                        _mm256_fmadd_ps(_mm256_set1_ps(0x1.555e66p-3f), b, _mm256_set1_ps(0x1.fffdb6p-2f))),
++        u, _mm256_mul_ps(_mm256_set1_ps(0x1.ffffecp-1f), b));
++    return _mm256_fmadd_ps(j, k, k);
++}
++
++static inline __m256 llama_situ_v_tanhf(__m256 vx) {
++    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
++    const __m256 one       = _mm256_set1_ps(1.0f);
++    const __m256 neg_two   = _mm256_set1_ps(-2.0f);
++    const __m256 max_ax    = _mm256_set1_ps(10.0f);
++    const __m256 sign      = _mm256_and_ps(vx, sign_mask);
++    const __m256 ax        = _mm256_min_ps(_mm256_andnot_ps(sign_mask, vx), max_ax);
++    const __m256 e         = llama_situ_v_expf(_mm256_mul_ps(neg_two, ax));
++    const __m256 t         = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
++    return _mm256_or_ps(t, sign);
++}
++#endif
++
++// Fused single-pass CPU SiTU: dst = beta*tanh(g/beta)*sigmoid(g) * (lb > 0 ? lb*tanh(u/lb) : u).
++// Collapses 9 separate GGML ops (9 threadpool barriers) into 1 pass on pure-CPU MoE layers.
++static void llama_cpu_situ_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * b, int ith, int nth, void * userdata) {
++    const auto * hp = static_cast<const llama_hparams *>(userdata);
++    const float beta     = hp->situ_beta;
++    const float inv_beta = 1.0f / beta;
++    const float lb       = hp->situ_linear_beta;
++    const float inv_lb   = lb > 0.0f ? (1.0f / lb) : 0.0f;
++
++    const int64_t ne0 = a->ne[0];
++    const int64_t ne1 = a->ne[1];
++    const int64_t ne2 = a->ne[2];
++    const int64_t n_rows = ne1 * ne2 * a->ne[3];
++    const int64_t r_start = (n_rows * ith) / nth;
++    const int64_t r_end   = (n_rows * (ith + 1)) / nth;
++
++    for (int64_t r = r_start; r < r_end; ++r) {
++        const int64_t i1 = r % ne1;
++        const int64_t i2 = (r / ne1) % ne2;
++        const int64_t i3 = r / (ne1 * ne2);
++        const float * ga = (const float *) ((const char *) a->data + i1*a->nb[1] + i2*a->nb[2] + i3*a->nb[3]);
++        const float * up = (const float *) ((const char *) b->data + i1*b->nb[1] + i2*b->nb[2] + i3*b->nb[3]);
++        float       * d  = (float *)       ((char *)       dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
++
++        int64_t i = 0;
++#if defined(__AVX2__) && defined(__FMA__)
++        const __m256 v_beta     = _mm256_set1_ps(beta);
++        const __m256 v_inv_beta = _mm256_set1_ps(inv_beta);
++        const __m256 v_lb       = _mm256_set1_ps(lb);
++        const __m256 v_inv_lb   = _mm256_set1_ps(inv_lb);
++        const __m256 v_one      = _mm256_set1_ps(1.0f);
++        const __m256 v_zero     = _mm256_setzero_ps();
++        const __m256 v_hi       = _mm256_set1_ps(88.0f);
++        const __m256 v_lo       = _mm256_set1_ps(-88.0f);
++        for (; i + 8 <= ne0; i += 8) {
++            const __m256 vg  = _mm256_loadu_ps(ga + i);
++            const __m256 vu  = _mm256_loadu_ps(up + i);
++            const __m256 ng  = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, _mm256_sub_ps(v_zero, vg)));
++            const __m256 sig = _mm256_div_ps(v_one, _mm256_add_ps(v_one, llama_situ_v_expf(ng)));
++            const __m256 act = _mm256_mul_ps(_mm256_mul_ps(v_beta, llama_situ_v_tanhf(_mm256_mul_ps(vg, v_inv_beta))), sig);
++            const __m256 lin = lb > 0.0f ? _mm256_mul_ps(v_lb, llama_situ_v_tanhf(_mm256_mul_ps(vu, v_inv_lb))) : vu;
++            _mm256_storeu_ps(d + i, _mm256_mul_ps(act, lin));
++        }
++#endif
++        for (; i < ne0; ++i) {
++            const float g   = ga[i];
++            const float u   = up[i];
++            const float act = beta * tanhf(g * inv_beta) / (1.0f + expf(-g));
++            const float lin = lb > 0.0f ? (lb * tanhf(u * inv_lb)) : u;
++            d[i] = act * lin;
++        }
++    }
++}
++
++} // namespace
+ #include <random>
+ #include <sstream>
+ #include <string>
+@@ -1818,6 +1910,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      ctx0             (res->get_ctx()),
      gf               (res->get_gf()) {
          res->set_params(params);
@@ -4507,7 +4619,7 @@ index 1db3be8..f2e3973 100644
      }
  
  void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
-@@ -1985,6 +1990,15 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
+@@ -1985,6 +2082,15 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
      return result;
  }
  
@@ -4523,7 +4635,7 @@ index 1db3be8..f2e3973 100644
  ggml_tensor * llm_graph_context::build_lora_mm_id(
            ggml_tensor * w,   // ggml_tensor * as
            ggml_tensor * cur, // ggml_tensor * b
-@@ -2002,12 +2016,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2002,12 +2108,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
              w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
              x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
  
@@ -4544,50 +4656,67 @@ index 1db3be8..f2e3973 100644
  
      for (const auto & lora : *loras) {
          llama_adapter_lora_weight * lw = lora.first->get_weight(w);
-@@ -2444,6 +2461,50 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2444,6 +2553,67 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      const int64_t n_tokens = cur->ne[1];
      const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
  
-+    // GPU-native decode-only off-GPU expert budget (zero host syncs, compatible with #33963 in-graph cache,
-+    // automatic exact renormalization via norm_w; prefill and static GPU layers always stay exact full k).
-+    if (n_tokens > 0 && n_tokens <= 8 && selected_experts_in == nullptr && down_exps != nullptr &&
-+            down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer)) {
++    // GPU-native decode-only expert budgets (zero host syncs, compatible with #33963 in-graph cache,
++    // automatic exact renormalization via norm_w; prefill ALWAYS stays exact full k).
++    if (n_tokens > 0 && n_tokens <= 8 && selected_experts_in == nullptr && down_exps != nullptr && down_exps->buffer != nullptr) {
 +        auto read_env_k = [](const char * name) -> int64_t {
 +            const char * v = getenv(name);
 +            return (v != nullptr && *v != '\0') ? (int64_t) atoi(v) : 0;
 +        };
-+        static const int64_t k_global = read_env_k("LLAMA_MOE_DECODE_K");
-+        static const int64_t k_core   = read_env_k("LLAMA_MOE_DECODE_K_CORE");
-+        static const int64_t k_pass0  = read_env_k("LLAMA_MOE_DECODE_K_PASS0");
-+        static const int64_t k_pass1  = read_env_k("LLAMA_MOE_DECODE_K_PASS1");
-+        static const int64_t k_outer  = read_env_k("LLAMA_MOE_DECODE_K_OUTER");
-+        if (k_global > 0 || k_core > 0 || k_pass0 > 0 || k_pass1 > 0 || k_outer > 0) {
-+            int shared_count = 0;
-+            int loop_pass    = 0;
-+            for (int l = 0; l < (int) model.layers.size(); ++l) {
-+                if (model.layers[l].ffn_down_exps == down_exps) {
-+                    if (l < il) {
++        const bool is_host_moe = ggml_backend_buffer_is_host(down_exps->buffer);
++        if (is_host_moe) {
++            static const int64_t k_global = read_env_k("LLAMA_MOE_DECODE_K");
++            static const int64_t k_core   = read_env_k("LLAMA_MOE_DECODE_K_CORE");
++            static const int64_t k_pass0  = read_env_k("LLAMA_MOE_DECODE_K_PASS0");
++            static const int64_t k_pass1  = read_env_k("LLAMA_MOE_DECODE_K_PASS1");
++            static const int64_t k_outer  = read_env_k("LLAMA_MOE_DECODE_K_OUTER");
++            if (k_global > 0 || k_core > 0 || k_pass0 > 0 || k_pass1 > 0 || k_outer > 0) {
++                int shared_count = 0;
++                int loop_pass    = 0;
++                for (int l = 0; l < (int) model.layers.size(); ++l) {
++                    if (model.layers[l].ffn_down_exps == down_exps) {
++                        if (l < il) {
++                            loop_pass++;
++                        }
++                        shared_count++;
++                    }
++                }
++                const bool is_looped_core = shared_count > 1;
++                int64_t k_eff = k_global;
++                if (is_looped_core) {
++                    if (k_core > 0) {
++                        k_eff = k_core;
++                    }
++                    if (loop_pass == 0 && k_pass0 > 0) {
++                        k_eff = k_pass0;
++                    } else if (loop_pass == 1 && k_pass1 > 0) {
++                        k_eff = k_pass1;
++                    }
++                } else if (k_outer > 0) {
++                    k_eff = k_outer;
++                }
++                if (k_eff > 0 && k_eff < n_expert_used) {
++                    n_expert_used = std::clamp<int64_t>(k_eff, 1, n_expert_used);
++                }
++            }
++        } else {
++            static const int64_t k_gpu       = read_env_k("LLAMA_MOE_DECODE_K_GPU");
++            static const int64_t k_gpu_pass0 = read_env_k("LLAMA_MOE_DECODE_K_GPU_PASS0");
++            if (k_gpu > 0 || k_gpu_pass0 > 0) {
++                int loop_pass = 0;
++                for (int l = 0; l < il; ++l) {
++                    if (model.layers[l].ffn_down_exps == down_exps) {
 +                        loop_pass++;
 +                    }
-+                    shared_count++;
 +                }
-+            }
-+            const bool is_looped_core = shared_count > 1;
-+            int64_t k_eff = k_global;
-+            if (is_looped_core) {
-+                if (k_core > 0) {
-+                    k_eff = k_core;
++                int64_t k_eff = (loop_pass == 0 && k_gpu_pass0 > 0) ? k_gpu_pass0 : k_gpu;
++                if (k_eff > 0 && k_eff < n_expert_used) {
++                    n_expert_used = std::clamp<int64_t>(k_eff, 1, n_expert_used);
 +                }
-+                if (loop_pass == 0 && k_pass0 > 0) {
-+                    k_eff = k_pass0;
-+                } else if (loop_pass == 1 && k_pass1 > 0) {
-+                    k_eff = k_pass1;
-+                }
-+            } else if (k_outer > 0) {
-+                k_eff = k_outer;
-+            }
-+            if (k_eff > 0 && k_eff < n_expert_used) {
-+                n_expert_used = std::clamp<int64_t>(k_eff, 1, n_expert_used);
 +            }
 +        }
 +    }
@@ -4595,7 +4724,35 @@ index 1db3be8..f2e3973 100644
      ggml_tensor * logits = nullptr;
  
      if (probs_in == nullptr) {
-@@ -2605,7 +2666,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2525,6 +2695,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(selection_probs, "ffn_moe_probs_masked", il);
+     }
+ 
++    // In-graph GPU Cache-Affinity Routing (decode-only, zero host syncs, CUDA-graph-capturable):
++    // Adds a small tie-breaker bonus to selection_probs for experts already resident in GPU cache
++    // (dev.map[key_il, e] >= 0) while leaving `probs` / router weights 100% unbiased.
++    if (moe_cache != nullptr && n_tokens > 0 && n_tokens <= 8 && selected_experts_in == nullptr) {
++        static const float cache_affinity_bonus = []() -> float {
++            const char * v = getenv("LLAMA_MOE_CACHE_AFFINITY_BONUS");
++            if (v == nullptr || *v == '\0') {
++                return 0.0f;
++            }
++            const float f = strtof(v, nullptr);
++            return (std::isfinite(f) && f > 0.0f) ? f : 0.0f;
++        }();
++        if (cache_affinity_bonus > 0.0f) {
++            if (ggml_tensor * dev_map_row = moe_cache->get_dev_map_row(*this, il)) {
++                ggml_tensor * map_f     = ggml_cast(ctx0, dev_map_row, GGML_TYPE_F32);
++                ggml_tensor * is_cached = ggml_step(ctx0, ggml_scale_bias(ctx0, map_f, 1.0f, 0.5f));
++                selection_probs = ggml_add(ctx0, selection_probs, ggml_scale(ctx0, is_cached, cache_affinity_bonus));
++            }
++        }
++    }
++
+     // select experts
+     ggml_tensor * selected_experts = selected_experts_in;
+     if (selected_experts == nullptr) {
+@@ -2605,7 +2796,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
      const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
@@ -4604,7 +4761,24 @@ index 1db3be8..f2e3973 100644
  
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
-@@ -2797,7 +2858,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2696,6 +2887,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                 {
+                     // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+                     GGML_ASSERT(has_gate);
++                    const bool is_cpu_decode_branch = n_tokens <= 8 && (
++                        !cached ||
++                        (cache.slots == nullptr && down_exps != nullptr && down_exps->buffer != nullptr &&
++                            ggml_backend_buffer_is_host(down_exps->buffer)));
++                    if (is_cpu_decode_branch) {
++                        const int n_tasks = std::max<int>(1, std::min<int>((int) (cur->ne[1] * cur->ne[2]), 4));
++                        cur = ggml_map_custom2(ctx0, cur, up, llama_cpu_situ_op, n_tasks, const_cast<llama_hparams *>(&hparams));
++                        cb(cur, "ffn_moe_situ", il);
++                        break;
++                    }
+                     const float beta = hparams.situ_beta;
+                     const float lb   = hparams.situ_linear_beta;
+ 
+@@ -2797,7 +2998,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      }
  
      if (!weight_before_ffn) {
@@ -4613,7 +4787,7 @@ index 1db3be8..f2e3973 100644
          cb(experts, "ffn_moe_weighted", il);
      }
  
-@@ -2811,7 +2872,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2811,7 +3012,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // Use per-layer n_expert_used to bound the graph even during warmup (avoids
      // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
      // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
@@ -4637,7 +4811,7 @@ index ce37687..af382cc 100644
      // keep both individual values and Q8 activation block sums within F16 range
      llm_graph_amax_src1 build_amax_src1_f16(
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..17a3b0b 100644
+index 9899c77..907cbd7 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,5 +1,6 @@
@@ -5872,7 +6046,7 @@ index 9899c77..17a3b0b 100644
                          bytes += n*scale_size;
                      }
                  }
-@@ -1924,12 +2405,532 @@ struct llama_moe_cache::impl {
+@@ -1924,12 +2405,536 @@ struct llama_moe_cache::impl {
          st.cpu    += cpu.size();
          st.bytes  += bytes;
  
@@ -6140,7 +6314,11 @@ index 9899c77..17a3b0b 100644
 +        };
 +        std::vector<tier2_plan> tier2_plans;
 +        size_t tier2_used = 0;
-+        if (cpu_share > 0.0f && n_looped > 0) {
++        const bool borrow_all = []() {
++            const char * v = getenv("LLAMA_MOE_CACHE_BORROW_ALL");
++            return v != nullptr && atoi(v) != 0;
++        }();
++        if ((cpu_share > 0.0f || borrow_all) && n_looped > 0) {
 +            const size_t tier2_cap = (size_t) ((double) size * 0.28);
 +            const int32_t n_base_groups = (int32_t) groups.size();
 +            auto try_add_tier2 = [&](int32_t src_ig, const std::vector<int32_t> & rem_layers) {
@@ -6172,7 +6350,7 @@ index 9899c77..17a3b0b 100644
 +                    tier2_used += need_bytes;
 +                }
 +            };
-+
+ 
 +            // 1. In borrow-only mode, remaining 1x layers inside the primary group (e.g. blk.0..5 prelude)
 +            if (gs.n_slots == 0 && n_move < n_layers) {
 +                std::vector<int32_t> rem_primary(candidates.begin() + n_move, candidates.end());
@@ -6196,7 +6374,7 @@ index 9899c77..17a3b0b 100644
 +                try_add_tier2(og, rem_other);
 +            }
 +        }
- 
++
 +        const size_t primary_size = size > tier2_used ? size - tier2_used : size;
 +        const int32_t primary_fit = (int32_t) std::clamp<int64_t>((int64_t) (primary_size/slot_bytes) - n_zero - 1, 0, (int64_t) n_move*n_expert);
 +        if (primary_fit < n_min) {
@@ -6406,7 +6584,7 @@ index 9899c77..17a3b0b 100644
      void log_stats() const {
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
-@@ -1947,6 +2948,18 @@ struct llama_moe_cache::impl {
+@@ -1947,6 +2952,18 @@ struct llama_moe_cache::impl {
          if (reader) {
              LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
          }
@@ -6425,7 +6603,7 @@ index 9899c77..17a3b0b 100644
      }
  };
  
-@@ -1960,14 +2973,22 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+@@ -1960,14 +2977,38 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
      return pimpl->get_experts(w);
  }
  
@@ -6436,6 +6614,22 @@ index 9899c77..17a3b0b 100644
 +        return nullptr;
 +    }
 +    return pimpl->backend(it->second.il);
++}
++
++ggml_tensor * llama_moe_cache::get_dev_map_row(const llm_graph_context & g, int32_t il) const {
++    if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
++        return nullptr;
++    }
++    const int32_t ig = pimpl->layers[il].ig;
++    if (ig < 0 || !pimpl->lookup_in_graph(g, ig)) {
++        return nullptr;
++    }
++    ggml_tensor * dev_map = pimpl->groups[ig].dev.map;
++    if (dev_map == nullptr) {
++        return nullptr;
++    }
++    const int32_t key_il = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
++    return ggml_view_1d(g.ctx0, dev_map, dev_map->ne[0], (size_t) key_il * dev_map->nb[1]);
 +}
 +
 +llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * weights) const {
@@ -6450,7 +6644,7 @@ index 9899c77..17a3b0b 100644
          g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
      }
  
-@@ -1994,7 +3015,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1994,7 +3035,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
          ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
          ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
@@ -6461,7 +6655,7 @@ index 9899c77..17a3b0b 100644
              return {};
          }
      }
-@@ -2005,8 +3028,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2005,8 +3048,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      }
  
      if (in_graph) {
@@ -6473,7 +6667,7 @@ index 9899c77..17a3b0b 100644
          if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
              return {};
          }
-@@ -2026,7 +3051,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2026,7 +3071,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
          ggml_build_forward_expand(g.gf, filled);
  
@@ -6482,7 +6676,7 @@ index 9899c77..17a3b0b 100644
          ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
          ggml_build_forward_expand(g.gf, book);
  
-@@ -2072,7 +3097,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2072,7 +3117,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -6503,7 +6697,7 @@ index 9899c77..17a3b0b 100644
  }
  
  ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-@@ -2124,6 +3161,46 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
+@@ -2124,6 +3181,46 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
      }
  }
  
@@ -6551,7 +6745,7 @@ index 9899c77..17a3b0b 100644
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 781d413..a41691c 100644
+index 781d413..71aede3 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -8,6 +8,7 @@
@@ -6572,7 +6766,7 @@ index 781d413..a41691c 100644
  };
  
  // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
-@@ -53,13 +57,17 @@ public:
+@@ -53,13 +57,21 @@ public:
      ~llama_moe_cache();
  
      // the experts of w in the cache, nullptr if w is not cached
@@ -6581,6 +6775,10 @@ index 781d413..a41691c 100644
  
 +    // the device whose compute buffer holds the experts of w, nullptr if w is not borrowed
 +    ggml_backend_t get_borrow_backend(const ggml_tensor * w) const;
++
++    // 1D I32 [n_expert] view of the live GPU cache slot map for layer il (>= 0 if cached, -1 if not),
++    // or nullptr if layer il is not running #33963 in-graph lookup in this graph (used for GPU cache-affinity routing).
++    ggml_tensor * get_dev_map_row(const llm_graph_context & g, int32_t il) const;
 +
      // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
  
@@ -6591,7 +6789,7 @@ index 781d413..a41691c 100644
  
      // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
      // calls build synchronously; does not retain user_data
-@@ -85,6 +93,26 @@ public:
+@@ -85,6 +97,26 @@ public:
  
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
  
