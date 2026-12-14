@@ -922,6 +922,25 @@ def compute_itl_stats(token_times: list[float], t_start: float) -> dict[str, Any
     return res
 
 
+def check_output_coherence(text: str) -> dict[str, Any]:
+    """Lightweight sanity check flagging degenerate repetition or garbled token soup."""
+    clean = " ".join((text or "").split())
+    if not clean:
+        return {"ok": False, "reason": "empty"}
+    if "\ufffd" in clean:
+        return {"ok": False, "reason": "replacement-chars"}
+    words = re.findall(r"[A-Za-z0-9_']+", clean.lower())
+    if len(words) < 6:
+        return {"ok": False, "reason": "too-few-words"}
+    alpha_ratio = sum(1 for ch in clean if ch.isalpha() or ch.isspace()) / max(1, len(clean))
+    if alpha_ratio < 0.55:
+        return {"ok": False, "reason": f"low-alpha({alpha_ratio:.2f})"}
+    uniq_ratio = len(set(words)) / max(1, len(words))
+    if len(words) >= 16 and uniq_ratio < 0.25:
+        return {"ok": False, "reason": f"repetitive({uniq_ratio:.2f})"}
+    return {"ok": True, "reason": "ok"}
+
+
 def stream_benchmark(
     port: int,
     endpoint: str,
@@ -954,6 +973,8 @@ def stream_benchmark(
             error = f"HTTP {resp.status}: {resp.read().decode('utf-8', errors='replace')[:400]}"
         else:
             first_tok_t: float | None = None
+            sample_parts: list[str] = []
+            sample_chars = 0
             while True:
                 raw_line = resp.readline()
                 if not raw_line:
@@ -973,14 +994,16 @@ def stream_benchmark(
                 if isinstance(obj.get("usage"), dict):
                     usage = obj["usage"]
 
-                got_tok = False
+                tok_text = ""
                 if "content" in obj and obj["content"]:
-                    got_tok = True
+                    tok_text = str(obj["content"])
                 elif obj.get("choices"):
                     delta = (obj["choices"][0] or {}).get("delta") or {}
-                    if delta.get("content") or delta.get("reasoning_content"):
-                        got_tok = True
-                if got_tok:
+                    tok_text = str(delta.get("content") or delta.get("reasoning_content") or "")
+                if tok_text:
+                    if sample_chars < 280:
+                        sample_parts.append(tok_text)
+                        sample_chars += len(tok_text)
                     now = time.perf_counter()
                     token_times.append(now)
                     if first_tok_t is None:
@@ -999,6 +1022,8 @@ def stream_benchmark(
 
     wall_s = round(time.perf_counter() - t_start, 2)
     itl = compute_itl_stats(token_times, t_start)
+    sample_text = "".join(sample_parts)[:280] if "sample_parts" in locals() else ""
+    coherence = check_output_coherence(sample_text) if sample_text else None
     return {
         "endpoint": endpoint,
         "wall_s": wall_s,
@@ -1008,6 +1033,8 @@ def stream_benchmark(
         "usage": usage,
         "itl": itl,
         "telemetry": telemetry,
+        "sample_text": sample_text,
+        "coherence": coherence,
     }
 
 
@@ -2078,6 +2105,124 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
             },
             "warmup_tokens": 128,
         },
+        # --- COHERENT FULL-48L (n_passes=3) + SAME-STREAM #33963 + FUSED 1-KERNEL cache_bias ---
+        # Eliminates ~672 WDDM cross-stream cudaStreamWaitEvent flushes/tok & ~384 warm-lock ops/tok.
+        {
+            "id": "A67_coh_48L_core0_cache3072_warmlock24_k2_samestream",
+            "desc": "COHERENT 48L 1-GRAPH: FULL 48L (3x) + core0 + 3072 MiB NVFP4 #33963 + SAME_STREAM + fused cache_bias(warm=24) + k=2",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "GGML_CUDA_CACHE_SAME_STREAM": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "24",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A68_coh_48L_core0_cache3072_warmlock24_k4_samestream",
+            "desc": "COHERENT 48L HQ (k=4): A67 with k=4 routed experts + full GPU shared expert on all 48 virtual layers",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "GGML_CUDA_CACHE_SAME_STREAM": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "24",
+                "LLAMA_MOE_DECODE_K": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A69_coh_48L_core0_cache3072_affinity10_k2_samestream",
+            "desc": "COHERENT 48L UNCONSTRAINED: FULL 48L + soft fused affinity=0.10 (no hard warm-lock, all 128 experts reachable) + SAME_STREAM + single-pass",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "GGML_CUDA_CACHE_SAME_STREAM": "1",
+                "LLAMA_MOE_CACHE_SINGLE_PASS": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.10",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A70_coh_48L_core0_cache3072_warmlock24_k1_samestream",
+            "desc": "COHERENT 48L SPEED MAX: FULL 48L + k=1 routed + full GPU shared expert + Warm-Lock(24) + SAME_STREAM 1-Graph",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "GGML_CUDA_CACHE_SAME_STREAM": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "24",
+                "LLAMA_MOE_DECODE_K": "1",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A71_coh_48L_core0_cache3328_q4kv_warmlock28_k2_samestream",
+            "desc": "COHERENT 48L BIGGER CACHE: FULL 48L + Q4_0 KV (+184 MiB -> 3328 MiB cache, ~38 experts/L) + Warm-Lock(28) + k=2 + SAME_STREAM",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3328", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "GGML_CUDA_CACHE_SAME_STREAM": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "28",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A72_coh_36L_loop2_core0_cache3072_warmlock24_k2_samestream",
+            "desc": "COHERENCE PROBE 36L (2x): n_passes=2 + core0 + 3072 MiB NVFP4 #33963 + SAME_STREAM + Warm-Lock(24) + k=2 (verify sample_text!)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "2",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "GGML_CUDA_CACHE_SAME_STREAM": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "24",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
     ]
     dspark = find_dspark_draft(model_path)
     if dspark is not None:
@@ -2411,6 +2556,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             note = b.get("error") or (f"draft {tm.get('draft_n_accepted')}/{tm.get('draft_n')}" if tm.get("draft_n") else "")
             if lm.get("cuda_graphs_disabled_lines"):
                 note = (note + " " if note else "") + "graphs-disabled"
+            coh = b.get("coherence")
+            if isinstance(coh, dict) and not coh.get("ok"):
+                note = (note + " " if note else "") + f"INCOHERENT({coh.get('reason')})"
             lines.append(f"| `{c['id']}` | {offload} | {cuda_str} | {wddm_str} | {gpu_str} | {pp} | {tg} | {ttft} | {itl_s} | {gr_s} | {note} |")
         lines.append("")
         lines.append("### A/B Per-Token Latencies & Log Details")
@@ -2419,6 +2567,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             lm = c.get("log_metrics") or {}
             itl = (b.get("itl") or {}).get("first_16_itl_ms") or []
             lines.append(f"- **`{c['id']}`** ({c['desc']}): load={c.get('load_s')}s | ITLs={itl}")
+            if b.get("sample_text"):
+                coh = b.get("coherence") or {}
+                snippet = " ".join(str(b["sample_text"]).split())[:200]
+                lines.append(f"  - Sample ({coh.get('reason', 'n/a')}): `{snippet}`")
             if lm.get("cpu_features_line"):
                 lines.append(f"  - ISA: `{lm['cpu_features_line']}`")
             if lm.get("cuda_graphs_disabled_lines"):

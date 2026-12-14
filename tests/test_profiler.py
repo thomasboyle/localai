@@ -219,3 +219,13 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert cases["A64_50tps_loop1_core0_cache3072_warmlock16_k2"]["env"]["LLAMA_MOE_DECODE_K"] == "2"
     assert cases["A65_50tps_loop1_core7_nocache_k1h_k4g"]["args"][cases["A65_50tps_loop1_core7_nocache_k1h_k4g"]["args"].index("--moe-cache-mib") + 1] == "0"
     assert "A66_50tps_48L_a55_true_nvfp4_ingraph" in cases
+    a67 = cases["A67_coh_48L_core0_cache3072_warmlock24_k2_samestream"]
+    assert a67["env"]["GGML_CUDA_CACHE_SAME_STREAM"] == "1"
+    assert a67["env"]["LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM"] == "24"
+    assert "LLAMA_INKLING_LOOP_PASSES" not in a67["env"]
+    assert cases["A69_coh_48L_core0_cache3072_affinity10_k2_samestream"]["env"]["LLAMA_MOE_CACHE_SINGLE_PASS"] == "1"
+    assert cases["A71_coh_48L_core0_cache3328_q4kv_warmlock28_k2_samestream"]["args"][cases["A71_coh_48L_core0_cache3328_q4kv_warmlock28_k2_samestream"]["args"].index("-ctk") + 1] == "q4_0"
+    assert "A72_coh_36L_loop2_core0_cache3072_warmlock24_k2_samestream" in cases
+    assert MOD.check_output_coherence("1. CPU caches store hot tiles of matrices in fast L1 and L2 SRAM to reduce DRAM traffic.")["ok"] is True
+    assert MOD.check_output_coherence("the the the the the the the the the the the the the the the the the the")["ok"] is False
+    assert MOD.check_output_coherence("@@@ ### $$$ %%% ^^^ &&& *** ((( )))")["ok"] is False

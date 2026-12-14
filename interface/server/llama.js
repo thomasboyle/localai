@@ -668,6 +668,7 @@ function buildChildEnv(baseEnv, binDir, {
   disableCudaGraphs = false,
   allowPascalGraphs = false,
   allowPascalFusion = false,
+  cudaCacheSameStream = false,
   inklingLoopPasses = null,
   moeDynTopP = null,
   moeDynMinK = null,
@@ -700,6 +701,9 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (allowPascalFusion && !childEnv.GGML_CUDA_ALLOW_PASCAL_FUSION) {
       childEnv.GGML_CUDA_ALLOW_PASCAL_FUSION = '1';
+    }
+    if (cudaCacheSameStream && !childEnv.GGML_CUDA_CACHE_SAME_STREAM) {
+      childEnv.GGML_CUDA_CACHE_SAME_STREAM = '1';
     }
     if (inklingLoopPasses != null && Number.isInteger(Number(inklingLoopPasses)) && Number(inklingLoopPasses) >= 1 && !childEnv.LLAMA_INKLING_LOOP_PASSES) {
       childEnv.LLAMA_INKLING_LOOP_PASSES = String(inklingLoopPasses);
@@ -829,6 +833,7 @@ function chooseInkling2MiniGpuPlan({
   const moeDecodeKGpuPass0 = 4; // matches winning A53 (25.51 t/s): Pass 0 k=4 on static core, Pass 1 & 2 exact k=8
   const allowPascalGraphs = true; // contiguous 36-layer GPU core split captures cleanly into 1 CUDA graph
   const allowPascalFusion = true; // folds NVFP4 weight scales into MMVQ (~350+ fewer scale kernels/tok, 100% lossless)
+  const cudaCacheSameStream = true; // avoids WDDM cross-stream cudaStreamWaitEvent KMD flushes in #33963 cache ops
   const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + computeMib);
   return {
     profile: 'a21',
@@ -845,6 +850,7 @@ function chooseInkling2MiniGpuPlan({
     moeDecodeKGpuPass0,
     allowPascalGraphs,
     allowPascalFusion,
+    cudaCacheSameStream,
     moeDynTopP: null,
     moeDynMinK: null,
     specDecode: false,
@@ -1436,6 +1442,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
 
     const allowPascalGraphs = Boolean(inklingInfo.isInkling2Mini && gpuPlan?.allowPascalGraphs);
     const allowPascalFusion = Boolean(inklingInfo.isInkling2Mini && gpuPlan?.allowPascalFusion);
+    const cudaCacheSameStream = Boolean(inklingInfo.isInkling2Mini && gpuPlan?.cudaCacheSameStream);
     const disableCudaGraphs = !allowPascalGraphs && inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
 
     const childEnv = buildChildEnv(process.env, binDir, {
@@ -1443,6 +1450,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
       disableCudaGraphs,
       allowPascalGraphs,
       allowPascalFusion,
+      cudaCacheSameStream,
       moeCacheLoopedOnly: Boolean(gpuPlan?.moeCacheLoopedOnly),
       moeCacheAffinityBonus: gpuPlan?.moeCacheAffinityBonus ?? null,
       moeDecodeKCore: gpuPlan?.moeDecodeKCore ?? null,

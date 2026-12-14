@@ -214,6 +214,7 @@ describe('llama launch environment & args', () => {
       disableCudaGraphs: false,
       allowPascalGraphs: true,
       allowPascalFusion: true,
+      cudaCacheSameStream: true,
       inklingLoopPasses: 2,
       moeCacheHitOnlyMinWarm: 16,
       moeDecodeKGpuPass0: 4,
@@ -222,6 +223,7 @@ describe('llama launch environment & args', () => {
     });
     assert.equal(pascalOptEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
     assert.equal(pascalOptEnv.GGML_CUDA_ALLOW_PASCAL_FUSION, '1');
+    assert.equal(pascalOptEnv.GGML_CUDA_CACHE_SAME_STREAM, '1');
     assert.equal(pascalOptEnv.LLAMA_INKLING_LOOP_PASSES, '2');
     assert.equal(pascalOptEnv.LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM, '16');
     assert.equal(pascalOptEnv.LLAMA_MOE_DECODE_K_GPU_PASS0, '4');
@@ -320,6 +322,7 @@ describe('llama launch environment & args', () => {
     assert.equal(tightPlan.moeCacheAffinityBonus, 0.06);
     assert.equal(tightPlan.allowPascalGraphs, true);
     assert.equal(tightPlan.allowPascalFusion, true);
+    assert.equal(tightPlan.cudaCacheSameStream, true);
     assert.equal(tightPlan.moeDecodeKCore, 2);
     assert.equal(tightPlan.moeDecodeKOuter, 2);
     assert.equal(tightPlan.moeDecodeKGpuPass0, 4);

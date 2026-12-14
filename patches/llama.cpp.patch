@@ -4142,6 +4142,131 @@ index 5d2b7c7..396eb4e 100644
      for (const ggml_tensor * w : { wd, wf, wg }) {
          if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
              return 0;
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 69fe46e..422276a 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -2,6 +2,8 @@
+ #include "top-k-mask.cuh"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ 
+ #define CUDA_SAXPY_BLOCK_SIZE 256
+ 
+@@ -517,6 +519,17 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
+     as.fills.clear();
+ }
+ 
++// When GGML_CUDA_CACHE_SAME_STREAM=1 (recommended on Windows WDDM), run cache_fill and cache_book
++// directly on ctx.stream() to eliminate hundreds of cross-stream cudaEventRecord/cudaStreamWaitEvent
++// KMD queue flushes per token and produce a pure single-stream CUDA graph.
++static bool ggml_cuda_cache_same_stream_enabled() {
++    static const bool enabled = []() {
++        const char * v = getenv("GGML_CUDA_CACHE_SAME_STREAM");
++        return v != nullptr && atoi(v) != 0;
++    }();
++    return enabled;
++}
++
+ // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
+ // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
+ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -526,6 +539,13 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
+     GGML_ASSERT(host != nullptr);
+ 
++    if (ggml_cuda_cache_same_stream_enabled()) {
++        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
++        ggml_cuda_kernel_launch(cache_fill, launch_params,
++            (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
++        return;
++    }
++
+     // a copy to the rows of an open copy runs after it
+     for (const ggml_tensor * open : as.fills) {
+         if (cache_overlap(open->src[1], rows)) {
+@@ -560,6 +580,12 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
+ 
+     const cache_state st = cache_state_init(dst, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
+ 
++    if (ggml_cuda_cache_same_stream_enabled()) {
++        const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
++        ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
++        return;
++    }
++
+     cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
+     cache_stream_wait(as, side, ctx.stream());
+     as.books.push_back(dst);
+@@ -568,6 +594,58 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
+     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
+ }
+ 
++// Fused 1-kernel Cache-Affinity & Warm-Lock bias: collapses 9 GGML ops per layer into 1 ~2 us kernel.
++// args: selection_probs F32 [n_expert, n_tokens], dev_map_row I32 [n_expert]
++// params: affinity_bonus (f32), min_warm (i32), warm_bonus (f32)
++static __global__ void cache_bias(
++        const float * GGML_CUDA_RESTRICT src, const int32_t * GGML_CUDA_RESTRICT map, float * GGML_CUDA_RESTRICT dst,
++        const int n_expert, const int n_tokens,
++        const float affinity_bonus, const int min_warm, const float warm_bonus) {
++    __shared__ int s_cnt[256];
++    int cnt = 0;
++    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
++        cnt += (map[e] >= 0) ? 1 : 0;
++    }
++    s_cnt[threadIdx.x] = cnt;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < stride) {
++            s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
++        }
++        __syncthreads();
++    }
++    const float bonus = affinity_bonus + (min_warm > 0 && s_cnt[0] >= min_warm ? warm_bonus : 0.0f);
++    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
++        const float add = (map[e] >= 0) ? bonus : 0.0f;
++        for (int t = 0; t < n_tokens; ++t) {
++            dst[t * n_expert + e] = src[t * n_expert + e] + add;
++        }
++    }
++}
++
++static bool ggml_cuda_internal_cache_bias_supported(const ggml_tensor * op) {
++    const ggml_tensor * probs = op->src[0];
++    const ggml_tensor * map   = op->src[1];
++    return probs != nullptr && map != nullptr &&
++        probs->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && map->type == GGML_TYPE_I32 &&
++        ggml_are_same_shape(probs, op) && map->ne[0] == probs->ne[0] &&
++        ggml_is_contiguous(probs) && ggml_is_contiguous(map) && ggml_is_contiguous(op);
++}
++
++static void ggml_cuda_internal_cache_bias(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * probs = dst->src[0];
++    const ggml_tensor * map   = dst->src[1];
++    float affinity_bonus = 0.0f;
++    float warm_bonus     = 0.0f;
++    memcpy(&affinity_bonus, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(float));
++    const int32_t min_warm = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    memcpy(&warm_bonus, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], sizeof(float));
++    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(256), 0, ctx.stream());
++    ggml_cuda_kernel_launch(cache_bias, launch_params,
++        (const float *) probs->data, (const int32_t *) map->data, (float *) dst->data,
++        (int) probs->ne[0], (int) ggml_nrows(probs), affinity_bonus, (int) min_warm, warm_bonus);
++}
++
+ static bool cache_is_fill(const ggml_tensor * node) {
+     const char * id = ggml_internal_op_id(node);
+     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
+@@ -667,6 +745,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
+     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
++    { "ggml_internal_cache_bias",   ggml_cuda_internal_cache_bias_supported,   ggml_cuda_internal_cache_bias   },
+ #endif
+ };
+ 
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 index c8406c7..70d7ec2 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
@@ -4562,7 +4687,7 @@ index d9cd4f9..7521394 100644
  
  // the backend buffers that a state write of this memory would touch - empty caches report none
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1db3be8..cc13d9a 100644
+index 1db3be8..aa6cddb 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -23,6 +23,98 @@
@@ -4781,7 +4906,7 @@ index 1db3be8..cc13d9a 100644
      ggml_tensor * logits = nullptr;
  
      if (probs_in == nullptr) {
-@@ -2525,6 +2695,50 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2525,6 +2695,46 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(selection_probs, "ffn_moe_probs_masked", il);
      }
  
@@ -4810,21 +4935,17 @@ index 1db3be8..cc13d9a 100644
 +        }();
 +        if (cache_affinity_bonus > 0.0f || hit_only_min_warm > 0) {
 +            if (ggml_tensor * dev_map_row = moe_cache->get_dev_map_row(*this, il)) {
-+                ggml_tensor * map_f     = ggml_cast(ctx0, dev_map_row, GGML_TYPE_F32);
-+                ggml_tensor * is_cached = ggml_step(ctx0, ggml_scale_bias(ctx0, map_f, 1.0f, 0.5f));
-+                ggml_tensor * bonus     = nullptr;
-+                if (cache_affinity_bonus > 0.0f) {
-+                    bonus = ggml_scale(ctx0, is_cached, cache_affinity_bonus);
-+                }
-+                if (hit_only_min_warm > 0) {
-+                    ggml_tensor * n_cached   = ggml_sum_rows(ctx0, is_cached);
-+                    ggml_tensor * is_warm    = ggml_step(ctx0, ggml_scale_bias(ctx0, n_cached, 1.0f, 0.5f - (float) hit_only_min_warm));
-+                    ggml_tensor * warm_bonus = ggml_mul(ctx0, is_cached, ggml_scale(ctx0, is_warm, 10.0f));
-+                    bonus = bonus ? ggml_add(ctx0, bonus, warm_bonus) : warm_bonus;
-+                }
-+                if (bonus != nullptr) {
-+                    selection_probs = ggml_add(ctx0, selection_probs, bonus);
-+                }
++                ggml_tensor * probs_in_bias = ggml_is_contiguous(selection_probs) ? selection_probs : ggml_cont(ctx0, selection_probs);
++                ggml_tensor * args[] = { probs_in_bias, dev_map_row };
++                ggml_tensor * biased = ggml_custom_4d(
++                    ctx0, GGML_TYPE_F32,
++                    probs_in_bias->ne[0], probs_in_bias->ne[1], probs_in_bias->ne[2], probs_in_bias->ne[3],
++                    args, 2, nullptr, 1, const_cast<char *>("ggml_internal_cache_bias"));
++                memcpy(&biased->op_params[GGML_INTERNAL_OP_PARAMS + 0], &cache_affinity_bonus, sizeof(float));
++                biased->op_params[GGML_INTERNAL_OP_PARAMS + 1] = hit_only_min_warm;
++                const float warm_bonus = 10.0f;
++                memcpy(&biased->op_params[GGML_INTERNAL_OP_PARAMS + 2], &warm_bonus, sizeof(float));
++                selection_probs = biased;
 +            }
 +        }
 +    }
@@ -4832,7 +4953,7 @@ index 1db3be8..cc13d9a 100644
      // select experts
      ggml_tensor * selected_experts = selected_experts_in;
      if (selected_experts == nullptr) {
-@@ -2605,7 +2819,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2605,7 +2815,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
      const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
@@ -4841,7 +4962,7 @@ index 1db3be8..cc13d9a 100644
  
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
-@@ -2696,6 +2910,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2696,6 +2906,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                  {
                      // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
                      GGML_ASSERT(has_gate);
@@ -4858,7 +4979,7 @@ index 1db3be8..cc13d9a 100644
                      const float beta = hparams.situ_beta;
                      const float lb   = hparams.situ_linear_beta;
  
-@@ -2797,7 +3021,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2797,7 +3017,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      }
  
      if (!weight_before_ffn) {
@@ -4867,7 +4988,7 @@ index 1db3be8..cc13d9a 100644
          cb(experts, "ffn_moe_weighted", il);
      }
  
-@@ -2811,7 +3035,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2811,7 +3031,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // Use per-layer n_expert_used to bound the graph even during warmup (avoids
      // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
      // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
