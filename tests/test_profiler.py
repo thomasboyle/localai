@@ -120,3 +120,33 @@ def test_compute_itl_stats():
     assert stats["itl_min_ms"] == 100.0
     assert stats["itl_max_ms"] == 500.0
     assert stats["n_chunks"] == 5
+
+
+def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
+    out = bytearray(b"GGUF")
+    out += struct.pack("<IQQ", 3, 2, 4)
+    out += _pack_gguf_str("general.architecture") + struct.pack("<I", 8) + _pack_gguf_str("inkling2_loop")
+    out += _pack_gguf_str("inkling2_loop.loop.start") + struct.pack("<II", 4, 6)
+    out += _pack_gguf_str("inkling2_loop.loop.end") + struct.pack("<II", 4, 18)
+    out += _pack_gguf_str("inkling2_loop.loop.count") + struct.pack("<II", 4, 3)
+    out += _pack_gguf_str("blk.16.ffn_gate_up_exps.weight") + struct.pack("<IQQQIQ", 3, 2304, 2304, 8, 40, 0)
+    out += _pack_gguf_str("blk.20.ffn_down_exps.weight") + struct.pack("<IQQQIQ", 3, 1152, 2304, 8, 8, 0)
+
+    p = tmp_path / "Inkling-2-Mini.gguf"
+    p.write_bytes(bytes(out))
+    info = MOD.inspect_gguf(p)
+    assert info["meta"]["loop_start"] == 6
+    assert info["meta"]["loop_end"] == 18
+    assert info["meta"]["loop_count"] == 3
+    assert info["bytes_by_region_mib"]["moe_exps_core_6_17"] > 20.0
+    assert info["bytes_by_region_mib"]["moe_exps_epilogue_18_23"] > 10.0
+
+    # Verify MoE cache size parsing and A16-A22 cases (including DSpark auto-detect)
+    m = MOD.parse_llama_log_metrics("impl:      CUDA0 MoE cache size =  1792.00 MiB for 14500.00 MiB of host experts")
+    assert m["cuda_total_mib"] == 1792.0
+    (tmp_path / "dspark-Inkling-2-Mini-BF16-mainline.gguf").write_bytes(b"")
+    cases = {c["id"]: c for c in MOD.build_ab_cases(8192, 8, model_path=p)}
+    assert "A16_op_offload_ub1024_cache1792_c0" in cases
+    assert "A17_op_offload_ub2048_cache1408_c0" in cases
+    assert "A22_op_offload_ub1024_cache1536_dspark" in cases
+    assert "--op-offload" in cases["A17_op_offload_ub2048_cache1408_c0"]["args"]

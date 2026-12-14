@@ -48,7 +48,7 @@ DATA_DIR = REPO_ROOT / "interface" / "data"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 SERVER_LOG_PATH = DATA_DIR / "server.log"
 
-DEFAULT_INKLING_MINI_OT = r"blk\.([0-5]|1[5-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
+DEFAULT_INKLING_MINI_OT = r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE4_INKLING_MINI_OT = r"blk\.([0-5]|1[0-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 ALL_CPU_MOE_OT = r"blk\.\d+\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 
@@ -302,27 +302,30 @@ def inspect_gguf(model_path: Path) -> dict[str, Any]:
                 "head_count": kv.get(p + "attention.head_count"),
                 "head_count_kv": kv.get(p + "attention.head_count_kv"),
                 "context_length": kv.get(p + "context_length"),
-                "loop_start": kv.get(p + "loop_start"),
-                "loop_end": kv.get(p + "loop_end"),
-                "loop_count": kv.get(p + "loop_count"),
-                "loop_gate_rank": kv.get(p + "loop_gate_rank"),
+                "loop_start": kv.get(p + "loop.start", kv.get(p + "loop_start")),
+                "loop_end": kv.get(p + "loop.end", kv.get(p + "loop_end")),
+                "loop_count": kv.get(p + "loop.count", kv.get(p + "loop_count")),
+                "loop_gate_rank": kv.get(p + "loop.gate_rank", kv.get(p + "loop_gate_rank")),
             }
             out["meta"] = meta
 
             # Parse tensor table to measure exact byte sizes by region and dtype
+            loop_start = int(meta["loop_start"] if meta["loop_start"] is not None else 6)
+            loop_end = int(meta["loop_end"] if meta["loop_end"] is not None else 18)
+            prelude_key = f"moe_exps_prelude_0_{max(0, loop_start - 1)}"
+            core_key = f"moe_exps_core_{loop_start}_{max(loop_start, loop_end - 1)}"
+            epilogue_key = f"moe_exps_epilogue_{loop_end}_23"
             by_dtype: dict[str, int] = {}
             by_region: dict[str, int] = {
                 "token_embd": 0,
                 "output_head": 0,
                 "loop_ctrl": 0,
                 "dense_non_exps": 0,
-                "moe_exps_prelude_0_5": 0,
-                "moe_exps_core_6_14": 0,
-                "moe_exps_epilogue_15_23": 0,
+                prelude_key: 0,
+                core_key: 0,
+                epilogue_key: 0,
                 "moe_exps_other": 0,
             }
-            loop_start = int(meta["loop_start"] if meta["loop_start"] is not None else 6)
-            loop_end = int(meta["loop_end"] if meta["loop_end"] is not None else 15)
             loop_ctrl_types: set[str] = set()
             exps_types: set[str] = set()
 
@@ -358,11 +361,11 @@ def inspect_gguf(model_path: Path) -> dict[str, Any]:
                         exps_types.add(tlabel)
                         layer = int(m_exp.group(1))
                         if layer < loop_start:
-                            by_region["moe_exps_prelude_0_5"] += nbytes
+                            by_region[prelude_key] += nbytes
                         elif layer < loop_end:
-                            by_region["moe_exps_core_6_14"] += nbytes
+                            by_region[core_key] += nbytes
                         elif layer < 24:
-                            by_region["moe_exps_epilogue_15_23"] += nbytes
+                            by_region[epilogue_key] += nbytes
                         else:
                             by_region["moe_exps_other"] += nbytes
                     else:
@@ -382,7 +385,7 @@ def inspect_gguf(model_path: Path) -> dict[str, Any]:
                 by_region["output_head"]
                 + by_region["loop_ctrl"]
                 + by_region["dense_non_exps"]
-                + by_region["moe_exps_core_6_14"]
+                + by_region[core_key]
             )
             / (1024 * 1024),
             2,
@@ -390,8 +393,8 @@ def inspect_gguf(model_path: Path) -> dict[str, Any]:
         out["est_cpu_weights_default_ot_mib"] = round(
             (
                 by_region["token_embd"]
-                + by_region["moe_exps_prelude_0_5"]
-                + by_region["moe_exps_epilogue_15_23"]
+                + by_region[prelude_key]
+                + by_region[epilogue_key]
                 + by_region["moe_exps_other"]
             )
             / (1024 * 1024),
@@ -737,7 +740,7 @@ def parse_llama_log_metrics(text: str) -> dict[str, Any]:
     )
     has_offloaded = ("offloaded" in text) or ("OFFLOADED" in text)
     has_cuda_init = ("ggml_cuda_init:" in text) or ("Device " in text) or ("device " in text)
-    has_buf = "buffer size =" in text
+    has_buf = ("buffer size =" in text) or ("MoE cache size =" in text)
 
     cuda_model = 0.0
     cpu_model = 0.0
@@ -750,7 +753,17 @@ def parse_llama_log_metrics(text: str) -> dict[str, Any]:
             continue
         if has_buf:
             bidx = raw.find("buffer size =")
-            if bidx != -1:
+            midx = raw.find("MoE cache size =") if bidx == -1 else -1
+            if midx != -1:
+                s = raw.strip()
+                buffer_lines.append(s[:200])
+                tail = raw[midx + 16:].split(None, 2)
+                if len(tail) >= 2 and tail[1].lower() == "mib" and ("CUDA0" in raw[:midx] or "cuda0" in raw[:midx]):
+                    try:
+                        cuda_other += float(tail[0])
+                    except ValueError:
+                        pass
+            elif bidx != -1:
                 s = raw.strip()
                 buffer_lines.append(s[:200])
                 tail = raw[bidx + 13:].split(None, 2)
@@ -1060,7 +1073,17 @@ def wait_server_ready(proc: subprocess.Popen[bytes], port: int, timeout_s: float
     return False, "health timeout"
 
 
-def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
+def find_dspark_draft(model_path: Path | None) -> Path | None:
+    if not model_path or not model_path.parent.is_dir():
+        return None
+    cands = sorted(
+        (p for p in model_path.parent.iterdir() if p.is_file() and re.match(r"^dspark[-_]?inkling.*\.gguf$", p.name, re.I)),
+        key=lambda p: ("mainline" not in p.name.lower(), p.name.lower()),
+    )
+    return cands[0] if cands else None
+
+
+def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> list[dict[str, Any]]:
     base_common = [
         "-ngl", "99",
         "-fa", "on",
@@ -1072,7 +1095,18 @@ def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
         "--load-mode", "none",
         "-ub", "512",
     ]
-    return [
+    op_offload_common = [
+        "-ngl", "99",
+        "-fa", "on",
+        "-np", "1",
+        "--no-ui",
+        "--jinja",
+        "-fit", "off",
+        "--op-offload",
+        "--load-mode", "none",
+        "-b", "2048",
+    ]
+    cases = [
         {
             "id": "A0_ui_exact",
             "desc": "Exact UI Inkling 2 Mini flags (ngram-4 spec, CUDA graphs ON, 9 core GPU layers, Q4_0 KV) + GRAPH_DEBUG",
@@ -1220,7 +1254,101 @@ def build_ab_cases(ctx: int, threads: int) -> list[dict[str, Any]]:
             "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
             "warmup_tokens": 24,
         },
+        {
+            "id": "A16_op_offload_ub1024_cache1792_c0",
+            "desc": "#33256 --op-offload + -ub 1024 + Q4_0 KV (#31234) + 1792 MiB in-graph MoE cache (#33963/#33130/#33473) cpu_share=0",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "1792", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A17_op_offload_ub2048_cache1408_c0",
+            "desc": "#33256 --op-offload + -ub 2048 (max prefill) + Q4_0 KV + 1408 MiB cache + #33473 borrowed scratch cpu_share=0",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "1408", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A18_op_offload_ub1024_cache2560_c0",
+            "desc": "#33256 --op-offload + -ub 1024 + Q4_0 KV + 2560 MiB in-graph MoE cache (for >=7 GiB free VRAM) cpu_share=0",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "2560", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A19_op_offload_ub1024_cache1792_c50",
+            "desc": "#33256 --op-offload + -ub 1024 + Q4_0 KV + 1792 MiB staged dedup MoE cache cpu_share=0.50",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "1792", "--moe-cache-cpu-share", "0.50",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A20_op_offload_ub1024_cache1792_c80",
+            "desc": "#33256 --op-offload + -ub 1024 + Q4_0 KV + 1792 MiB staged dedup MoE cache cpu_share=0.80",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "1792", "--moe-cache-cpu-share", "0.80",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A21_op_offload_ub2048_core4_q4kv",
+            "desc": "#33256 --op-offload + -ub 2048 + Q4_0 KV + static 4 core GPU layers + ngram-mod (no MoE cache)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+        },
     ]
+    dspark = find_dspark_draft(model_path)
+    if dspark is not None:
+        cases.append({
+            "id": "A22_op_offload_ub1024_cache1536_dspark",
+            "desc": "#33256 --op-offload + -ub 1024 + Q4_0 KV + 1536 MiB in-graph MoE cache + DSpark n_max=1",
+            "args": [
+                *op_offload_common,
+                "-ub", "1024",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "1536", "--moe-cache-cpu-share", "0.0",
+                "-md", str(dspark), "--spec-type", "draft-dspark", "--spec-draft-n-max", "1", "-ngld", "all",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        })
+    return cases
 
 
 def run_ab_case(
@@ -1748,7 +1876,7 @@ def main(argv: list[str] | None = None) -> int:
                         kill_pid(int(p["ProcessId"]))
                 time.sleep(2.5)
 
-            cases = build_ab_cases(ctx=ctx, threads=threads)
+            cases = build_ab_cases(ctx=ctx, threads=threads, model_path=model_path)
             if args.cases:
                 wanted = {x.strip() for x in args.cases.split(",") if x.strip()}
                 cases = [c for c in cases if c["id"] in wanted]

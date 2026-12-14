@@ -272,8 +272,8 @@ describe('llama launch environment & args', () => {
     assert.equal(mmArgs.filter((a) => a === '--checkpoint-min-step').length, 1);
   });
 
-  it('maximizes WDDM-safe static looped-core GPU layers on 8 GiB GTX 1070 Ti and fits 9-core F16 KV on 16 GiB GPU', () => {
-    const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 9 };
+  it('plans WDDM-safe --op-offload + large -ub + in-graph MoE cache on 8 GiB GTX 1070 Ti and 12-core on 16 GiB GPU', () => {
+    const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 12 };
     // Real GTX 1070 Ti desktop state from latest profile_report.json: 6007 free / 8192 total
     const winPlan6007 = llama.chooseInkling2MiniGpuPlan({
       freeVramMib: 6007,
@@ -283,38 +283,42 @@ describe('llama launch environment & args', () => {
       platform: 'win32',
     });
     assert.equal(winPlan6007.kvType, 'q4_0');
-    assert.equal(winPlan6007.gpuCoreCount, 5);
-    assert.equal(winPlan6007.moeCacheMib, 0);
-    assert.equal(winPlan6007.opOffload, false);
-    assert.ok(winPlan6007.estCudaMib <= 4907, `estimated VRAM ${winPlan6007.estCudaMib} should stay <= 4907 MiB`);
+    assert.equal(winPlan6007.opOffload, true);
+    assert.equal(winPlan6007.ubatch, 1024);
+    assert.equal(winPlan6007.batch, 2048);
+    assert.equal(winPlan6007.gpuCoreCount, 0);
+    assert.equal(winPlan6007.moeCacheCpuShare, 0);
+    assert.ok(winPlan6007.moeCacheMib >= 1536, `expected >= 1536 MiB cache, got ${winPlan6007.moeCacheMib}`);
+    assert.ok(winPlan6007.estCudaMib <= 5157, `estimated VRAM ${winPlan6007.estCudaMib} should stay <= 5157 MiB`);
 
-    // 6378 free / 8192 total unlocks 6 static core layers with Q4_0 KV
-    const winPlan6378 = llama.chooseInkling2MiniGpuPlan({
-      freeVramMib: 6378,
+    // Trimmed desktop on 8 GiB GTX 1070 Ti (7200 free) unlocks -ub 2048 + dedicated + #33473 borrowed cache
+    const winPlan7200 = llama.chooseInkling2MiniGpuPlan({
+      freeVramMib: 7200,
       totalVramMib: 8192,
       ctx: 8192,
       layout,
       platform: 'win32',
     });
-    assert.equal(winPlan6378.kvType, 'q4_0');
-    assert.equal(winPlan6378.gpuCoreCount, 6);
-    assert.equal(winPlan6378.moeCacheMib, 0);
-    assert.ok(winPlan6378.estCudaMib <= 5278);
+    assert.equal(winPlan7200.kvType, 'q4_0');
+    assert.equal(winPlan7200.opOffload, true);
+    assert.equal(winPlan7200.ubatch, 2048);
+    assert.ok(winPlan7200.moeCacheMib >= 1024);
+    assert.ok(winPlan7200.estCudaMib <= 6350);
 
-    // 16 GiB GPU fits all 9 static core layers + F16 KV cleanly
+    // 16 GiB GPU fits all 12 looped core layers statically + -ub 2048 + F16 KV cleanly
     const bigPlan = llama.chooseInkling2MiniGpuPlan({
-      freeVramMib: 14000,
+      freeVramMib: 14500,
       totalVramMib: 16384,
       ctx: 8192,
       layout,
       platform: 'win32',
     });
     assert.equal(bigPlan.kvType, 'f16');
-    assert.equal(bigPlan.gpuCoreCount, 9);
-    assert.equal(bigPlan.moeCacheMib, 0);
-    assert.equal(bigPlan.opOffload, false);
+    assert.equal(bigPlan.gpuCoreCount, 12);
+    assert.equal(bigPlan.ubatch, 2048);
+    assert.equal(bigPlan.opOffload, true);
 
-    // 32k ctx on 8 GiB desktop uses Q4_0 KV to keep 5 static core layers on GPU
+    // 32k ctx on 8 GiB desktop stays WDDM-safe with --op-offload + Q4_0 KV + MoE cache
     const bigCtxPlan = llama.chooseInkling2MiniGpuPlan({
       freeVramMib: 6378,
       totalVramMib: 8192,
@@ -323,8 +327,39 @@ describe('llama launch environment & args', () => {
       platform: 'win32',
     });
     assert.equal(bigCtxPlan.kvType, 'q4_0');
-    assert.equal(bigCtxPlan.gpuCoreCount, 5);
-    assert.equal(bigCtxPlan.opOffload, false);
+    assert.equal(bigCtxPlan.opOffload, true);
+    assert.ok(bigCtxPlan.estCudaMib <= 5528);
+  });
+
+  it('auto-detects sidecar DSpark mainline drafter for Inkling 2 Mini with n_max=1', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-dspark-'));
+    try {
+      const modelPath = path.join(tmp, 'Inkling-2-Mini-UD-Q4_K_M.gguf');
+      const oldDraft = path.join(tmp, 'dspark-Inkling-2-Mini-Q8_0.gguf');
+      const mainDraft = path.join(tmp, 'dspark-Inkling-2-Mini-BF16-mainline.gguf');
+      fs.writeFileSync(modelPath, '');
+      fs.writeFileSync(oldDraft, '');
+      fs.writeFileSync(mainDraft, '');
+
+      assert.equal(llama.findInkling2DsparkDraft(modelPath), mainDraft);
+
+      const args = llama.buildArgs(
+        { ...DEFAULTS, context_size: 8192 },
+        modelPath,
+        null,
+        { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' },
+        { gpuCoreCount: 0, kvType: 'q4_0', ubatch: 1024, batch: 2048, moeCacheMib: 1536, moeCacheCpuShare: 0, opOffload: true }
+      );
+      assert.equal(args.includes('--op-offload'), true);
+      assert.equal(args[args.indexOf('-ub') + 1], '1024');
+      assert.equal(args[args.indexOf('-b') + 1], '2048');
+      assert.equal(args[args.indexOf('-md') + 1], mainDraft);
+      assert.equal(args[args.indexOf('--spec-type') + 1], 'draft-dspark');
+      assert.equal(args[args.indexOf('--spec-draft-n-max') + 1], '1');
+      assert.equal(args[args.indexOf('--moe-cache-mib') + 1], '1536');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('reads Inkling 2 GGUF tensor layout and array-valued head_count while skipping tokenizer arrays', () => {
@@ -372,12 +407,12 @@ describe('llama launch environment & args', () => {
     }
   });
 
-  it('builds exact Inkling 2 Mini CPU MoE override regexes for 0..9 GPU core layers', () => {
+  it('builds exact Inkling 2 Mini CPU MoE override regexes for 0..12 GPU core layers', () => {
     assert.equal(
-      llama.buildInkling2MiniMoeOt(9),
-      'blk\\.([0-5]|1[5-9]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU'
+      llama.buildInkling2MiniMoeOt(12),
+      'blk\\.([0-5]|1[89]|2[0-3])\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU'
     );
-    for (let gpuCore = 0; gpuCore <= 9; gpuCore++) {
+    for (let gpuCore = 0; gpuCore <= 12; gpuCore++) {
       const ot = llama.buildInkling2MiniMoeOt(gpuCore);
       const pattern = ot.split(',')[0].split('=')[0];
       const re = new RegExp(pattern);

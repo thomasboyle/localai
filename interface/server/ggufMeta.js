@@ -54,7 +54,7 @@ function readU64LE(buf, off) {
 
 function parseTensorLayout(fd, fileSize, maxBytes, startOffset, nTensors, loopStart, loopEnd, existingBuf = null, existingLen = 0) {
   const coreStart = loopStart != null ? loopStart : 6;
-  const coreEnd = loopEnd != null ? loopEnd : 15;
+  const coreEnd = loopEnd != null ? loopEnd : 18;
   let buf;
   let n;
   let o;
@@ -376,9 +376,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
     const nHead = num(kv[p + 'attention.head_count']);
     const nHeadKv = kv[p + 'attention.head_count_kv'];
     const ctxLen = num(kv[p + 'context_length']);
-    const loopStart = num(kv[p + 'loop_start']);
-    const loopEnd = num(kv[p + 'loop_end']);
-    const loopCount = num(kv[p + 'loop_count']);
+    const loopStart = num(kv[p + 'loop.start'] ?? kv[p + 'loop_start']);
+    const loopEnd = num(kv[p + 'loop.end'] ?? kv[p + 'loop_end']);
+    const loopCount = num(kv[p + 'loop.count'] ?? kv[p + 'loop_count']);
     const isMoE = Boolean(expertCount && expertCount > 0);
 
     let inklingLayout = null;
