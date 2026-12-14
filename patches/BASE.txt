@@ -17,8 +17,11 @@ Inkling 2 CUDA kernels & GP104 + MoE-cache patches
   kernels/inkling2.cu
   kernels/inkling2.cuh
   patches/llama.cpp.patch includes:
-    - PR #33130 + #34577 + cpu_share staging fix (src/llama-moe-cache.cpp: deduplicate shared physical expert banks across inkling2_loop passes -> 3x effective cache slots & cross-pass hits, safe with both in-graph #33963 and --moe-cache-cpu-share > 0)
+    - PR #33130 + #34577 + cpu_share staging fix + multi-group tiered loop-weighted / borrow-only mode (src/llama-moe-cache.cpp, common/arg.cpp: deduplicate shared physical expert banks across inkling2_loop passes -> 3x effective cache slots & cross-pass hits, weight slot budgets & borrowed compute-scratch selection by loop multiplicity, support `--moe-cache-mib -1` zero-extra-VRAM borrow-only mode, and allocate Tier-1 hot cache for 3x looped core layers (>=72% of borrowed scratch) + Tier-2 streaming banks for 1x prelude/epilogue groups (<=28%) so all 48 virtual layers co-execute across GPU + CPU)
     - PR #33473 + inkling2_loop alias tracking (repurpose idle -ub 1024/2048 prefill compute scratch buffer as extra MoE cache during decode)
+    - Dual Copy Engine async DMA overlap (ggml/src/ggml-backend.cpp, ggml/src/ggml-backend-impl.h, ggml/src/ggml-cpu/ggml-cpu.cpp, ggml/src/ggml-cuda/common.cuh, ggml/src/ggml-cuda/ggml-cuda.cu):
+      * Copy Engine #1 (H2D `host_copy_stream`): allocate split i+1's `--op-offload` host weight buffer disjoint from split i in ggml_gallocr and stream it asynchronously with ping-pong events while SMs compute split i's MMQ (disable via `GGML_SCHED_HOST_PREFETCH=0`).
+      * Copy Engine #2 (D2H `d2h_copy_stream`): stream GPU->Host activation prefetches for CPU hybrid splits on a dedicated non-blocking D2H stream for full-duplex PCIe (concurrent H2D + D2H + SM compute + CPU AVX2).
     - PR #34150 (avoid extra logit copy for Inkling 2 padded vocab)
     - ggml/src/ggml-cuda/inkling2.cu (GP104-tuned situ, short_conv, depth_mix, and F32/F16/BF16/Q8_0 loop_ctrl merged with upstream #33726 rel_bias, #33925/#34098 strided/in-place loop_ctrl, and #34513 fusion)
     - ggml/src/ggml-cuda/common.cuh (branchless IEEE-754 ue4m3 & f8_e4m3 -> FP32 replacing slow Pascal libm ldexpf() in NVFP4 MMQ/MMVQ)

@@ -50,6 +50,7 @@ SERVER_LOG_PATH = DATA_DIR / "server.log"
 
 DEFAULT_INKLING_MINI_OT = r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 CORE4_INKLING_MINI_OT = r"blk\.([0-5]|1[0-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
+CORE5_INKLING_MINI_OT = r"blk\.([0-5]|1[1-9]|2[0-3])\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 ALL_CPU_MOE_OT = r"blk\.\d+\.ffn_.*_exps\.=CPU,token_embd\.weight=CPU"
 
 # GGML tensor type table (subset covering all common + Inkling 2 types): id -> (name, block_size, bytes_per_block)
@@ -1330,6 +1331,112 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
                 "--spec-type", "ngram-mod",
             ],
             "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+        },
+        {
+            "id": "A23_op_offload_ub2048_core4_borrow384_c80",
+            "desc": "A21 + #33473 borrow idle -ub 2048 prefill scratch (~750+ MiB) + 384 MiB cache c80 + idle H2D DMA/SMs",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--moe-cache-mib", "384", "--moe-cache-cpu-share", "0.80",
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A24_op_offload_ub2048_core4_q8kv",
+            "desc": "A21 + Q8_0 KV (uses ~140 MiB free VRAM + idle GDDR5 BW to cut Q4_0 KV dequant decode overhead)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+        },
+        {
+            "id": "A25_op_offload_ub2048_core4_q8kv_borrow256_c80",
+            "desc": "A21 + Q8_0 KV + #33473 borrowed -ub 2048 scratch + 256 MiB cache c80 (fits inside ~540 MiB free VRAM)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--moe-cache-mib", "256", "--moe-cache-cpu-share", "0.80",
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A26_op_offload_ub2048_core5_q4kv",
+            "desc": "A21 + 5th static core GPU layer blk.10 (cuts 3 CPU virtual layers/tok + 1.64 GiB prefill PCIe; needs >=5.6 GiB free)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", CORE5_INKLING_MINI_OT,
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+        },
+        {
+            "id": "A27_op_offload_ub2048_core4_borrow_only_c80",
+            "desc": "Part 2: A21 + --moe-cache-mib -1 (0 MiB extra VRAM, loop-priority borrow of ~950 MiB prefill scratch) + c80 + Copy Engine prefetch",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.80",
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A28_op_offload_ub2048_core4_q4kv_no_host_prefetch",
+            "desc": "A21 control with GGML_SCHED_HOST_PREFETCH=0 (isolates Part 2 Copy Engine async H2D prefill speedup vs A21)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1", "GGML_SCHED_HOST_PREFETCH": "0"},
+        },
+        {
+            "id": "A29_op_offload_ub2048_core4_borrow_only_c72",
+            "desc": "Full GP104: multi-group tiered borrow (-1, all 48 virtual layers) + c72 DDR4/PCIe equilibrium + H2D/D2H dual Copy Engines",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q4_0", "-ctv", "q4_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.72",
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
+        },
+        {
+            "id": "A30_op_offload_ub2048_core4_q8kv_borrow_only_c72",
+            "desc": "Full GP104 + Q8_0 KV: multi-group tiered borrow (-1) + c72 + dual Copy Engines (needs >=5.8 GiB free VRAM)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE4_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.72",
+                "--spec-type", "ngram-mod",
+            ],
+            "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"},
+            "warmup_tokens": 128,
         },
     ]
     dspark = find_dspark_draft(model_path)

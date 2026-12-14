@@ -150,3 +150,23 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     assert "A17_op_offload_ub2048_cache1408_c0" in cases
     assert "A22_op_offload_ub1024_cache1536_dspark" in cases
     assert "--op-offload" in cases["A17_op_offload_ub2048_cache1408_c0"]["args"]
+    # Verify A23-A26 idle-silicon harvest cases build cleanly on top of A21
+    assert "A23_op_offload_ub2048_core4_borrow384_c80" in cases
+    a23_args = cases["A23_op_offload_ub2048_core4_borrow384_c80"]["args"]
+    assert a23_args[a23_args.index("-ub") + 1] == "2048"
+    assert a23_args[a23_args.index("--moe-cache-mib") + 1] == "384"
+    assert a23_args[a23_args.index("--moe-cache-cpu-share") + 1] == "0.80"
+    assert a23_args[a23_args.index("--spec-type") + 1] == "ngram-mod"
+    assert cases["A24_op_offload_ub2048_core4_q8kv"]["args"][cases["A24_op_offload_ub2048_core4_q8kv"]["args"].index("-ctk") + 1] == "q8_0"
+    assert "A25_op_offload_ub2048_core4_q8kv_borrow256_c80" in cases
+    a26_args = cases["A26_op_offload_ub2048_core5_q4kv"]["args"]
+    assert a26_args[a26_args.index("-ot") + 1] == MOD.CORE5_INKLING_MINI_OT
+    a27_args = cases["A27_op_offload_ub2048_core4_borrow_only_c80"]["args"]
+    assert a27_args[a27_args.index("--moe-cache-mib") + 1] == "-1"
+    assert a27_args[a27_args.index("--moe-cache-cpu-share") + 1] == "0.80"
+    assert cases["A28_op_offload_ub2048_core4_q4kv_no_host_prefetch"]["env"]["GGML_SCHED_HOST_PREFETCH"] == "0"
+    a29_args = cases["A29_op_offload_ub2048_core4_borrow_only_c72"]["args"]
+    assert a29_args[a29_args.index("--moe-cache-mib") + 1] == "-1"
+    assert a29_args[a29_args.index("--moe-cache-cpu-share") + 1] == "0.72"
+    a30_args = cases["A30_op_offload_ub2048_core4_q8kv_borrow_only_c72"]["args"]
+    assert a30_args[a30_args.index("-ctk") + 1] == "q8_0"

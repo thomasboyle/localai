@@ -2101,16 +2101,16 @@ static __global__ void loop_ctrl_up_f32_strided(
     float g = 0.0f;
     float f = 0.0f;
     for (int k = lane; k < rank; k += WARP_SIZE) {
-        const float x = gt[k];
-        g += wg[i*wg_s1 + k]*x;
-        f += wf[i*wf_s1 + k]*x;
+        const float x = inkling2_ldg(gt + k);
+        g = __fmaf_rn(inkling2_ldg(wg + i*wg_s1 + k), x, g);
+        f = __fmaf_rn(inkling2_ldg(wf + i*wf_s1 + k), x, f);
     }
     g = warp_reduce_sum(g);
     f = warp_reduce_sum(f);
 
     if (lane == 0) {
-        const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
-        dst[t*dst_s1 + i] = __fadd_rn(a, __fmul_rn(tanhf(g), m));
+        const float a = __fsub_rn(c, __fmul_rn(inkling2_tanhf(f), c));
+        dst[t*dst_s1 + i] = __fadd_rn(a, __fmul_rn(inkling2_tanhf(g), m));
     }
 }
 

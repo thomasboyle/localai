@@ -212,17 +212,18 @@ describe('llama launch environment & args', () => {
     assert.equal(llama.isPascalOrOlderGpu({ computeCap: 8.6, name: 'RTX 3070' }), false);
   });
 
-  it('uses A21 profile (--op-offload, -ub 2048, core4, ngram-mod) for Inkling 2 Mini and auto-fit for non-Mini Inkling 2', () => {
+  it('uses A21 profile (--op-offload, -ub 2048, core4, borrow-only MoE cache, ngram-mod) for Inkling 2 Mini and auto-fit for non-Mini Inkling 2', () => {
     const a21 = {
       gpuCoreCount: llama.INKLING2_MINI_A21_GPU_CORES,
       kvType: 'q4_0',
       ubatch: 2048,
       batch: 2048,
-      moeCacheMib: 0,
+      moeCacheMib: -1,
+      moeCacheCpuShare: 0.80,
       opOffload: true,
     };
     const miniArgs = llama.buildArgs(
-      { ...DEFAULTS, extra_args: ['-dev', 'none', '--jinja'] },
+      { ...DEFAULTS, extra_args: ['-dev', 'none', '--moe-cache-mib', '-1', '--jinja'] },
       '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
       null,
       { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' },
@@ -235,7 +236,9 @@ describe('llama launch environment & args', () => {
     assert.equal(miniArgs[miniArgs.indexOf('-ctv') + 1], 'q4_0');
     assert.equal(miniArgs[miniArgs.indexOf('-ub') + 1], '2048');
     assert.equal(miniArgs[miniArgs.indexOf('-b') + 1], '2048');
-    assert.equal(miniArgs.includes('--moe-cache-mib'), false);
+    assert.equal(miniArgs.filter((a) => a === '--moe-cache-mib').length, 1);
+    assert.equal(miniArgs[miniArgs.indexOf('--moe-cache-mib') + 1], '-1');
+    assert.equal(miniArgs[miniArgs.indexOf('--moe-cache-cpu-share') + 1], '0.8');
     assert.equal(miniArgs.includes('--op-offload'), true);
     assert.equal(miniArgs.includes('--no-op-offload'), false);
     assert.equal(miniArgs[miniArgs.indexOf('--spec-type') + 1], 'ngram-mod');
@@ -251,7 +254,7 @@ describe('llama launch environment & args', () => {
       '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
       null,
       { isInkling: true, isInkling2Mini: true, architecture: 'inkling2_loop' },
-      a21
+      { ...a21, moeCacheMib: 0, moeCacheCpuShare: 0 }
     );
     assert.equal(customArgs[customArgs.indexOf('-ot') + 1], llama.buildInkling2MiniMoeOt(llama.INKLING2_MINI_A21_GPU_CORES));
     assert.equal(customArgs.includes('--moe-cache-mib'), false);
@@ -283,23 +286,39 @@ describe('llama launch environment & args', () => {
     assert.equal(mmArgs.filter((a) => a === '--checkpoint-min-step').length, 1);
   });
 
-  it('always plans profiler A21 for Inkling 2 Mini regardless of free VRAM', () => {
+  it('plans A21 + borrow-only MoE cache and upgrades KV/core5 when free VRAM headroom allows', () => {
     const layout = { nonMoeGpuMib: 1266.3, coreMoeLayerMib: 546.75, coreLayers: 12 };
-    for (const freeVramMib of [6007, 7200, 14500]) {
-      const plan = llama.chooseInkling2MiniGpuPlan({ freeVramMib, ctx: 8192, layout });
-      assert.equal(plan.profile, 'a21');
-      assert.equal(plan.gpuCoreCount, llama.INKLING2_MINI_A21_GPU_CORES);
-      assert.equal(plan.kvType, 'q4_0');
-      assert.equal(plan.ubatch, 2048);
-      assert.equal(plan.batch, 2048);
-      assert.equal(plan.moeCacheMib, 0);
-      assert.equal(plan.opOffload, true);
-      assert.equal(plan.moeOt, llama.buildInkling2MiniMoeOt(llama.INKLING2_MINI_A21_GPU_CORES));
-    }
+    // Tight 8 GiB desktop (5202 MiB free): core4 + q4_0 KV + borrow-only (-1, c80)
+    const tightPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 5202, ctx: 8192, layout });
+    assert.equal(tightPlan.profile, 'a21');
+    assert.equal(tightPlan.gpuCoreCount, 4);
+    assert.equal(tightPlan.kvType, 'q4_0');
+    assert.equal(tightPlan.ubatch, 2048);
+    assert.equal(tightPlan.batch, 2048);
+    assert.equal(tightPlan.moeCacheMib, -1);
+    assert.equal(tightPlan.moeCacheCpuShare, 0.72);
+    assert.equal(tightPlan.opOffload, true);
+    assert.equal(tightPlan.moeOt, llama.buildInkling2MiniMoeOt(4));
+    assert.ok(tightPlan.estCudaMib <= 5100, `expected realistic estCudaMib <= 5100, got ${tightPlan.estCudaMib}`);
+
+    // 6007 MiB free desktop: upgrades KV to q8_0 while keeping core4 + borrow-only
+    const midPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6007, ctx: 8192, layout });
+    assert.equal(midPlan.gpuCoreCount, 4);
+    assert.equal(midPlan.kvType, 'q8_0');
+    assert.equal(midPlan.moeCacheMib, -1);
+
+    // >= 6200 MiB free: upgrades to 5 static core GPU layers + q8_0 KV + borrow-only
+    const roomyPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6400, ctx: 8192, layout });
+    assert.equal(roomyPlan.gpuCoreCount, 5);
+    assert.equal(roomyPlan.kvType, 'q8_0');
+    assert.equal(roomyPlan.moeOt, llama.buildInkling2MiniMoeOt(5));
+
+    // Large context stays conservative on core4 + q4_0 KV
     const bigCtxPlan = llama.chooseInkling2MiniGpuPlan({ freeVramMib: 6378, ctx: 32768, layout });
     assert.equal(bigCtxPlan.profile, 'a21');
+    assert.equal(bigCtxPlan.gpuCoreCount, 4);
     assert.equal(bigCtxPlan.kvType, 'q4_0');
-    assert.ok(bigCtxPlan.estCudaMib > 5000);
+    assert.equal(bigCtxPlan.moeCacheMib, -1);
   });
 
   it('auto-detects sidecar DSpark mainline drafter for Inkling 2 Mini with n_max=1', () => {

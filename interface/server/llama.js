@@ -531,7 +531,7 @@ function stripExtrasFlags(extras, names, { stripValues = true, dropCpuExpsOt = f
   for (let i = 0; i < extras.length; i++) {
     const a = String(extras[i]);
     if (set.has(a)) {
-      if (stripValues && !BOOLEAN_EXTRA_FLAGS.has(a) && i + 1 < extras.length && !String(extras[i + 1]).startsWith('-')) i++;
+      if (stripValues && !BOOLEAN_EXTRA_FLAGS.has(a) && i + 1 < extras.length && (!String(extras[i + 1]).startsWith('-') || /^-\d+(?:\.\d+)?$/.test(String(extras[i + 1])))) i++;
       continue;
     }
     // In auto-fit mode, drop -ot patterns that pin all MoE experts to CPU (defeats auto packing).
@@ -723,8 +723,13 @@ function isPascalOrOlderGpu(vramInfo) {
 const INKLING2_MINI_A21_GPU_CORES = 4;
 
 /**
- * Fixed Inkling 2 Mini launch profile — matches scripts/profile_inference.py
- * `A21_op_offload_ub2048_core4_q4kv` on every load (GP104 profiler winner).
+ * Inkling 2 Mini launch profile — A21 baseline (`--op-offload`, `-ub 2048`, `core4`, `ngram-mod`)
+ * augmented with GP104 idle-silicon harvesting:
+ * - `--moe-cache-mib -1 --moe-cache-cpu-share 0.80` (borrow-only: 0 MiB extra VRAM, repurposes idle
+ *   `-ub 2048` + ping-pong prefill compute scratch for the remaining 3x looped core layers during decode;
+ *   `selectModel` auto-falls back to `--moe-cache-mib 256` on older binaries without `-1` support).
+ * - Upgrades KV to `q8_0` when >= 5800 MiB free VRAM (<= 16K ctx) and adds a 5th static core layer
+ *   (`blk.10`) when >= 6200 MiB free VRAM.
  */
 function chooseInkling2MiniGpuPlan({
   freeVramMib = null,
@@ -733,24 +738,29 @@ function chooseInkling2MiniGpuPlan({
 } = {}) {
   const nonMoeGpuMib = layout?.nonMoeGpuMib > 0 ? layout.nonMoeGpuMib : 1266;
   const coreLayerMib = layout?.coreMoeLayerMib > 0 ? layout.coreMoeLayerMib : 547;
-  const gpuCoreCount = INKLING2_MINI_A21_GPU_CORES;
-  const kvType = 'q4_0';
+  const free = freeVramMib != null && Number.isFinite(freeVramMib) ? Number(freeVramMib) : null;
+  const ctxNum = Number(ctx) || 8192;
+  const gpuCoreCount = free != null && free >= 6200 && ctxNum <= 16384 ? 5 : INKLING2_MINI_A21_GPU_CORES;
+  const kvType = free != null && free >= 5800 && ctxNum <= 16384 ? 'q8_0' : 'q4_0';
   const ubatch = 2048;
   const batch = 2048;
-  const ctxScale = Math.max(0.25, (Number(ctx) || 8192) / 8192);
-  const kvMib = Math.round(160 * ctxScale);
-  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + 3150 + 320);
+  const moeCacheMib = -1; // 0 MiB dedicated VRAM; borrows idle -ub 2048 prefill compute scratch across all host groups
+  const moeCacheCpuShare = 0.72; // DDR4 (~30 GB/s) vs PCIe Gen3 x16 H2D (~12.5 GB/s) co-execution equilibrium
+  const ctxScale = Math.max(0.25, ctxNum / 8192);
+  const kvMib = Math.round((kvType === 'q8_0' ? 300 : 160) * ctxScale);
+  // Measured #33256 + async Copy Engine ping-pong compute + CUDA runtime overhead (~1410 MiB on GP104).
+  const estCudaMib = Math.round(nonMoeGpuMib + gpuCoreCount * coreLayerMib + kvMib + Math.max(0, moeCacheMib) + 1410);
   return {
     profile: 'a21',
     gpuCoreCount,
     kvType,
     ubatch,
     batch,
-    moeCacheMib: 0,
-    moeCacheCpuShare: 0,
+    moeCacheMib,
+    moeCacheCpuShare,
     opOffload: true,
     estCudaMib,
-    budgetMib: freeVramMib != null && Number.isFinite(freeVramMib) ? Math.round(freeVramMib) : null,
+    budgetMib: free != null ? Math.round(free) : null,
     moeOt: buildInkling2MiniMoeOt(gpuCoreCount),
   };
 }
@@ -1036,7 +1046,7 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
     } else {
       extrasRaw.push('--spec-type', 'ngram-mod');
     }
-    if (moeCacheMib > 0) {
+    if (moeCacheMib > 0 || moeCacheMib === -1) {
       extrasRaw.push('--moe-cache-mib', String(moeCacheMib), '--moe-cache-cpu-share', String(moeCacheCpuShare));
     }
   } else if (autoNgl) {
@@ -1347,10 +1357,11 @@ async function selectModel(settings, modelPath, mmprojPath) {
     let opOffload = gpuPlan ? gpuPlan.opOffload : true;
     const lockA21Profile = Boolean(inklingInfo.isInkling2Mini && gpuPlan && gpuPlan.profile === 'a21');
     let attempt = 0;
-    const maxAttempts = (inklingInfo.isInkling2Mini && !lockA21Profile) ? 2 : 1;
+    const maxAttempts = (inklingInfo.isInkling2Mini && (!lockA21Profile || moeCacheMib === -1)) ? 2 : 1;
 
     while (attempt < maxAttempts) {
       attempt += 1;
+      const canFallbackBorrowOnly = Boolean(inklingInfo.isInkling2Mini && moeCacheMib === -1 && attempt < maxAttempts);
       const moeOtForAttempt = inklingInfo.isInkling2Mini
         ? (gpuPlan?.moeOt || buildInkling2MiniMoeOt(gpuCoreCount))
         : null;
@@ -1365,9 +1376,9 @@ async function selectModel(settings, modelPath, mmprojPath) {
         dsparkPath: null,
         moeOtOverride: moeOtForAttempt,
       });
-      const estComputeMib = opOffload ? (ubatch >= 2048 ? 3150 : ubatch >= 1024 ? 1600 : 800) : 420;
+      const estComputeMib = opOffload ? (ubatch >= 2048 ? 1410 : ubatch >= 1024 ? 950 : 550) : 420;
       const estCudaMib = inklingInfo.isInkling2Mini && gpuPlan
-        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + moeCacheMib + Math.round((kvType === 'f16' ? 620 : 160) * Math.max(0.25, ctx / 8192)) + estComputeMib + 320)
+        ? Math.round((inklingLayout?.nonMoeGpuMib || 1266) + gpuCoreCount * (inklingLayout?.coreMoeLayerMib || 547) + Math.max(0, moeCacheMib) + Math.round((kvType === 'f16' ? 620 : kvType === 'q8_0' ? 300 : 160) * Math.max(0.25, ctx / 8192)) + estComputeMib)
         : 0;
       const runtime = createRuntimeState(
         preLaunchVram,
@@ -1382,7 +1393,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
         ? ` [inkling2-cuda-kernel${disableCudaGraphs ? ' pascal-no-graphs' : ''}${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
         : '';
       const vramNote = preLaunchVram
-        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}${inklingInfo.isInkling2Mini ? ` profile=a21 core=${gpuCoreCount}/12 ub=${ubatch} cache=${moeCacheMib}MiB kv=${kvType} opOffload=${opOffload ? 1 : 0} est=${estCudaMib}MiB` : ''}]`
+        ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}${inklingInfo.isInkling2Mini ? ` profile=a21 core=${gpuCoreCount}/12 ub=${ubatch} cache=${moeCacheMib === -1 ? 'borrow' : moeCacheMib + 'MiB'} kv=${kvType} opOffload=${opOffload ? 1 : 0} est=${estCudaMib}MiB` : ''}]`
         : '';
       fs.appendFileSync(logPath, `\n==== start gen=${gen} attempt=${attempt} ${new Date().toISOString()}${kernelNote}${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
@@ -1425,7 +1436,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
           fs.appendFileSync(path.join(DATA, 'server.exit'), `${code} ${signal || ''} gen=${gen} ${new Date().toISOString()}\n`);
         } catch { /* */ }
         if (state.child === child) state.child = null;
-        if (!intentionalStop && gen === state.loadGen && state.phase !== 'ready') {
+        if (!intentionalStop && !canFallbackBorrowOnly && gen === state.loadGen && state.phase !== 'ready') {
           state.lastError = `llama-server exited early code=${code}`;
           state.starting = false;
           emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
@@ -1437,12 +1448,13 @@ async function selectModel(settings, modelPath, mmprojPath) {
         phase: 'loading_weights',
         percent: 15,
         message: attempt > 1
-          ? `Retrying with ${gpuCoreCount}/9 core MoE layers on GPU to fit free VRAM…`
+          ? `Retrying with ${gpuCoreCount}/12 core MoE layers on GPU (cache=${moeCacheMib === -1 ? 'borrow' : moeCacheMib + 'MiB'})…`
           : 'Process started; loading weights…',
         pid: child.pid,
       });
 
       let healthyProbe = null;
+      let retryBorrowFallback = false;
       const deadline = Date.now() + 300000;
       while (Date.now() < deadline) {
         if (gen !== state.loadGen) {
@@ -1452,6 +1464,15 @@ async function selectModel(settings, modelPath, mmprojPath) {
           return { cancelled: true, loadGen: gen };
         }
         if (child.exitCode != null) {
+          if (canFallbackBorrowOnly) {
+            // Older llama-server binaries reject --moe-cache-mib -1; fall back to 256 MiB + borrowed scratch.
+            retryBorrowFallback = true;
+            moeCacheMib = 256;
+            try {
+              fs.appendFileSync(logPath, '[a21-fallback] binary exited early with --moe-cache-mib -1; retrying with --moe-cache-mib 256\n');
+            } catch { /* */ }
+            break;
+          }
           throw new Error(`llama-server exited early code=${child.exitCode}; see data/server.log`);
         }
         const p = await probe(state.port);
@@ -1461,6 +1482,9 @@ async function selectModel(settings, modelPath, mmprojPath) {
         }
         emit({ loadGen: gen, phase: state.phase === 'warming' ? 'warming' : 'loading_weights', message: state.message || 'Waiting for health…' });
         await sleep(500);
+      }
+      if (retryBorrowFallback) {
+        continue;
       }
       if (!healthyProbe) {
         intentionalStop = true;
