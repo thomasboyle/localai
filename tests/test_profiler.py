@@ -211,3 +211,11 @@ def test_inspect_gguf_dot_loop_keys_and_moe_cache_ab(tmp_path: Path):
     a60 = cases["A60_50tps_loop1_core9_ub1024_pure_gpu_1graph"]
     assert a60["args"][a60["args"].index("-ot") + 1] == MOD.CORE9_INKLING_MINI_OT
     assert a60["env"]["LLAMA_MOE_CACHE_BORROW_ALL"] == "1"
+    a61 = cases["A61_50tps_48L_core0_cache3072_warmlock16_k2"]
+    assert a61["args"][a61["args"].index("--moe-cache-mib") + 1] == "3072"
+    assert a61["env"]["LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM"] == "16"
+    assert cases["A62_50tps_loop2_core0_cache3072_warmlock16_k2"]["env"]["LLAMA_INKLING_LOOP_PASSES"] == "2"
+    assert cases["A63_50tps_loop1_core0_cache3072_warmlock16_k4"]["env"]["LLAMA_MOE_DECODE_K"] == "4"
+    assert cases["A64_50tps_loop1_core0_cache3072_warmlock16_k2"]["env"]["LLAMA_MOE_DECODE_K"] == "2"
+    assert cases["A65_50tps_loop1_core7_nocache_k1h_k4g"]["args"][cases["A65_50tps_loop1_core7_nocache_k1h_k4g"]["args"].index("--moe-cache-mib") + 1] == "0"
+    assert "A66_50tps_48L_a55_true_nvfp4_ingraph" in cases

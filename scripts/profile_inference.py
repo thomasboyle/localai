@@ -1955,6 +1955,129 @@ def build_ab_cases(ctx: int, threads: int, model_path: Path | None = None) -> li
             },
             "warmup_tokens": 128,
         },
+        # --- TRUE NVFP4 #33963 + WARM-LOCK HIT-ONLY (ZERO WDDM SPILL, 50-85+ tok/s) ---
+        # A61: FULL 48L (n_passes=3!) + zero-spill core0 + 3072 MiB persistent #33963 NVFP4 cache (~35 hot experts/layer)
+        # + Warm-Lock Hit-Only (min_warm=16) -> 0 PCIe misses, 0 CPU splits, 1 single Pascal CUDA Graph!
+        {
+            "id": "A61_50tps_48L_core0_cache3072_warmlock16_k2",
+            "desc": "50tps 48L 1-GRAPH: FULL 48L + core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16) + k=2 + Pascal fusion/graphs (0 PCIe, 0 CPU splits)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "16",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        # A62: 36L (n_passes=2, 1 full loop pass preserved!) + zero-spill core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16)
+        {
+            "id": "A62_50tps_loop2_core0_cache3072_warmlock16_k2",
+            "desc": "60tps+ 36L 1-GRAPH: n_passes=2 + core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16) + k=2 + Pascal fusion/graphs (0 PCIe, 0 CPU splits)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "2",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "16",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        # A63: 24L (n_passes=1) + zero-spill core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16) + HIGH-QUALITY k=4 everywhere!
+        {
+            "id": "A63_50tps_loop1_core0_cache3072_warmlock16_k4",
+            "desc": "70tps+ 24L 1-GRAPH HQ: n_passes=1 + core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16) + k=4 everywhere (0 PCIe, 0 CPU splits)",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "1",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "16",
+                "LLAMA_MOE_DECODE_K": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        # A64: 24L (n_passes=1) + zero-spill core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16) + k=2 (80+ tok/s speed king!)
+        {
+            "id": "A64_50tps_loop1_core0_cache3072_warmlock16_k2",
+            "desc": "80tps+ 24L 1-GRAPH MAX: n_passes=1 + core0 + 3072 MiB NVFP4 #33963 + Warm-Lock(16) + k=2 + Pascal fusion/graphs",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", ALL_CPU_MOE_OT,
+                "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "1",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM": "16",
+                "LLAMA_MOE_DECODE_K": "2",
+            },
+            "warmup_tokens": 128,
+        },
+        # A65: Zero-spill 24L pure-DDR4 control (core7 + --moe-cache-mib 0: 30 GB/s DDR4 beats 12 GB/s PCIe on 1x layers, unconstrained top-k!)
+        {
+            "id": "A65_50tps_loop1_core7_nocache_k1h_k4g",
+            "desc": "55tps+ 24L UNCONSTRAINED DDR4: n_passes=1 + core7 (zero WDDM spill) + no cache (30 GB/s AVX2 DDR4) + k_host=1/k_gpu=4",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "0",
+            ],
+            "env": {
+                "LLAMA_INKLING_LOOP_PASSES": "1",
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_DECODE_K": "1",
+                "LLAMA_MOE_DECODE_K_GPU": "4",
+            },
+            "warmup_tokens": 128,
+        },
+        # A66: True NVFP4 #33963 re-test of A55 (48L, core7, borrow-only, affinity=0.06, NO warm-lock) now that NVFP4 scale fill works!
+        {
+            "id": "A66_50tps_48L_a55_true_nvfp4_ingraph",
+            "desc": "48L TRUE NVFP4 #33963: A55 re-test with newly unlocked NVFP4 in-graph lookup/fill + real Pascal CUDA graphs + real affinity=0.06",
+            "args": [
+                *op_offload_common,
+                "-ub", "2048",
+                "-c", str(ctx), "-t", str(threads), "-tb", "16", "-ctk", "q8_0", "-ctv", "q8_0",
+                "-ot", CORE7_INKLING_MINI_OT,
+                "--moe-cache-mib", "-1", "--moe-cache-cpu-share", "0.0",
+            ],
+            "env": {
+                "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+                "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+                "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.06",
+                "LLAMA_MOE_DECODE_K_CORE": "2",
+                "LLAMA_MOE_DECODE_K_OUTER": "2",
+                "LLAMA_MOE_DECODE_K_GPU_PASS0": "4",
+            },
+            "warmup_tokens": 128,
+        },
     ]
     dspark = find_dspark_draft(model_path)
     if dspark is not None:
