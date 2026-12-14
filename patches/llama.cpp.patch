@@ -5096,7 +5096,7 @@ index d9cd4f9..7521394 100644
  
  // the backend buffers that a state write of this memory would touch - empty caches report none
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1db3be8..37237a4 100644
+index 1db3be8..acfa35b 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -23,6 +23,98 @@
@@ -5258,7 +5258,7 @@ index 1db3be8..37237a4 100644
 +            const char * v = getenv(name);
 +            return (v != nullptr && *v != '\0') ? (int64_t) atoi(v) : 0;
 +        };
-+        const bool is_host_moe = ggml_backend_buffer_is_host(down_exps->buffer);
++        const bool is_host_moe = down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer);
 +        if (is_host_moe) {
 +            static const int64_t k_global = read_env_k("LLAMA_MOE_DECODE_K");
 +            static const int64_t k_core   = read_env_k("LLAMA_MOE_DECODE_K_CORE");
@@ -7801,19 +7801,20 @@ index 6d6732f..8bd2927 100644
      }
  }
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index e50004c..0cf4408 100644
+index e50004c..99605c2 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,9 @@
  #include "models.h"
  #include "../llama-memory-hybrid-iswa.h"
  
 +#include <cstdlib>
++#include <cstring>
 +
  void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
      ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
-@@ -412,33 +414,51 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -412,33 +415,51 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      ggml_tensor * ffn_inp = cur;
      cb(ffn_inp, "ffn_inp", il);
  
@@ -7891,17 +7892,18 @@ index e50004c..0cf4408 100644
      cb(cur, "l_out", il);
  
      return cur;
-@@ -458,8 +478,30 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+@@ -458,8 +479,34 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
 -    // lm_head
 -    cur = build_lora_mm(model.output, cur);
-+    // lm_head: slice padded vocabulary rows BEFORE the matmul (100% lossless)
-+    ggml_tensor * out_w = model.output;
-+    if (hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < out_w->ne[1]) {
-+        out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], hparams.n_vocab_unpadded, out_w->nb[1], 0);
-+    }
++    // lm_head: slice padded vocabulary rows BEFORE the matmul when safe (no LoRA / no weight scale -> 100% lossless)
++    const bool can_slice_output = hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < model.output->ne[1] &&
++        loras->empty() && get_weight_scale(model.output) == nullptr && get_input_scale(model.output) == nullptr;
++    ggml_tensor * out_w = can_slice_output
++        ? ggml_view_2d(ctx0, model.output, model.output->ne[0], hparams.n_vocab_unpadded, model.output->nb[1], 0)
++        : model.output;
 +
 +    static const int output_shortlist_k = []() -> int {
 +        const char * v = getenv("LLAMA_OUTPUT_SHORTLIST_K");
@@ -7911,9 +7913,12 @@ index e50004c..0cf4408 100644
 +        const int k = atoi(v);
 +        return k >= 256 ? k : 0;
 +    }();
++    const bool out_is_cuda = model.output->buffer != nullptr &&
++        !ggml_backend_buffer_is_host(model.output->buffer) &&
++        strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(model.output->buffer)), "CUDA") != nullptr;
 +    if (output_shortlist_k > 0 && cur->ne[1] == 1 && loras->empty() &&
 +            out_w->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 &&
-+            (out_w->ne[0] % 128) == 0 && !ggml_backend_buffer_is_host(out_w->buffer)) {
++            (out_w->ne[0] % 128) == 0 && out_is_cuda) {
 +        ggml_tensor * args[] = { out_w, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur) };
 +        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, out_w->ne[1], 1, 1, 1, args, 2, nullptr, 1,
 +                const_cast<char *>("ggml_internal_output_shortlist"));
@@ -7924,16 +7929,18 @@ index e50004c..0cf4408 100644
  
      if (hparams.f_final_logit_softcapping != 0.0f) {
          const float cap = hparams.f_final_logit_softcapping;
-@@ -467,9 +509,6 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+@@ -467,8 +514,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
          cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
      }
  
 -    // drop the padded vocabulary
 -    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
--
++    if (!can_slice_output && hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < cur->ne[0]) {
++        cur = ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0);
++    }
+ 
      cb(cur, "result_output", -1);
      res->t_logits = cur;
- }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index 021e012..b3f0c0d 100644
 --- a/tests/CMakeLists.txt
