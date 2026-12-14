@@ -1,20 +1,20 @@
-# LocalAI Inference Diagnostic Profile (2026-12-14T16:07:22.894136+00:00)
+# LocalAI Inference Diagnostic Profile (2026-12-14T17:14:29.137892+00:00)
 
 ## Automated Findings
 - Review the A/B table, WDDM Shared GPU Memory, GPU clocks, and `server.log` metrics below.
 
 ## 1. System & GPU Snapshot
-- OS: `Windows-11-10.0.26300-SP0` | Logical CPUs: `16` | Git HEAD: `c40ccee` (dirty=True)
-- CPU: `Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz` (8C/16T) | RAM: free 20028 / 32684 MiB
-- GPU 0: `NVIDIA GeForce GTX 1070 Ti` | Driver `582.78` | P-state `P8` | VRAM `1606/8192` MiB (`6455` free) | Clocks `607/405` MHz (max `1923/4004`) | PCIe Gen`3`x`16` | Power `17.52/180.0` W | Temp `31` C | Throttle `0x0000000000000001`
-- Windows RAM/Pagefile: free `19999/32684` MiB | pagefile used `1541/10240` MiB
-- Top GPU processes (WDDM): pid=2044(ded=1347.3M,shr=2.7M), pid=3116(ded=14.5M,shr=0M), pid=13260(ded=33.2M,shr=0.2M), pid=9116(ded=506.6M,shr=1.5M), pid=14876(ded=288.8M,shr=61.3M), pid=22940(ded=96.4M,shr=8.7M)
+- OS: `Windows-11-10.0.26300-SP0` | Logical CPUs: `16` | Git HEAD: `190bbf5` (dirty=False)
+- CPU: `Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz` (8C/16T) | RAM: free 21525 / 32684 MiB
+- GPU 0: `NVIDIA GeForce GTX 1070 Ti` | Driver `582.78` | P-state `P0` | VRAM `1814/8192` MiB (`6247` free) | Clocks `1620/4455` MHz (max `1923/4004`) | PCIe Gen`3`x`16` | Power `43.47/180.0` W | Temp `34` C | Throttle `0x0000000000000001`
+- Windows RAM/Pagefile: free `21525/32684` MiB | pagefile used `2730/10240` MiB
+- Top GPU processes (WDDM): pid=2044(ded=1354.6M,shr=2.7M), pid=3116(ded=14.5M,shr=0M), pid=13260(ded=17.3M,shr=0.2M), pid=9116(ded=502.6M,shr=1.5M), pid=14876(ded=647.1M,shr=116.5M), pid=22940(ded=80.5M,shr=4.6M)
 
 ## 2. Binaries & GGUF Layout
-- `llama_server`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\llama-server.exe` (0.01 MiB, mtime `2026-12-14T16:05:22.826077+00:00`, sha `b1627072a9b4bf8c`)
-- `llama_dll`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\llama.dll` (3.51 MiB, mtime `2026-12-14T16:05:19.905366+00:00`, sha `892907f888c2ae12`)
-- `ggml_cuda`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\ggml-cuda.dll` (45.33 MiB, mtime `2026-12-14T16:05:19.323000+00:00`, sha `4012fea39070b03a`)
-- `ggml_cpu`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\ggml-cpu.dll` (1.1 MiB, mtime `2026-12-14T16:03:35.632096+00:00`, sha `7ec472867c40131a`)
+- `llama_server`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\llama-server.exe` (0.01 MiB, mtime `2026-12-14T17:14:25.974793+00:00`, sha `72aa272967ccbaf9`)
+- `llama_dll`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\llama.dll` (3.52 MiB, mtime `2026-12-14T17:14:23.077211+00:00`, sha `d0c0ad14d6e50a97`)
+- `ggml_cuda`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\ggml-cuda.dll` (45.34 MiB, mtime `2026-12-14T17:14:22.473400+00:00`, sha `83cae6f8fa4fc33c`)
+- `ggml_cpu`: `D:\C++\LocalAI\localai\llama.cpp\build-cuda-inkling2\bin\ggml-cpu.dll` (1.1 MiB, mtime `2026-12-14T17:12:30.701971+00:00`, sha `bf2265a0466b68e2`)
 - `repo_inkling2_cu`: `D:\C++\LocalAI\localai\kernels\inkling2.cu` (0.13 MiB, mtime `2026-12-14T15:59:05.340488+00:00`, sha `c85679568380628b`)
 - `llama_inkling2_cu`: `D:\C++\LocalAI\localai\llama.cpp\ggml\src\ggml-cuda\inkling2.cu` (0.13 MiB, mtime `2026-12-14T15:59:05.340488+00:00`, sha `c85679568380628b`)
 - `kernels/inkling2.cu` == `llama.cpp/.../inkling2.cu`: **True**
@@ -29,23 +29,15 @@
 ## 4. Controlled A/B Isolation Matrix
 | Case | Offload | CUDA0 MiB (M/KV/C) | WDDM Ded / Shr MiB | GPU% / Clk MHz | PP t/s | TG t/s | TTFT ms | ITL p50/max ms | Graph ok/fail | Notes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `A21_op_offload_ub2048_core4_q4kv` | None/None | 0 (0/0/0) | 5340 / 12614 | 31% / 1936 | 175.2 | 12.49 | 3271 | 77.7/103.0 | 0/0 |  |
-| `A23_op_offload_ub2048_core4_borrow384_c80` | None/None | 0 (0/0/0) | n/a | n/a | err | err | n/a | n/a | 0/0 | server start failed: exited early code=3221225477 |
-| `A24_op_offload_ub2048_core4_q8kv` | None/None | 0 (0/0/0) | 5524 / 12614 | 30% / 1923 | 172.8 | 12.83 | 3318 | 75.5/105.5 | 0/0 |  |
-| `A25_op_offload_ub2048_core4_q8kv_borrow256_c80` | None/None | 0 (0/0/0) | n/a | n/a | err | err | n/a | n/a | 0/0 | server start failed: exited early code=3221225477 |
-| `A26_op_offload_ub2048_core5_q4kv` | None/None | 0 (0/0/0) | n/a | 33% / 1923 | 179.5 | 13.13 | 3195 | 75.5/93.6 | 0/0 |  |
-| `A27_op_offload_ub2048_core4_borrow_only_c80` | None/None | 0 (0/0/0) | 5340 / 12662 | 59% / 1923 | 174.5 | 12.47 | 3289 | 78.4/117.3 | 0/0 |  |
-| `A28_op_offload_ub2048_core4_q4kv_no_host_prefetch` | None/None | 0 (0/0/0) | n/a | 30% / 1923 | 195.5 | 12.26 | 2917 | 78.9/104.4 | 0/0 |  |
-| `A29_op_offload_ub2048_core4_borrow_only_c72` | None/None | 0 (0/0/0) | 5340 / 12662 | 66% / 1923 | 172.4 | 12.91 | 3332 | 74.0/128.4 | 0/0 |  |
-| `A30_op_offload_ub2048_core4_q8kv_borrow_only_c72` | None/None | 0 (0/0/0) | 5524 / 12662 | 68% / 1923 | 178.0 | 13.58 | 3218 | 71.6/125.1 | 0/0 |  |
+| `A38_nospec_dynk_p65_k2_core6_q8kv_borrow_c72` | None/None | 0 (0/0/0) | 6066 / 11520 | 51% / 1936 | 229.3 | 16.16 | 2517 | 58.7/111.4 | 0/0 |  |
+| `A39_vram2x_dyn12_3584_q8kv_p65_k2_c72` | None/None | 0 (0/0/0) | 6372 / 14802 | 56% / 1936 | 214.5 | 15.19 | 2686 | 63.9/101.9 | 0/0 |  |
+| `A40_vram2x_dyn12_3840_q4kv_p65_k2_c72` | None/None | 0 (0/0/0) | n/a | 57% / 1923 | 215.1 | 14.57 | 2680 | 65.0/97.4 | 0/0 |  |
+| `A41_vram2x_dyn12_3584_q8kv_p72_k3_c72` | None/None | 0 (0/0/0) | n/a | 59% / 1923 | 215.3 | 14.98 | 2680 | 64.4/108.0 | 0/0 |  |
+| `A42_vram2x_dyn12_3584_q8kv_lossless_c72` | None/None | 0 (0/0/0) | n/a | 55% / 1923 | 216.5 | 13.05 | 2662 | 70.8/137.0 | 0/0 |  |
 
 ### A/B Per-Token Latencies & Log Details
-- **`A21_op_offload_ub2048_core4_q4kv`** (#33256 --op-offload + -ub 2048 + Q4_0 KV + static 4 core GPU layers + ngram-mod (no MoE cache)): load=14.83s | ITLs=[103.0, 77.5, 80.5, 76.4, 80.0, 75.9, 74.3, 75.7, 77.2, 85.3, 74.7, 80.1, 77.7, 84.8, 77.9]
-- **`A23_op_offload_ub2048_core4_borrow384_c80`** (A21 + #33473 borrow idle -ub 2048 prefill scratch (~750+ MiB) + 384 MiB cache c80 + idle H2D DMA/SMs): load=27.32s | ITLs=[]
-- **`A24_op_offload_ub2048_core4_q8kv`** (A21 + Q8_0 KV (uses ~140 MiB free VRAM + idle GDDR5 BW to cut Q4_0 KV dequant decode overhead)): load=14.33s | ITLs=[105.5, 80.4, 75.0, 72.0, 80.9, 74.4, 72.8, 76.4, 74.6, 76.0, 74.3, 74.6, 75.5, 75.6, 81.0]
-- **`A25_op_offload_ub2048_core4_q8kv_borrow256_c80`** (A21 + Q8_0 KV + #33473 borrowed -ub 2048 scratch + 256 MiB cache c80 (fits inside ~540 MiB free VRAM)): load=23.9s | ITLs=[]
-- **`A26_op_offload_ub2048_core5_q4kv`** (A21 + 5th static core GPU layer blk.10 (cuts 3 CPU virtual layers/tok + 1.64 GiB prefill PCIe; needs >=5.6 GiB free)): load=13.48s | ITLs=[93.6, 76.5, 75.0, 73.0, 75.5, 79.7, 70.6, 71.2, 70.3, 71.1, 79.7, 77.0, 76.1, 77.6, 75.4]
-- **`A27_op_offload_ub2048_core4_borrow_only_c80`** (Part 2: A21 + --moe-cache-mib -1 (0 MiB extra VRAM, loop-priority borrow of ~950 MiB prefill scratch) + c80 + Copy Engine prefetch): load=14.36s | ITLs=[117.3, 82.4, 74.3, 71.3, 82.0, 82.7, 78.4, 75.8, 78.5, 80.2, 72.0, 74.0, 80.6, 76.0, 77.4]
-- **`A28_op_offload_ub2048_core4_q4kv_no_host_prefetch`** (A21 control with GGML_SCHED_HOST_PREFETCH=0 (isolates Part 2 Copy Engine async H2D prefill speedup vs A21)): load=14.6s | ITLs=[104.4, 82.6, 78.9, 78.2, 79.7, 78.6, 80.6, 75.5, 80.8, 76.1, 72.2, 72.3, 89.2, 99.5, 74.5]
-- **`A29_op_offload_ub2048_core4_borrow_only_c72`** (Full GP104: multi-group tiered borrow (-1, all 48 virtual layers) + c72 DDR4/PCIe equilibrium + H2D/D2H dual Copy Engines): load=14.62s | ITLs=[128.4, 79.8, 70.5, 66.6, 80.1, 74.0, 71.1, 73.1, 75.7, 74.0, 71.0, 70.2, 74.0, 77.3, 75.8]
-- **`A30_op_offload_ub2048_core4_q8kv_borrow_only_c72`** (Full GP104 + Q8_0 KV: multi-group tiered borrow (-1) + c72 + dual Copy Engines (needs >=5.8 GiB free VRAM)): load=14.75s | ITLs=[125.1, 74.7, 68.7, 66.0, 73.5, 72.0, 66.2, 67.6, 71.9, 72.1, 67.8, 68.5, 71.6, 66.1, 72.5]
+- **`A38_nospec_dynk_p65_k2_core6_q8kv_borrow_c72`** (No-spec 2x-target: Cache-Aware Dynamic-k (top_p=0.65, min_k=2, free hits kept) + core6 + Q8_0 KV + borrow c72): load=15.6s | ITLs=[111.4, 70.3, 61.1, 51.3, 69.4, 59.5, 58.7, 57.7, 60.5, 51.7, 53.2, 51.6, 58.7, 55.3, 57.6]
+- **`A39_vram2x_dyn12_3584_q8kv_p65_k2_c72`** (2x VRAM efficiency: Dynamic Core-12 (core0 + 3584 MiB persistent + ~850 MiB T<=2 borrow + n_zero=0) + Q8_0 KV + dynk p65 k2 c72): load=16.69s | ITLs=[101.9, 61.9, 58.6, 69.6, 59.5, 66.0, 65.4, 63.8, 60.0, 64.2, 65.6, 63.0, 53.6, 63.9, 70.8]
+- **`A40_vram2x_dyn12_3840_q4kv_p65_k2_c72`** (2x VRAM efficiency max-slots: Dynamic Core-12 (3840 MiB persistent + ~850 MiB T<=2 borrow + n_zero=0) + Q4_0 KV + dynk p65 k2 c72): load=15.95s | ITLs=[97.4, 64.8, 69.1, 59.9, 61.4, 62.1, 76.9, 63.3, 66.4, 72.2, 72.0, 60.8, 63.0, 75.5, 65.0]
+- **`A41_vram2x_dyn12_3584_q8kv_p72_k3_c72`** (2x VRAM efficiency high-fidelity: Dynamic Core-12 (3584 MiB + ~850 MiB borrow + n_zero=0) + Q8_0 KV + dynk p72 k3 c72): load=15.48s | ITLs=[108.0, 69.2, 58.1, 73.3, 64.4, 60.3, 67.4, 65.5, 61.1, 66.8, 60.1, 62.0, 57.3, 57.6, 70.4]
+- **`A42_vram2x_dyn12_3584_q8kv_lossless_c72`** (2x VRAM efficiency 100% lossless (exact k=8): Dynamic Core-12 (3584 MiB + ~850 MiB borrow + n_zero=0) + Q8_0 KV + c72): load=15.54s | ITLs=[137.0, 95.1, 77.4, 81.3, 77.9, 70.8, 73.3, 61.2, 69.9, 69.5, 68.9, 72.5, 61.3, 64.3, 68.7]
