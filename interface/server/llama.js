@@ -669,6 +669,7 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
 function buildChildEnv(baseEnv, binDir, {
   isTwil = false,
   twilMmvq,
+  twilBatchDecode,
   isInkling = false,
   disableCudaGraphs = false,
   allowPascalGraphs = false,
@@ -691,7 +692,7 @@ function buildChildEnv(baseEnv, binDir, {
   cudaDirs = null,
 } = {}) {
   const childEnv = { ...(baseEnv || {}) };
-  if (isTwil) twil.configureEnv(childEnv, twilMmvq);
+  if (isTwil) twil.configureEnv(childEnv, twilMmvq, { batchDecode: twilBatchDecode });
   const sep = platform === 'win32' ? ';' : ':';
 
   if (isInkling) {
@@ -967,15 +968,49 @@ function updateRuntimeFromLogLine(runtime, line) {
   const twilShortlist = s.match(/TwIL: SVD-INT8 Q6_K LM-head shortlist active \(sm_61,.*shortlist=(\d+)\)/);
   if (twilShortlist) {
     runtime.twilShortlistK = Number(twilShortlist[1]);
+    const bmaxMatch = s.match(/B_max=(\d+)/);
+    if (bmaxMatch) runtime.twilShortlistMaxB = Number(bmaxMatch[1]);
+    const unionMatch = s.match(/union_cap=(\d+)/);
+    if (unionMatch) runtime.twilShortlistUnionCap = Number(unionMatch[1]);
     return;
   }
 
-  const twilPrefill = s.match(/TwIL: DP4A prefill active \(sm_61, (\w+), fused_glu=([01])(?:, regs=(\d+), local=(\d+)B, smem=(\d+)B)?\)/);
+  const twilSharedFattn = s.match(/TwIL: Double-DP4A shared-KV FlashAttention active \(sm_61, kv=(\w+), W_cap=(\d+), ncols1=(\d+), ncols2=(\d+), kv_rows=([01]), regs=(\d+), local=(\d+)B, smem=(\d+)B\)/);
+  if (twilSharedFattn) {
+    runtime.twilSharedKvFattn = true;
+    runtime.twilSharedKvType = twilSharedFattn[1];
+    runtime.twilSharedKvWCap = Math.max(runtime.twilSharedKvWCap || 0, Number(twilSharedFattn[2]));
+    runtime.twilSharedKvRegs = Number(twilSharedFattn[6]);
+    runtime.twilSharedKvLocalBytes = Number(twilSharedFattn[7]);
+    runtime.twilSharedKvSmemBytes = Number(twilSharedFattn[8]);
+    return;
+  }
+
+  if (s.includes('TwIL: SoA32 in-place repack active')) {
+    runtime.twilSoa32 = true;
+    return;
+  }
+
+  const twilBatched = s.match(/TwIL: DP4A batched decode active \(sm_61, (\w+), J=(\d+), fused_glu=([01]), soa32=([01]), split_k=(\d+), regs=(\d+), local=(\d+)B, smem=(\d+)B\)/);
+  if (twilBatched) {
+    runtime.twilBatchDecodeActive = true;
+    runtime.twilBatchJ = Math.max(runtime.twilBatchJ || 0, Number(twilBatched[2]));
+    if (twilBatched[3] === '1') runtime.twilBatchFusedGlu = true;
+    if (twilBatched[4] === '1') runtime.twilSoa32 = true;
+    runtime.twilBatchSplitK = Math.max(runtime.twilBatchSplitK || 1, Number(twilBatched[5]));
+    runtime.twilBatchRegs = Number(twilBatched[6]);
+    runtime.twilBatchLocalBytes = Number(twilBatched[7]);
+    runtime.twilBatchSmemBytes = Number(twilBatched[8]);
+    return;
+  }
+
+  const twilPrefill = s.match(/TwIL: DP4A prefill active \(sm_61, (\w+), fused_glu=([01])(?:, regs=(\d+), local=(\d+)B, smem=(\d+)B(?:, soa32=([01]))?)?\)/);
   if (twilPrefill) {
     runtime.twilPrefillActive = true;
     if (twilPrefill[2] === '1') runtime.twilPrefillFusedGlu = true;
     if (twilPrefill[3]) runtime.twilPrefillRegs = Number(twilPrefill[3]);
     if (twilPrefill[4]) runtime.twilPrefillLocalBytes = Number(twilPrefill[4]);
+    if (twilPrefill[6] === '1') runtime.twilSoa32 = true;
     return;
   }
 
@@ -1514,6 +1549,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
     const childEnv = buildChildEnv(process.env, binDir, {
       isTwil,
       twilMmvq: settings.twil_mmvq,
+      twilBatchDecode: settings.twil_batch_decode,
       isInkling: inklingInfo.isInkling,
       disableCudaGraphs,
       allowPascalGraphs,

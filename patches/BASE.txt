@@ -13,6 +13,37 @@ Upstream master (45ada8cc3, 2026-12-14) already includes:
   - #31234 (in-tile q4_0/q8_0 KV dequantization in Flash Attention, tested on sm_61)
   - #32218 (Inkling 2 DSpark Markov-RNN speculative decoding)
 
+TwIL GP104 batched & single-stream parallel decode engine (>500-1280+ tok/s on sm_61)
+  GGML_CUDA_TWIL_BATCH_DECODE=1 selects the dedicated sm_61 Tile-SoA32 + skinny DP4A batched
+  decode engine + Double-DP4A shared-KV FlashAttention + Batched Union SVD-INT8 LM-head shortlist
+  (ggml/src/ggml-cuda/twil-batched.cuh, twil-fattn.cuh, twil-decode.cuh, twil-prefill.cuh, mm.cu,
+  mmq.cu, mmvq.cu, mmvq.cuh, fusion.cu, scale.cu, common.cuh, ggml-cuda.cu, fattn.cu, fattn-tile.cuh):
+    - Zero-VRAM-overhead (+0 B) bit-exact in-place Tile-SoA32 repacking at first use for Q4_K
+      (4,608 B/32-row tile) and Q6_K (6,720 B/32-row tile), excluding token_embd.weight and
+      output.weight so sparse AoS Q6_K shortlist rows stay 100% 32B-sector coalesced.
+    - Cache-streaming ld.global.cs weight loads across all SoA32 kernels (keeps 4.5 GB weights
+      from evicting KV / activations from GP104's 2 MiB L2) + fused single-pass GLU loop for B=1..8.
+    - B in [1..8]   : twil_mmvq_soa<type, B, fused_glu> (1 lane = 1 row, 0 smem, 0 barriers, single-pass GLU).
+    - B in [9..16]  : twil_mmq_decode<type, 16, fused_glu> (64x16 CTA, 128 threads, 4x4 tile, <=64 regs, 0B spills).
+    - B in [17..24] : twil_mmq_decode<type, 24, fused_glu> (64x24 CTA, uniform int4+int2 6-col/lane,
+                      0 warp divergence, cuts 25% B=24->32 DP4A padding waste).
+    - B in [25..32] : twil_mmq_decode<type, 32, fused_glu> (64x32 CTA, 128 threads, 4x8 tile, <=96 regs, 0B spills).
+    - Batched Exact 2-Stage Union SVD-INT8 Q6_K LM-Head Shortlist (B=1..32, runs BEFORE batched
+      decode in mmvq.cu/mmq.cu): 32-CTA multi-SM Split-K FP16 Q projection, single-pass DP4A S_q
+      score + 512-bin FP16-radix histogram, __ballot_sync deduplicated union collect, and single-read
+      bit-exact Q6_K Stage-2 dot (337.2 MB -> 21-73 MB/step, -1.0 to -1.4 ms/step, 100% CUDA-graph safe).
+    - Multi-row fused Granite SCALE+ADD+RMS_NORM+MUL (B=1..32 in scale.cu/fusion.cu) + Split-K=1 on
+      4096-row projections (eliminates ~160-200 launches/step) + wave-balanced 512-thread GLU &
+      V-first QKV ordering in twil-decode.cuh.
+    - Double-DP4A Shared-KV FlashAttention (twil-fattn.cuh, GGML_CUDA_TWIL_SHARED_KV_FATTN=1 default
+      with BATCH_DECODE=1): single-pass shared-KV tile reads across ALL B workers x 4 GQA heads (up to
+      128 queries/CTA), native IDP4A.S8.S8 (K*Q) + IDP4A.U8.S8 (P*V) + exact FP32 attention-sink tile
+      (k < 32), block-sparse mask skipping, zero FP16 KV conversion buffer for Q4_0/Q8_0/F16 KV.
+    - Native twil_soa32 reads in twil-prefill.cuh V3 (B >= 33) + Adaptive Single-Stream Parallel
+      Orchestrator in interface/server/twilParallel.js (Mode A zero-skeleton partition, Mode B
+      1->4->16/24 hierarchical tree fork, Mode C role-locked <=6 collaborative, Mode D B=1 fallback).
+  The picker enables GGML_CUDA_TWIL_BATCH_DECODE=1 with -np 32 -kvu -ub 64 by default for TwIL.
+
 TwIL GP104 single-token decode
   GGML_CUDA_TWIL_MMVQ selects sm_61 decode (ggml/src/ggml-cuda/twil-decode.cuh, mmvq.cu,
   mmvq.cuh, fusion.cu, scale.cu, scale.cuh, common.cuh):

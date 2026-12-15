@@ -10,6 +10,8 @@ const settingsStore = require('./settings');
 const chats = require('./chats');
 const models = require('./models');
 const llama = require('./llama');
+const twil = require('./twil');
+const twilParallel = require('./twilParallel');
 const presence = require('./presence');
 const { applyThinkingParams, budgetFor } = require('./reasoning');
 const compaction = require('./compaction');
@@ -738,6 +740,29 @@ async function proxyChatCompletions(req, res, settings) {
   }
 
   const port = llama.state.port || settings.llama_port;
+
+  // Phase 2 Adaptive Single-Stream Parallel Orchestrator for TwIL on GP104 (-np 32 -kvu).
+  // Automatically runs Mode A (zero-skeleton partition), Mode B (1->4->16/24 tree fork), or
+  // Mode C (role-locked collaborative <=6 workers), falling through cleanly to Mode D (B=1).
+  const activeModel = llama.state.modelPath || settings.selected_model;
+  const twilBatchEnabled = settings.twil_batch_decode !== false;
+  const twilParallelEnabled = settings.twil_parallel_single_stream !== false && payload.twil_parallel !== false && payload.twil_parallel !== 'off';
+  if (twil.matches(activeModel) && twilBatchEnabled && twilParallelEnabled) {
+    const rawSlots = settings.twil_batch_slots != null ? Number(settings.twil_batch_slots) : 32;
+    const maxSlots = Number.isInteger(rawSlots) && rawSlots > 1 ? Math.min(32, rawSlots) : 32;
+    const parallelRes = await twilParallel.runParallelChat({
+      port,
+      payload,
+      req,
+      res,
+      compactionEvent,
+      maxSlots,
+      enabled: true,
+    });
+    if (parallelRes && parallelRes.handled) return;
+  }
+
+  delete payload.twil_parallel;
   const upstreamBody = JSON.stringify(payload);
 
   const upstreamReq = http.request(

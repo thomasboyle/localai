@@ -96,7 +96,7 @@ async function tune(port, baseline) {
   async function trial(mode) {
     console.log(`Testing TwIL MMVQ mode ${mode}`);
     try {
-      const launch = await llama.selectModel({ ...settings, llama_port: port, twil_mmvq: mode },
+      const launch = await llama.selectModel({ ...settings, llama_port: port, twil_mmvq: mode, twil_batch_decode: false },
         model, null, { requireIdle: true });
       assert.ok(launch.started, 'TwIL did not start');
       const { median, samples, gpu } = await measure(port);

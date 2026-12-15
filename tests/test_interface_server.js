@@ -11,6 +11,7 @@ const datetime = require('../interface/server/datetime');
 const llama = require('../interface/server/llama');
 const ggufMeta = require('../interface/server/ggufMeta');
 const { DEFAULTS } = require('../interface/server/settings');
+const twilParallel = require('../interface/server/twilParallel');
 const { AgentBridge } = require('../interface/server/agentBridge');
 const presence = require('../interface/server/presence');
 const Markdown = require('../interface/public/markdown');
@@ -220,11 +221,16 @@ describe('llama launch environment & args', () => {
           '-ot', '.*=CPU', '-ctk', 'f16', '--cache-type-v=f16'] };
       const args = llama.buildArgs(settings, entry.path, null);
       for (const [flag, value] of Object.entries({
-        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '1', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
+        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '32', '-ub': '64', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
       })) {
         assert.ok(args.includes(flag));
         assert.equal(args[args.indexOf(flag) + 1], value);
       }
+      assert.ok(args.includes('-kvu'));
+      const singleArgs = llama.buildArgs({ ...settings, twil_batch_decode: false }, entry.path, null);
+      assert.equal(singleArgs[singleArgs.indexOf('-np') + 1], '1');
+      assert.equal(singleArgs[singleArgs.indexOf('-ub') + 1], '512');
+      assert.equal(singleArgs.includes('-kvu'), false);
       assert.doesNotMatch(args.join(' '), /spec-|draft|mtp-|=none|=CPU/);
       assert.equal(await llama.adoptIfMatching(settings, model), null);
       const other = llama.buildArgs(DEFAULTS, model.replace('-balanced', ''), null);
@@ -236,15 +242,18 @@ describe('llama launch environment & args', () => {
 
   it('isolates TwIL graph replay and refuses unverified, partial or spilling offload', () => {
     const base = { GGML_CUDA_DISABLE_GRAPHS: '1', GGML_CUDA_ALLOW_PASCAL_FUSION: '1',
-      GGML_CUDA_TWIL_PREFILL: '0', GGML_CUDA_TWIL_SHORTLIST: '128', GGML_CUDA_TWIL_PCIE_PCT: '9',
+      GGML_CUDA_TWIL_PREFILL: '0', GGML_CUDA_TWIL_BATCH_DECODE: '0', GGML_CUDA_TWIL_SHORTLIST: '128', GGML_CUDA_TWIL_PCIE_PCT: '9',
       LLAMA_ARG_SPEC_TYPE: 'draft-mtp', LLAMA_OUTPUT_SHORTLIST_K: '512' };
     const env = llama.buildChildEnv(base, 'bin', { isTwil: true, cudaDirs: [] });
     assert.equal(env.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
     assert.equal(env.GGML_CUDA_TWIL_MMVQ, '9');
     assert.equal(env.GGML_CUDA_TWIL_PREFILL, '1');
+    assert.equal(env.GGML_CUDA_TWIL_BATCH_DECODE, '1');
+    const singleEnv = llama.buildChildEnv(base, 'bin', { isTwil: true, twilBatchDecode: false, cudaDirs: [] });
+    assert.equal(singleEnv.GGML_CUDA_TWIL_BATCH_DECODE, undefined);
     assert.equal(llama.buildChildEnv(base, 'bin', { cudaDirs: [] }).GGML_CUDA_TWIL_MMVQ, undefined);
     for (const key of Object.keys(base)) {
-      if (key !== 'GGML_CUDA_TWIL_PREFILL') assert.equal(env[key], undefined);
+      if (key !== 'GGML_CUDA_TWIL_PREFILL' && key !== 'GGML_CUDA_TWIL_BATCH_DECODE') assert.equal(env[key], undefined);
     }
     const twil = require('../interface/server/twil');
     const rt = llama.createRuntimeState({ freeMib: 7500 });
@@ -298,6 +307,21 @@ describe('llama launch environment & args', () => {
     assert.equal(rt10.twilFusedQkv, true);
     assert.equal(rt10.twilShortlistK, 4096);
     assert.equal(rt10.twilPciePct, 4);
+
+    const rtBatch = llama.createRuntimeState();
+    llama.updateRuntimeFromLogLine(rtBatch, 'TwIL: SoA32 in-place repack active (sm_61, zero-VRAM-overhead, 64B-aligned Q4_K/Q6_K)');
+    llama.updateRuntimeFromLogLine(rtBatch, 'TwIL: DP4A batched decode active (sm_61, q4_K, J=32, fused_glu=1, soa32=1, split_k=2, regs=92, local=0B, smem=10752B)');
+    llama.updateRuntimeFromLogLine(rtBatch, 'TwIL: DP4A prefill active (sm_61, q6_K, fused_glu=0, regs=120, local=0B, smem=29696B, soa32=1)');
+    assert.equal(rtBatch.twilBatchDecodeActive, true);
+    assert.equal(rtBatch.twilBatchJ, 32);
+    assert.equal(rtBatch.twilBatchFusedGlu, true);
+    assert.equal(rtBatch.twilSoa32, true);
+    assert.equal(rtBatch.twilBatchSplitK, 2);
+    assert.equal(rtBatch.twilBatchRegs, 92);
+    assert.equal(rtBatch.twilBatchLocalBytes, 0);
+    assert.equal(rtBatch.twilBatchSmemBytes, 10752);
+    assert.equal(rtBatch.twilPrefillActive, true);
+    assert.equal(rtBatch.twilPrefillRegs, 120);
   });
 
   it('handles CUDA graph/fusion env vars for Pascal vs Volta+ and preserves Windows Path', () => {
@@ -991,6 +1015,242 @@ describe('settings cache freshness', () => {
     } finally {
       delete process.env.DATA_DIR;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orchestrator', () => {
+  it('parses Phase 1 batched shortlist, J=24, and Phase 2 Double-DP4A shared-KV FlashAttention markers', () => {
+    const rt = {};
+    llama.updateRuntimeFromLogLine(rt,
+      'TwIL: SVD-INT8 Q6_K LM-head shortlist active (sm_61, V=100352, K=4096, D=128, B_max=32, union_cap=32768, shortlist=4096)');
+    llama.updateRuntimeFromLogLine(rt,
+      'TwIL: DP4A batched decode active (sm_61, q4_K, J=24, fused_glu=1, soa32=1, split_k=1, regs=80, local=0B, smem=10752B)');
+    llama.updateRuntimeFromLogLine(rt,
+      'TwIL: Double-DP4A shared-KV FlashAttention active (sm_61, kv=q8_0, W_cap=24, ncols1=20, ncols2=4, kv_rows=1, regs=96, local=0B, smem=39424B)');
+    assert.equal(rt.twilShortlistK, 4096);
+    assert.equal(rt.twilShortlistMaxB, 32);
+    assert.equal(rt.twilShortlistUnionCap, 32768);
+    assert.equal(rt.twilBatchJ, 24);
+    assert.equal(rt.twilSharedKvFattn, true);
+    assert.equal(rt.twilSharedKvType, 'q8_0');
+    assert.equal(rt.twilSharedKvWCap, 24);
+    assert.equal(rt.twilSharedKvRegs, 96);
+    assert.equal(rt.twilSharedKvLocalBytes, 0);
+    assert.equal(rt.twilSharedKvSmemBytes, 39424);
+
+    // Strips inherited GGML_CUDA_TWIL_SHARED_KV_FATTN=0 so TwIL defaults cleanly.
+    const env = llama.buildChildEnv({ GGML_CUDA_TWIL_SHARED_KV_FATTN: '0' }, 'bin', { isTwil: true, cudaDirs: [] });
+    assert.equal(env.GGML_CUDA_TWIL_SHARED_KV_FATTN, undefined);
+  });
+
+  it('classifies prompts into Mode A, B, C, and safe Mode D fallbacks', () => {
+    const pA = twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'List the squares of the integers from 1 through 100, one per line.' }],
+      max_tokens: 1024,
+    }, { maxSlots: 32 });
+    assert.equal(pA.mode, 'A');
+    assert.equal(pA.branches, 32);
+    assert.equal(pA.shards[0].start, 1);
+    assert.equal(pA.shards.at(-1).end, 100);
+
+    const pB24 = twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Write a detailed explanation of how rainbows form.' }],
+      max_tokens: 2048,
+    }, { maxSlots: 32 });
+    assert.equal(pB24.mode, 'B');
+    assert.equal(pB24.twoLevel, true);
+    assert.equal(pB24.branches, 24);
+
+    const pC = twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Prove why merge sort has O(n log n) worst-case complexity and verify edge cases.' }],
+      max_tokens: 1024,
+    }, { maxSlots: 32 });
+    assert.equal(pC.mode, 'C');
+    assert.ok(pC.branches >= 2 && pC.branches <= 6);
+
+    // Safe Mode D bypasses: tool calls, atomic single-sentence prompts, low max_tokens, opt-out.
+    assert.equal(twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Write a detailed explanation of how rainbows form.' }],
+      tools: [{ type: 'function', function: { name: 'read_file' } }],
+      max_tokens: 2048,
+    }, { maxSlots: 32 }).mode, 'D');
+    assert.equal(twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Explain rainbows in one sentence.' }],
+      max_tokens: 512,
+    }, { maxSlots: 32 }).mode, 'D');
+    assert.equal(twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Write a detailed explanation of how rainbows form.' }],
+      max_tokens: 100,
+    }, { maxSlots: 32 }).mode, 'D');
+    assert.equal(twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Write a detailed explanation of how rainbows form.' }],
+      max_tokens: 2048,
+      twil_parallel: false,
+    }, { maxSlots: 32 }).mode, 'D');
+  });
+
+  it('executes Mode A concurrently and streams shards in strict logical order even when later shards finish first', async () => {
+    let active = 0;
+    let peakActive = 0;
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        active++;
+        peakActive = Math.max(peakActive, active);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const last = body.messages.at(-1).content;
+        const m = /integers (\d+) through (\d+)/.exec(last);
+        const lo = Number(m[1]);
+        const hi = Number(m[2]);
+        // Deliberately delay earlier shards more than later shards to prove strict logical ordering!
+        const delayMs = Math.max(5, 45 - lo * 2);
+        setTimeout(() => {
+          active--;
+          const lines = [];
+          for (let n = lo; n <= hi; n++) lines.push(`${n}^2 = ${n * n}`);
+          const text = lines.join('\n');
+          if (body.stream) {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            const mid = Math.ceil(text.length / 2);
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(0, mid) } }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(mid) } }], timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 20 } })}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ choices: [{ message: { content: text } }], timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 20 } }));
+          }
+        }, delayMs);
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const { port } = srv.address();
+
+    try {
+      const sseChunks = [];
+      let ended = false;
+      const fakeRes = {
+        headersSent: false,
+        writableEnded: false,
+        writeHead() { this.headersSent = true; },
+        write(c) { sseChunks.push(String(c)); },
+        end() { ended = true; this.writableEnded = true; },
+      };
+
+      const result = await twilParallel.runParallelChat({
+        port,
+        payload: {
+          messages: [{ role: 'user', content: 'List the squares of the integers from 1 through 16, one per line.' }],
+          max_tokens: 512,
+          stream: true,
+        },
+        req: null,
+        res: fakeRes,
+        maxSlots: 8,
+        enabled: true,
+      });
+
+      assert.equal(result.handled, true);
+      assert.equal(ended, true);
+      assert.equal(result.plan.mode, 'A');
+      assert.ok(peakActive >= 4, `Expected concurrent fan-out >= 4, got ${peakActive}`);
+      assert.ok(result.twilMeta.effective_tps > 0);
+
+      // Reconstruct streamed content and verify strict 1..16 order!
+      const reconstructed = sseChunks
+        .filter((c) => c.startsWith('data: {'))
+        .map((c) => JSON.parse(c.slice(6)).choices?.[0]?.delta?.content || '')
+        .join('');
+      const expected = Array.from({ length: 16 }, (_, i) => `${i + 1}^2 = ${(i + 1) ** 2}`).join('\n');
+      assert.equal(reconstructed, expected);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('executes Mode B hierarchical tree fork and falls back cleanly when outline parsing yields <2 headings', async () => {
+    let failOutline = false;
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const last = body.messages.at(-1).content;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (last.includes('major sections')) {
+          const content = failOutline ? 'No headings here.' : '1. Refraction\n2. Dispersion\n3. Reflection\n4. Geometry';
+          res.end(JSON.stringify({ choices: [{ message: { content } }], timings: { predicted_n: 16, prompt_n: 20 } }));
+          return;
+        }
+        if (last.includes('sub-headings')) {
+          res.end(JSON.stringify({ choices: [{ message: { content: '1. Entry\n2. Exit' } }], timings: { predicted_n: 8, prompt_n: 30 } }));
+          return;
+        }
+        const m = /section (\d+) \("([^"]+)"\)/.exec(last);
+        const bodyText = m ? `Content for section ${m[1]} (${m[2]}).` : 'Fallback.';
+        res.end(JSON.stringify({ choices: [{ message: { content: bodyText } }], timings: { predicted_n: 12, prompt_n: 40 } }));
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const { port } = srv.address();
+
+    try {
+      // 1) Normal Mode B 2-level tree fork (stream: false JSON)
+      let jsonBody = '';
+      const resOk = {
+        headersSent: false,
+        writableEnded: false,
+        writeHead() { this.headersSent = true; },
+        write(c) { jsonBody += String(c); },
+        end(c) { if (c) jsonBody += String(c); this.writableEnded = true; },
+      };
+      const out = await twilParallel.runParallelChat({
+        port,
+        payload: {
+          messages: [{ role: 'user', content: 'Write a detailed explanation of how rainbows form.' }],
+          max_tokens: 1024,
+          stream: false,
+        },
+        req: null,
+        res: resOk,
+        maxSlots: 16,
+        enabled: true,
+      });
+      assert.equal(out.handled, true);
+      assert.equal(out.plan.mode, 'B');
+      assert.equal(out.twilMeta.branches, 8);
+      const parsed = JSON.parse(jsonBody);
+      assert.match(parsed.choices[0].message.content, /## 1\. Refraction — Entry/);
+      assert.match(parsed.choices[0].message.content, /## 8\. Geometry — Exit/);
+      assert.ok(parsed.timings.predicted_per_second > 0);
+
+      // 2) Graceful fallback when Level-1 produces no parseable headings (must NOT write headers!)
+      failOutline = true;
+      const resFb = {
+        headersSent: false,
+        writableEnded: false,
+        writeHead() { this.headersSent = true; },
+        write() {},
+        end() { this.writableEnded = true; },
+      };
+      const fb = await twilParallel.runParallelChat({
+        port,
+        payload: {
+          messages: [{ role: 'user', content: 'Write a detailed explanation of how rainbows form.' }],
+          max_tokens: 1024,
+          stream: true,
+        },
+        req: null,
+        res: resFb,
+        maxSlots: 16,
+        enabled: true,
+      });
+      assert.equal(fb.handled, false);
+      assert.equal(resFb.headersSent, false);
+    } finally {
+      await new Promise((r) => srv.close(r));
     }
   });
 });

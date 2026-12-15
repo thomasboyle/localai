@@ -22,16 +22,45 @@ powershell -File D:\C++\LocalAI\interface\scripts\uninstall-autostart.ps1
 ## TwIL on GP104
 
 Selecting `TwIL-8B-Q4_K_M-balanced.gguf` uses the configured CUDA llama-server
-with the TwIL single-slot profile. Use the repository-patched build with CUDA
-graphs compiled in for SM 6.1. **Rebuild the CUDA server** from a clean checkout
+with the TwIL GP104 profile (`-np 32 -kvu -ub 64` + `GGML_CUDA_TWIL_BATCH_DECODE=1`
+for the `mmq_dec<32>` batched DP4A decode engine). Use the repository-patched build
+with CUDA graphs compiled in for SM 6.1. **Rebuild the CUDA server** from a clean checkout
 at the revision in [BASE.txt](../patches/BASE.txt) with the updated patch.
-An older binary ignores `GGML_CUDA_TWIL_MMVQ` and runs the stock kernel.
-Look for `TwIL: paired MMVQ active` in `interface/data/server.log` after
-the first decode; the launcher profile alone does not confirm kernel use.
+An older binary ignores `GGML_CUDA_TWIL_BATCH_DECODE` / `GGML_CUDA_TWIL_MMVQ` and runs
+the stock kernel. Look for `TwIL: SoA32 in-place repack active` and
+`TwIL: DP4A batched decode active (sm_61, ..., J=32, ..., soa32=1, ...)` in
+`interface/data/server.log` after the first batched decode (or `TwIL: paired MMVQ active`
+when `twil_batch_decode: false` single-stream mode is selected).
 For an existing CUDA build directory after updating the source:
 
 ```sh
 cmake --build llama.cpp/build-cuda-inkling2 --config Release --target llama-server
+```
+
+With `GGML_CUDA_TWIL_BATCH_DECODE=1` (default), TwIL repacks `Q4_K`/`Q6_K` layer weights
+in-place into zero-overhead (`+0 B`) 64B-aligned Tile-SoA32 layout (leaving `output.weight`
+in AoS `Q6_K` for the batched union SVD-INT8 LM-head shortlist, cutting `337 MB -> 21-73 MB/step`)
+and dispatches `twil_mmvq_soa<B>` (`B=1..8`, single-pass GLU), `twil_mmq_decode<16>` (`B=9..16`),
+`twil_mmq_decode<24>` (`B=17..24`, eliminating 25% `B=24->32` DP4A padding waste),
+`twil_mmq_decode<32>` (`B=25..32`, `ld.global.cs` weight streaming, batched Granite norm fusion),
+and SoA32 `twil-prefill.cuh` V3 (`B >= 33`), paired with the `twil_shared_kv_fattn_sm61`
+Double-DP4A shared-KV FlashAttention kernel (`IDP4A.S8.S8` K·Q + `IDP4A.U8.S8` P·V + exact FP32
+sink tile `k < 32`) for lossless `Q8_0`, `F16`, and `Q4_0` unified KV caches (`-np 32 -kvu -ub 64`).
+
+For single-stream chat requests (`twil_parallel_single_stream: true` default in settings),
+`interface/server/twilParallel.js` automatically runs an Adaptive Single-Stream Parallel
+Orchestrator over `-np 32 -kvu` — **Mode A** (zero-skeleton deterministic range/list partitioning),
+**Mode B** (`1->4->16/24` hierarchical tree fork with ordered progressive SSE streaming),
+**Mode C** (role-locked collaborative reasoning capped at `<= 6` workers), or transparent
+**Mode D** (`B=1` fallback for short/atomic/tool prompts) — targeting `>500 tok/s` single-stream
+decode on GP104 with 100% dense `Q4_K_M` weights, lossless `Q8_0` KV, and zero speculative decoding.
+
+To benchmark single-stream parallel decode or batched `B = 1..32` decode on a running TwIL server:
+
+```sh
+node scripts/benchmark_twil_single_stream.js 8081
+node scripts/benchmark_twil_batched.js bench 8081
+node scripts/benchmark_twil_batched.js matrix --port=8081
 ```
 
 The paired-row kernel targets dense, single-token Q4_K, Q5_K and Q6_K

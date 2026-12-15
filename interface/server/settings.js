@@ -23,6 +23,7 @@ const DEFAULTS = {
   ui_port: 3847,
   flash_attn: true,
   parallel_slots: 1,
+  twil_parallel_single_stream: true,
   reasoning: 'on',
   extra_args: ['-fa', 'on', '-np', '1', '--no-ui', '--jinja'],
   selected_model: null,
