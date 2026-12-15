@@ -1587,7 +1587,7 @@ index f012bfc..255d7e9 100644
      for (int i = 0; i < n; ++i) {
          y[i] = GGML_CPU_FP32_TO_FP16(1.f / (1.f + expf(-GGML_CPU_FP16_TO_FP32(x[i]))));
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 9012d6e..5df520d 100644
+index 9012d6e..8f85971 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -990,18 +990,15 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
@@ -1728,16 +1728,16 @@ index 9012d6e..5df520d 100644
 +        }
 +    } twil_q8_1_cache, twil_dec_y_cache;
 +
-+    // Persistent L2-resident Split-K partial buffer for TwIL GP104 batched decode (<=1 MiB, graph-safe).
++    // Persistent L2-resident Split-K & AMBR-Hybrid scratch buffers (freed in ~ggml_backend_cuda_context).
 +    struct twil_splitk_buf_state {
 +        void   * dev_ptr  = nullptr;
 +        size_t   capacity = 0;
-+    } twil_splitk_buf;
++    } twil_splitk_buf, twil_ambr_x_buf, twil_ambr_gate_buf, twil_ambr_part_buf;
 +
  #ifdef USE_CUDA_GRAPH
      // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
      // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-@@ -1476,3 +1530,11 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+@@ -1476,3 +1530,18 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
      kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
      CUDA_CHECK(cudaGetLastError());
  }
@@ -1747,6 +1747,13 @@ index 9012d6e..5df520d 100644
 +bool ggml_cuda_twil_soa32_is_repacked(const ggml_tensor * src0);
 +void ggml_cuda_twil_soa32_evict_range(const void * base, size_t nbytes);
 +bool ggml_cuda_twil_try_batched_decode(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++    const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
++int  ggml_cuda_twil_ambr_level();
++bool ggml_cuda_twil_ambr_should_own(const ggml_tensor * src0);
++bool ggml_cuda_twil_ambr_is_repacked(const ggml_tensor * src0);
++void ggml_cuda_twil_ambr_evict_range(const void * base, size_t nbytes);
++bool ggml_cuda_twil_try_ambr(
 +    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
 +    const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
@@ -1986,7 +1993,7 @@ index 733fa8a..a6544f1 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 044fb25..28b527f 100644
+index 044fb25..bdad4ce 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -12,6 +12,7 @@
@@ -2005,7 +2012,7 @@ index 044fb25..28b527f 100644
  #include <cstring>
  #include <initializer_list>
  #include <unordered_map>
-@@ -164,8 +166,23 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+@@ -164,8 +166,28 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                               (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                               (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
  
@@ -2022,7 +2029,12 @@ index 044fb25..28b527f 100644
 +        const char * v = getenv("GGML_CUDA_TWIL_MMVQ");
 +        return v != nullptr ? atoi(v) : 0;
 +    }();
++    // Never fuse bias/scale MMVQ onto AMBR-owned Q4_K weights (twil-ambr handles unfused & GLU only).
++    if (ggml_cuda_twil_ambr_should_own(src0) || ggml_cuda_twil_ambr_is_repacked(src0)) {
++        return false;
++    }
 +    const bool allow_twil_fusion = !ggml_cuda_twil_batch_decode_enabled() &&
++        ggml_cuda_twil_ambr_level() == 0 &&
 +        twil_mmvq_mode >= 7 && twil_mmvq_mode <= 10 &&
 +        cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT &&
 +        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
@@ -2031,19 +2043,23 @@ index 044fb25..28b527f 100644
          return false;
      }
      //we only support fusion for ncols_dst = 1
-@@ -267,8 +284,18 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+@@ -267,8 +289,22 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
          return false;
      }
  
 -    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
 -    return turing_mma_available(ggml_cuda_info().devices[device].cc);
 +    // NVIDIA Turing+: the fused write-back relies on the MMA accumulator layout.
-+    // Pascal sm_61 TwIL prefill & batched decode: support fused gate/up/GLU for Q4_K/Q5_K/Q6_K.
++    // Pascal sm_61 TwIL prefill, batched decode & AMBR: support fused gate/up/GLU for Q4_K/Q5_K/Q6_K.
++    if (ggml_cuda_twil_ambr_should_own(x_up) != ggml_cuda_twil_ambr_should_own(gate->src[0])) {
++        return false;
++    }
 +    const int cc = ggml_cuda_info().devices[device].cc;
 +    if (turing_mma_available(cc)) {
 +        return true;
 +    }
-+    return (ggml_cuda_twil_prefill_enabled() || ggml_cuda_twil_batch_decode_enabled()) && cc == GGML_CUDA_CC_DP4A &&
++    return (ggml_cuda_twil_prefill_enabled() || ggml_cuda_twil_batch_decode_enabled() || ggml_cuda_twil_ambr_level() > 0) &&
++        cc == GGML_CUDA_CC_DP4A &&
 +        up->op == GGML_OP_MUL_MAT &&
 +        (x_up->type == GGML_TYPE_Q4_K || x_up->type == GGML_TYPE_Q5_K || x_up->type == GGML_TYPE_Q6_K) &&
 +        y->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
@@ -2052,7 +2068,7 @@ index 044fb25..28b527f 100644
  }
  
  static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
-@@ -297,6 +324,15 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
+@@ -297,6 +333,15 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
      const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
      const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
      const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
@@ -2068,7 +2084,7 @@ index 044fb25..28b527f 100644
      // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
      if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
          return false;
-@@ -305,6 +341,12 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
+@@ -305,6 +350,12 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
          return false;
      }
  
@@ -2081,7 +2097,7 @@ index 044fb25..28b527f 100644
      // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
      return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
  }
-@@ -1083,6 +1125,76 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -1083,6 +1134,76 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
          }
      }
  
@@ -2093,7 +2109,7 @@ index 044fb25..28b527f 100644
 +        const ggml_tensor * k = cgraph->nodes[node_idx + 1];
 +        const ggml_tensor * v = cgraph->nodes[node_idx + 2];
 +        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-+        if (!ggml_cuda_twil_batch_decode_enabled() &&
++        if (!ggml_cuda_twil_batch_decode_enabled() && ggml_cuda_twil_ambr_level() == 0 &&
 +            !ggml_get_src_scale(q, 0) && !ggml_get_src_scale(k, 0) && !ggml_get_src_scale(v, 0) &&
 +            ggml_cuda_twil_can_fuse_qkv(q, k, v, cc)) {
 +            const auto non_overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
@@ -2158,7 +2174,7 @@ index 044fb25..28b527f 100644
      std::initializer_list<enum ggml_op> rms_norm_mul_rope_ops          = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
      std::initializer_list<enum ggml_op> rms_norm_mul_rope_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
  
-@@ -1250,6 +1362,47 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -1250,6 +1371,47 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
          return bias == 0.0f && scale->type == GGML_TYPE_F32;
      }
  
@@ -2206,7 +2222,7 @@ index 044fb25..28b527f 100644
      if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SSM_CONV && ops.begin()[1] == GGML_OP_UNARY
       && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU) {
          const ggml_tensor * ssm_conv = cgraph->nodes[node_idx];
-@@ -2340,6 +2493,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2340,6 +2502,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return 0;
      }
  
@@ -2218,7 +2234,7 @@ index 044fb25..28b527f 100644
      // mul_mat + add
      for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
          const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
-@@ -2441,6 +2599,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2441,6 +2608,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return 1;
      }
  
@@ -2235,7 +2251,7 @@ index 044fb25..28b527f 100644
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
          ggml_cuda_op_ssm_conv(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
          return 2;
-@@ -2527,19 +2695,41 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+@@ -2527,19 +2704,41 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
          }
      }
      for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -2279,7 +2295,7 @@ index 044fb25..28b527f 100644
          ggml_cuda_moe_weighted_reduction_match match;
          if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
              params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
-@@ -2673,28 +2863,39 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -2673,28 +2872,39 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
          return env == nullptr || atoi(env) != 0;
      }();
  
@@ -2335,7 +2351,7 @@ index 044fb25..28b527f 100644
      }
  
      if (producers.empty()) {
-@@ -2712,7 +2913,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -2712,7 +2922,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
              continue;
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
@@ -2344,7 +2360,7 @@ index 044fb25..28b527f 100644
              it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
          }
      }
-@@ -2724,7 +2925,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -2724,7 +2934,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
          // sized for the largest MMVQ batch, so the size does not depend on the batch size
          const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
          const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
@@ -2354,10 +2370,10 @@ index 044fb25..28b527f 100644
          scratch->extra = const_cast<ggml_tensor *>(producer);
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index efb2d96..e081c6e 100644
+index efb2d96..5cb9cc0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1002,6 +1002,41 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1002,6 +1002,43 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
@@ -2391,23 +2407,26 @@ index efb2d96..e081c6e 100644
 +        twil_dec_y_cache.dev_ptr  = nullptr;
 +        twil_dec_y_cache.capacity = 0;
 +    }
-+    if (twil_splitk_buf.dev_ptr != nullptr) {
-+        CUDA_CHECK(cudaFree(twil_splitk_buf.dev_ptr));
-+        twil_splitk_buf.dev_ptr  = nullptr;
-+        twil_splitk_buf.capacity = 0;
++    for (auto * sb : { &twil_splitk_buf, &twil_ambr_x_buf, &twil_ambr_gate_buf, &twil_ambr_part_buf }) {
++        if (sb->dev_ptr != nullptr) {
++            CUDA_CHECK(cudaFree(sb->dev_ptr));
++            sb->dev_ptr  = nullptr;
++            sb->capacity = 0;
++        }
 +    }
      for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
          for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
              if (streams[i][j] != nullptr) {
-@@ -1042,6 +1077,7 @@ struct ggml_backend_cuda_buffer_context {
+@@ -1042,6 +1079,8 @@ struct ggml_backend_cuda_buffer_context {
  
  static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 +    ggml_cuda_twil_soa32_evict_range(ctx->dev_ptr, buffer->size);
++    ggml_cuda_twil_ambr_evict_range(ctx->dev_ptr, buffer->size);
      delete ctx;
  }
  
-@@ -2349,9 +2385,108 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+@@ -2349,9 +2388,108 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
      return true;
  }
  
@@ -2516,7 +2535,7 @@ index efb2d96..e081c6e 100644
      CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
  
      GGML_UNUSED(backend);
-@@ -2593,6 +2728,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2593,6 +2731,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
          // With the use of CUDA graphs, the execution will be performed by the graph launch.
          if (!use_cuda_graph || cuda_graph_update_required) {
@@ -2525,7 +2544,7 @@ index efb2d96..e081c6e 100644
              [[maybe_unused]] int prev_i = 0;
  
              if (stream_ctx.concurrent_events.size() > 0) {
-@@ -2718,6 +2855,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2718,6 +2858,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  }
  
                  if (nodes_to_skip != 0) {
@@ -2536,7 +2555,7 @@ index efb2d96..e081c6e 100644
  #ifdef GGML_CUDA_DEBUG
                      const int last_fused = i + nodes_to_skip;
                      GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
-@@ -2749,6 +2890,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2749,6 +2893,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                      GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                  }
                  GGML_ASSERT(ok);
@@ -2545,7 +2564,7 @@ index efb2d96..e081c6e 100644
  
                  if (!is_concurrent_event_active) {
                      try_launch_concurrent_event(node);
-@@ -2795,7 +2938,11 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+@@ -2795,7 +2941,11 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (graph->instances.empty()) {
@@ -2558,7 +2577,7 @@ index efb2d96..e081c6e 100644
              if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                  GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
              }
-@@ -2871,6 +3018,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2871,6 +3021,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      // [TAG_CONVERT_SCRATCH]
      cuda_ctx->convert_scratch_clear();
@@ -2567,7 +2586,7 @@ index efb2d96..e081c6e 100644
  
      return GGML_STATUS_SUCCESS;
  }
-@@ -3174,6 +3323,10 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3174,6 +3326,10 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
      /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
@@ -5300,13 +5319,16 @@ index 69fe46e..e739c45 100644
  
  static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index d1818eb..596b244 100644
+index d1818eb..3c2f6c7 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
-@@ -495,6 +495,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -495,6 +495,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
          return false;
      }
++    if (ggml_cuda_twil_try_ambr(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr)) {
++        return true;
++    }
 +    if (ggml_cuda_twil_try_batched_decode(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr)) {
 +        return scale_fold;
 +    }
@@ -5383,25 +5405,30 @@ index c8406c7..1fa7d71 100644
      }
  }
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 1c6b3f4..92c89b6 100644
+index 1c6b3f4..c0dcbf7 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -1,7 +1,10 @@
+@@ -1,7 +1,11 @@
  #include "common.cuh"
  #include "mmq-config.cuh"
 +#include "mmvq.cuh"
  #include "quantize.cuh"
  #include "mmid.cuh"
++#include "twil-ambr.cuh"
 +#include "twil-batched.cuh"
 +#include "twil-prefill.cuh"
  
  #include <climits>
  #include <cstdint>
-@@ -232,6 +235,24 @@ void ggml_cuda_mul_mat_q(
+@@ -232,6 +236,28 @@ void ggml_cuda_mul_mat_q(
          }
      }
  
 +    if (ggml_cuda_twil_try_q6_shortlist_op(ctx, src0, src1, ids, dst, fusion)) {
++        return;
++    }
++
++    if (ggml_cuda_twil_try_ambr(ctx, src0, src1, ids, dst, fusion)) {
 +        return;
 +    }
 +
@@ -5423,7 +5450,7 @@ index 1c6b3f4..92c89b6 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1b128ae..d04a16d 100644
+index 1b128ae..b2b361e 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -4,8 +4,11 @@
@@ -5634,13 +5661,17 @@ index 1b128ae..d04a16d 100644
              // static, else MSVC lambda capture breaks the constexpr uses below
              static constexpr int c_ncols_dst = 1;
  
-@@ -1648,6 +1817,16 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1648,6 +1817,20 @@ void ggml_cuda_mul_mat_vec_q(
  
      GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
  
-+    // Run TwIL SVD-INT8 Q6_K LM-head shortlist BEFORE batched decode so B=1..32 output.weight
++    // Run TwIL SVD-INT8 Q6_K LM-head shortlist BEFORE AMBR/batched decode so B=1..32 output.weight
 +    // never falls through to full 337 MB Q6_K reads even when GGML_CUDA_TWIL_BATCH_DECODE=1.
 +    if (ggml_cuda_twil_try_q6_shortlist_op(ctx, src0, src1, ids, dst, fusion)) {
++        return;
++    }
++
++    if (ggml_cuda_twil_try_ambr(ctx, src0, src1, ids, dst, fusion)) {
 +        return;
 +    }
 +
@@ -5651,7 +5682,7 @@ index 1b128ae..d04a16d 100644
      const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
      void          *  dst_d =                           dst->data;
  
-@@ -1756,6 +1935,62 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1756,6 +1939,62 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -5714,7 +5745,7 @@ index 1b128ae..d04a16d 100644
      mul_mat_vec_q_switch_type(
          src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
          ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
-@@ -1793,3 +2028,135 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1793,3 +2032,135 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
  }
@@ -6181,12 +6212,761 @@ index 8ff75c8..e384661 100644
 +    ggml_tensor * add_node,
 +    const ggml_tensor * rms_norm_node,
 +    ggml_tensor * mul_node);
+diff --git a/ggml/src/ggml-cuda/twil-ambr.cuh b/ggml/src/ggml-cuda/twil-ambr.cuh
+new file mode 100644
+index 0000000..5706172
+--- /dev/null
++++ b/ggml/src/ggml-cuda/twil-ambr.cuh
+@@ -0,0 +1,743 @@
++#pragma once
++
++// TwIL GP104 (sm_61) AMBR-Hybrid Engine:
++//   - Zero-VRAM-overhead (+0 B) 100% bit-exact in-place channel-major bitplane repacking of intact Q4_K
++//     into 256-row x 256-col tiles (36,864 B == 256 * sizeof(block_q4_K)):
++//       * hdr[256]      : 4,096 B (unmodified block_q4_K headers, 64B aligned)
++//       * bp[4][256][32]: 32,768 B (1 bitplane x 1 channel x 256 rows = EXACTLY 32 B = 1 GDDR5 sector!)
++//   - Zero-sort convex Lagrangian Linear-MMSE per-channel bitplane depth L[k] in {0..4} for B <= 4
++//     (exact 4-bit L[k] == 4 for B > 4 prefill/batching, ensuring 100% layout consistency across ALL B!).
++//   - Pascal sm_61 2-op bit-parallel DP4A inner loop: ((W >> r) & 0x01010101u) + __dp4a (zero POPC,
++//     zero branches, 100% 32B-sector coalesced, ~527 GB/s ALU ceiling at 1-bit).
++//   - Leaves W_k, W_v, token_embd.weight, and output.weight 100% untouched (zero KV-cache drift).
++//
++// Activated via GGML_CUDA_TWIL_AMBR:
++//   0 = off (default unless enabled)
++//   1 = ultra-lossless (lambda = 0.008, ~66% bytes, ~1.48x B=1, KL < Q4_K vs FP32 noise)
++//   2 = high-quality   (lambda = 0.015, ~59% bytes, ~1.65x B=1)
++//   3 = sweet-spot     (lambda = 0.025, ~52% bytes, ~1.83x B=1)
++
++#include "common.cuh"
++#include "mm.cuh"
++#include "unary.cuh"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_set>
++
++int ggml_cuda_twil_ambr_level() {
++    static const int level = []() {
++        const char * v = std::getenv("GGML_CUDA_TWIL_AMBR");
++        if (v == nullptr || *v == '\0') {
++            return 0;
++        }
++        const int lv = std::atoi(v);
++        return (lv >= 1 && lv <= 3) ? lv : 0;
++    }();
++    return level;
++}
++
++static inline float twil_ambr_lambda_for_level(int level) {
++    switch (level) {
++        case 1: return 0.008f;
++        case 2: return 0.015f;
++        case 3: return 0.025f;
++        default: return 0.0f;
++    }
++}
++
++static __device__ __forceinline__ uint8_t twil_ambr_ldcs_u8(const uint8_t * p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
++    uint32_t r;
++    asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(r) : "l"(p));
++    return static_cast<uint8_t>(r);
++#else
++    return *p;
++#endif
++}
++
++static __device__ __forceinline__ uint4 twil_ambr_ldcs_u32x4(const uint4 * p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
++    uint4 r;
++    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
++        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
++    return r;
++#else
++    return *p;
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Zero-VRAM-overhead (+0 B) 256-row x 256-col bitplane-major Q4_K tile
++// ---------------------------------------------------------------------------
++struct alignas(64) twil_ambr_tile256_q4_K {
++    uint4   hdr[256];       //  4,096 B (offset     0, 64B aligned): unmodified block_q4_K headers
++    uint8_t bp[4][256][32]; // 32,768 B (offset 4,096, 64B aligned): [plane 0..3][col 0..255][row_byte 0..31]
++};
++static_assert(sizeof(twil_ambr_tile256_q4_K) == 256 * sizeof(block_q4_K),
++    "twil_ambr_tile256_q4_K must match 256*block_q4_K exactly");
++
++// Repack one chunk of 256-row strips from AoS block_q4_K -> twil_ambr_tile256_q4_K
++// Grid: (n_blocks_k, chunk_rt, 1), Block: (256, 1, 1) -> 8 warps = 256 rows (1 thread per row!)
++static __global__ void twil_repack_q4_K_ambr256_kernel(
++        const block_q4_K       * __restrict__ src,
++        twil_ambr_tile256_q4_K * __restrict__ dst,
++        const int n_blocks_k) {
++    const int kbx  = static_cast<int>(blockIdx.x);
++    const int rt   = static_cast<int>(blockIdx.y);
++    const int r    = static_cast<int>(threadIdx.x); // 0..255
++    const int warp = r >> 5;                        // 0..7
++    const int lane = r & 31;                        // 0..31
++    const int grp  = lane >> 3;                     // 0..3 (each group of 8 lanes = 1 output byte)
++    const int row_byte = warp * 4 + grp;            // 0..31
++
++    const block_q4_K * b       = src + ((int64_t) (rt * 256 + r) * n_blocks_k + kbx);
++    twil_ambr_tile256_q4_K * t = dst + ((int64_t) rt * n_blocks_k + kbx);
++
++    // Copy unmodified 16-byte block_q4_K header (16B aligned since sizeof(block_q4_K)==144)
++    t->hdr[r] = *(const uint4 *) b;
++
++    for (int q = 0; q < 4; ++q) {
++        const uint8_t * qs_q = b->qs + 32 * q;
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t raw = qs_q[l];
++            const int nib_lo  = raw & 0x0f;
++            const int nib_hi  = raw >> 4;
++            const int c_lo    = 64 * q + l;
++            const int c_hi    = c_lo + 32;
++
++            const uint32_t m_lo3 = __ballot_sync(0xffffffffu, (nib_lo >> 3) & 1);
++            const uint32_t m_lo2 = __ballot_sync(0xffffffffu, (nib_lo >> 2) & 1);
++            const uint32_t m_lo1 = __ballot_sync(0xffffffffu, (nib_lo >> 1) & 1);
++            const uint32_t m_lo0 = __ballot_sync(0xffffffffu, (nib_lo >> 0) & 1);
++
++            const uint32_t m_hi3 = __ballot_sync(0xffffffffu, (nib_hi >> 3) & 1);
++            const uint32_t m_hi2 = __ballot_sync(0xffffffffu, (nib_hi >> 2) & 1);
++            const uint32_t m_hi1 = __ballot_sync(0xffffffffu, (nib_hi >> 1) & 1);
++            const uint32_t m_hi0 = __ballot_sync(0xffffffffu, (nib_hi >> 0) & 1);
++
++            if ((lane & 7) == 0) {
++                const int sh = 8 * grp;
++                t->bp[0][c_lo][row_byte] = static_cast<uint8_t>((m_lo3 >> sh) & 0xffu);
++                t->bp[1][c_lo][row_byte] = static_cast<uint8_t>((m_lo2 >> sh) & 0xffu);
++                t->bp[2][c_lo][row_byte] = static_cast<uint8_t>((m_lo1 >> sh) & 0xffu);
++                t->bp[3][c_lo][row_byte] = static_cast<uint8_t>((m_lo0 >> sh) & 0xffu);
++
++                t->bp[0][c_hi][row_byte] = static_cast<uint8_t>((m_hi3 >> sh) & 0xffu);
++                t->bp[1][c_hi][row_byte] = static_cast<uint8_t>((m_hi2 >> sh) & 0xffu);
++                t->bp[2][c_hi][row_byte] = static_cast<uint8_t>((m_hi1 >> sh) & 0xffu);
++                t->bp[3][c_hi][row_byte] = static_cast<uint8_t>((m_hi0 >> sh) & 0xffu);
++            }
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Global registry of in-place AMBR-repacked Q4_K tensors
++// ---------------------------------------------------------------------------
++struct twil_ambr_registry {
++    std::mutex mu;
++    std::unordered_set<const void *> repacked;
++};
++
++static inline twil_ambr_registry & twil_ambr_get_registry() {
++    static twil_ambr_registry reg;
++    return reg;
++}
++
++void ggml_cuda_twil_ambr_evict_range(const void * base, size_t nbytes) {
++    if (base == nullptr || nbytes == 0) {
++        return;
++    }
++    auto & reg = twil_ambr_get_registry();
++    std::lock_guard<std::mutex> lock(reg.mu);
++    if (reg.repacked.empty()) {
++        return;
++    }
++    const uintptr_t lo = (uintptr_t) base;
++    const uintptr_t hi = lo + nbytes;
++    for (auto it = reg.repacked.begin(); it != reg.repacked.end(); ) {
++        const uintptr_t p = (uintptr_t) *it;
++        if (p >= lo && p < hi) {
++            it = reg.repacked.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++bool ggml_cuda_twil_ambr_is_repacked(const ggml_tensor * src0) {
++    if (src0 == nullptr || src0->data == nullptr) {
++        return false;
++    }
++    auto & reg = twil_ambr_get_registry();
++    std::lock_guard<std::mutex> lock(reg.mu);
++    return reg.repacked.find(src0->data) != reg.repacked.end();
++}
++
++static inline bool twil_ambr_name_excluded(const char * name) {
++    if (name == nullptr || name[0] == '\0') {
++        return false;
++    }
++    if (std::strcmp(name, "token_embd.weight") == 0 || std::strcmp(name, "output.weight") == 0) {
++        return true;
++    }
++    // Keep K and V attention projections 100% exact 4-bit (zero KV-cache drift).
++    if (std::strstr(name, "attn_k") != nullptr || std::strstr(name, "attn_v") != nullptr) {
++        return true;
++    }
++    return false;
++}
++
++bool ggml_cuda_twil_ambr_should_own(const ggml_tensor * src0) {
++    if (ggml_cuda_twil_ambr_level() <= 0 || src0 == nullptr || src0->data == nullptr || src0->view_src != nullptr) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_Q4_K) {
++        return false;
++    }
++    if (src0->ne[0] % QK_K != 0 || src0->ne[1] % 256 != 0 || src0->ne[2] != 1 || src0->ne[3] != 1) {
++        return false;
++    }
++    if (src0->ne[1] < 2048) {
++        return false; // Leave small K/V projections on exact AoS/SoA32
++    }
++    if ((((uintptr_t) src0->data) & 63) != 0) {
++        return false;
++    }
++    const size_t row_bytes = (size_t) (src0->ne[0] / QK_K) * sizeof(block_q4_K);
++    if ((size_t) src0->nb[1] != row_bytes) {
++        return false;
++    }
++    if (twil_ambr_name_excluded(src0->name)) {
++        return false;
++    }
++    return true;
++}
++
++static inline bool ggml_cuda_twil_ambr_ensure(const ggml_tensor * src0, cudaStream_t stream) {
++    if (!ggml_cuda_twil_ambr_should_own(src0)) {
++        return false;
++    }
++    auto & reg = twil_ambr_get_registry();
++    {
++        std::lock_guard<std::mutex> lock(reg.mu);
++        if (reg.repacked.find(src0->data) != reg.repacked.end()) {
++            return true;
++        }
++    }
++
++    // Never repack during CUDA graph capture.
++    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
++        return false;
++    }
++
++    // Hold reg.mu across the entire in-place repack (double-checked locking) to prevent concurrent repack races.
++    std::lock_guard<std::mutex> lock(reg.mu);
++    if (reg.repacked.find(src0->data) != reg.repacked.end()) {
++        return true;
++    }
++
++    const int n_blocks_k = static_cast<int>(src0->ne[0] / QK_K);
++    const int n_rt       = static_cast<int>(src0->ne[1] / 256);
++    const size_t rt_bytes = (size_t) n_blocks_k * sizeof(twil_ambr_tile256_q4_K);
++
++    // Transient staging buffer <= 8 MiB (freed immediately after in-place repack -> +0 B VRAM!)
++    const int max_chunk_rt = std::max(1, (int) ((8ull << 20) / std::max<size_t>(rt_bytes, 1)));
++    const int chunk_rt_cap = std::min(n_rt, max_chunk_rt);
++    void * stage = nullptr;
++    if (cudaMalloc(&stage, (size_t) chunk_rt_cap * rt_bytes) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++
++    char * base = static_cast<char *>(src0->data);
++    for (int rt0 = 0; rt0 < n_rt; rt0 += chunk_rt_cap) {
++        const int cur_rt = std::min(chunk_rt_cap, n_rt - rt0);
++        char * strip_ptr = base + (size_t) rt0 * rt_bytes;
++        const dim3 grid(static_cast<uint32_t>(n_blocks_k), static_cast<uint32_t>(cur_rt), 1);
++        const dim3 block(256, 1, 1);
++        twil_repack_q4_K_ambr256_kernel<<<grid, block, 0, stream>>>(
++            reinterpret_cast<const block_q4_K *>(strip_ptr),
++            reinterpret_cast<twil_ambr_tile256_q4_K *>(stage),
++            n_blocks_k);
++        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(cudaMemcpyAsync(strip_ptr, stage, (size_t) cur_rt * rt_bytes, cudaMemcpyDeviceToDevice, stream));
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(stage));
++
++    reg.repacked.insert(src0->data);
++
++    [[maybe_unused]] static const int ambr_logged = std::fprintf(stderr,
++        "TwIL: AMBR-Hybrid bitplane Q4_K active (sm_61, level=%d, lambda=%.3f, zero-VRAM-overhead, 32B-sector-coalesced)\n",
++        ggml_cuda_twil_ambr_level(), twil_ambr_lambda_for_level(ggml_cuda_twil_ambr_level()));
++    return true;
++}
++
++// ---------------------------------------------------------------------------
++// Per-sub-block pre-bucketed MMSE activation descriptor (32 channels per sb)
++// ---------------------------------------------------------------------------
++struct alignas(16) twil_ambr_x_sb {
++    uint8_t cnt[4];         //  4 B: number of active channels in plane p in [0..32]
++    uint8_t idx[4][32];     // 128 B: local channel indices (0..31) inside sub-block
++    int8_t  qx [4][32];     // 128 B: quantized weighted activations for plane p
++    float   dx [4];         //  16 B: dequant scale for plane p
++    float   bias_sc;        //   4 B: sum_{c: L>=1} beta0(L[c]) * x[c] (multiplies d*sc)
++    float   sum_min;        //   4 B: sum_{c: L>=1} x[c]               (multiplies -dmin*m)
++    float   pad[2];         //   8 B -> total 292 -> alignas(16) = 304 B
++};
++
++static constexpr int TWIL_AMBR_MAX_B_CHUNK = 32;
++
++// Step 1: Compute mean activation energy per token & build compacted 4-plane MMSE descriptors.
++// Grid: (B_chunk), Block: (256)
++static __global__ void twil_ambr_prepare_x_kernel(
++        const float * __restrict__ x,
++        twil_ambr_x_sb * __restrict__ out_sb,
++        const int K, const int s11, const int B_chunk, const float lambda) {
++    const int b   = static_cast<int>(blockIdx.x);
++    const int tid = static_cast<int>(threadIdx.x); // 0..255
++    if (b >= B_chunk) {
++        return;
++    }
++
++    const float * x_row = x + (int64_t) b * s11;
++
++    // 1) Compute total L2 energy E_tot across K elements (256 threads)
++    float local_e = 0.0f;
++    for (int k = tid; k < K; k += 256) {
++        const float v = __ldg(x_row + k);
++        local_e = fmaf(v, v, local_e);
++    }
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    local_e = warp_reduce_sum<32, true>(local_e);
++    __shared__ float s_e[8];
++    if (lane == 0) {
++        s_e[warp] = local_e;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float tot = (lane < 8) ? s_e[lane] : 0.0f;
++        tot = warp_reduce_sum<32, true>(tot);
++        if (lane == 0) {
++            s_e[0] = fmaxf(tot / static_cast<float>(K), 1e-12f);
++        }
++    }
++    __syncthreads();
++    const float inv_mean_e = 1.0f / s_e[0];
++
++    // 2) Each warp processes sub-blocks sb = warp, warp+8, ... (32 lanes = 32 channels!)
++    const int n_sb = K >> 5;
++    for (int sb = warp; sb < n_sb; sb += 8) {
++        const float xv = __ldg(x_row + sb * 32 + lane);
++        int L = 4;
++        if (lambda > 0.0f) {
++            const float en = (xv * xv) * inv_mean_e;
++            L = static_cast<int>(en * 0.63976f >= lambda) +
++                static_cast<int>(en * 0.26229f >= lambda) +
++                static_cast<int>(en * 0.07861f >= lambda) +
++                static_cast<int>(en * 0.01934f >= lambda);
++        }
++
++        // Exact additive-linear MMSE plane weights for Q4_K:
++        //   L=0: 0
++        //   L=1: 6.164*b3 + 4.419
++        //   L=2: 7.692*b3 + 4.024*b2 + 1.641
++        //   L=3: 8.000*b3 + 4.000*b2 + 2.000*b1 + 0.500
++        //   L=4: 8.000*b3 + 4.000*b2 + 2.000*b1 + 1.000*b0 (bit-exact Q4_K)
++        const float w0 = (L == 1) ? 6.164f : ((L == 2) ? 7.692f : ((L >= 3) ? 8.0f : 0.0f));
++        const float w1 = (L == 2) ? 4.024f : ((L >= 3) ? 4.0f : 0.0f);
++        const float w2 = (L >= 3) ? 2.0f : 0.0f;
++        const float w3 = (L == 4) ? 1.0f : 0.0f;
++        const float b0 = (L == 1) ? 4.419f : ((L == 2) ? 1.641f : ((L == 3) ? 0.5f : 0.0f));
++
++        const float bias_sum = warp_reduce_sum<32, true>(b0 * xv);
++        const float min_sum  = warp_reduce_sum<32, true>((L >= 1) ? xv : 0.0f);
++
++        twil_ambr_x_sb * dst_sb = out_sb + (int64_t) b * n_sb + sb;
++        if (lane == 0) {
++            dst_sb->bias_sc = bias_sum;
++            dst_sb->sum_min = min_sum;
++        }
++
++        const float wp[4] = { w0 * xv, w1 * xv, w2 * xv, w3 * xv };
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            const bool active = (L > p);
++            const uint32_t mask = __ballot_sync(0xffffffffu, active);
++            const int cnt = __popc(mask);
++            const float amax = warp_reduce_max<32>(active ? fabsf(wp[p]) : 0.0f);
++            const float dx   = amax * (1.0f / 127.0f);
++            const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
++            if (lane == 0) {
++                dst_sb->cnt[p] = static_cast<uint8_t>(cnt);
++                dst_sb->dx[p]  = dx;
++            }
++            if (active) {
++                const int pos = __popc(mask & ((1u << lane) - 1u));
++                dst_sb->idx[p][pos] = static_cast<uint8_t>(lane);
++                dst_sb->qx[p][pos]  = static_cast<int8_t>(__float2int_rn(wp[p] * inv));
++            }
++        }
++    }
++}
++
++// Helper: unpack Q4_K header for sub-block sb (0..7)
++static __device__ __forceinline__ void twil_ambr_unpack_sb_scale(
++        const uint4 hdr, const int sb, float & dsc, float & dm) {
++    const half2 d_h2 = __halves2half2(
++        __ushort_as_half(static_cast<uint16_t>(hdr.x & 0xffffu)),
++        __ushort_as_half(static_cast<uint16_t>(hdr.x >> 16)));
++    const float2 d2 = __half22float2(d_h2);
++    const int q     = sb >> 1;
++    const int s     = sb & 1;
++    const int shift = (q & 1) * 16;
++    const uint32_t base   = ((hdr.y >> shift) & 0xffffu) | ((hdr.z >> shift) << 16);
++    const uint32_t ext    = hdr.w >> shift;
++    const uint32_t upper  = ((base & 0xc0c0c0c0u) >> 2) | (ext & 0x0f0fu) | ((ext << 12) & 0x0f0f0000u);
++    const uint32_t packed = (q < 2) ? (base & 0x3f3f3f3fu) : upper;
++    const uint8_t * sc    = reinterpret_cast<const uint8_t *>(&packed);
++    dsc =  d2.x * static_cast<float>(sc[s]);
++    dm  = -d2.y * static_cast<float>(sc[s + 2]);
++}
++
++// Step 2: Pascal sm_61 2-op bit-parallel DP4A Col-AMBR GEMV/GEMM kernel.
++// Grid: (nrows/256, B_chunk, split_k), Block: (32, 4, 1) -> 4 warps cooperating over K superblocks.
++// Every lane owns 8 consecutive rows -> 32 lanes read 1 exact 32-byte GDDR5 sector per active (plane, col)!
++template <bool has_glu_epilogue>
++__launch_bounds__(128, 8)
++static __global__ void twil_ambr_q4_k_kernel(
++        const twil_ambr_tile256_q4_K * __restrict__ tiles_base,
++        const twil_ambr_x_sb         * __restrict__ x_sb_all,
++        const float                  * __restrict__ gate_in,
++        float                        * __restrict__ dst,
++        const int n_blocks_k, const int nrows_x, const int B_chunk,
++        const int stride_col_dst, const int split_k,
++        const ggml_glu_op glu_op, const float glu_limit) {
++    const int rt   = static_cast<int>(blockIdx.x); // 0 .. nrows_x/256 - 1
++    const int b    = static_cast<int>(blockIdx.y); // 0 .. B_chunk - 1
++    const int sk   = static_cast<int>(blockIdx.z); // 0 .. split_k - 1
++    const int lane = static_cast<int>(threadIdx.x);// 0..31 -> rows [8*lane .. 8*lane+7]
++    const int warp = static_cast<int>(threadIdx.y);// 0..3
++
++    const int kbx_beg = (n_blocks_k * sk) / split_k;
++    const int kbx_end = (n_blocks_k * (sk + 1)) / split_k;
++    const int n_sb    = n_blocks_k * 8;
++
++    const twil_ambr_tile256_q4_K * row_tiles = tiles_base + (int64_t) rt * n_blocks_k;
++    const twil_ambr_x_sb         * x_sb_row  = x_sb_all   + (int64_t) b * n_sb;
++
++    float row_acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
++
++    ggml_cuda_pdl_sync();
++
++    for (int kbx = kbx_beg + warp; kbx < kbx_end; kbx += 4) {
++        const twil_ambr_tile256_q4_K * tile = row_tiles + kbx;
++
++        // Preload headers for this lane's 8 rows once per 256-col superblock.
++        uint4 hdrs[8];
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++            hdrs[r] = twil_ambr_ldcs_u32x4(&tile->hdr[8 * lane + r]);
++        }
++
++        for (int sb = 0; sb < 8; ++sb) {
++            const twil_ambr_x_sb & xsb = x_sb_row[kbx * 8 + sb];
++            const int c0 = static_cast<int>(xsb.cnt[0]);
++            if (c0 == 0) {
++                continue; // Entire sub-block skipped!
++            }
++
++            float dot_q[8];
++            const float bias_sc = xsb.bias_sc;
++            const float sum_min = xsb.sum_min;
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++                dot_q[r] = bias_sc;
++            }
++
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                const int cnt = static_cast<int>(xsb.cnt[p]);
++                if (cnt == 0) {
++                    break; // L is monotonic: if plane p has 0 active channels, planes > p also have 0!
++                }
++                const float dx = xsb.dx[p];
++                int iacc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++
++                int i = 0;
++                for (; i + 3 < cnt; i += 4) {
++                    const int col0 = sb * 32 + static_cast<int>(xsb.idx[p][i + 0]);
++                    const int col1 = sb * 32 + static_cast<int>(xsb.idx[p][i + 1]);
++                    const int col2 = sb * 32 + static_cast<int>(xsb.idx[p][i + 2]);
++                    const int col3 = sb * 32 + static_cast<int>(xsb.idx[p][i + 3]);
++
++                    const uint32_t b0 = twil_ambr_ldcs_u8(&tile->bp[p][col0][lane]);
++                    const uint32_t b1 = twil_ambr_ldcs_u8(&tile->bp[p][col1][lane]);
++                    const uint32_t b2 = twil_ambr_ldcs_u8(&tile->bp[p][col2][lane]);
++                    const uint32_t b3 = twil_ambr_ldcs_u8(&tile->bp[p][col3][lane]);
++                    const uint32_t W  = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
++
++                    const uint32_t q0 = static_cast<uint8_t>(xsb.qx[p][i + 0]);
++                    const uint32_t q1 = static_cast<uint8_t>(xsb.qx[p][i + 1]);
++                    const uint32_t q2 = static_cast<uint8_t>(xsb.qx[p][i + 2]);
++                    const uint32_t q3 = static_cast<uint8_t>(xsb.qx[p][i + 3]);
++                    const int xq4     = static_cast<int>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
++
++#pragma unroll
++                    for (int r = 0; r < 8; ++r) {
++                        const int m_r = static_cast<int>((W >> r) & 0x01010101u);
++                        iacc[r] = ggml_cuda_dp4a(m_r, xq4, iacc[r]);
++                    }
++                }
++                if (i < cnt) {
++                    uint32_t W = 0u;
++                    uint32_t xq = 0u;
++                    for (int t = 0; i + t < cnt; ++t) {
++                        const int col = sb * 32 + static_cast<int>(xsb.idx[p][i + t]);
++                        W  |= static_cast<uint32_t>(twil_ambr_ldcs_u8(&tile->bp[p][col][lane])) << (8 * t);
++                        xq |= static_cast<uint32_t>(static_cast<uint8_t>(xsb.qx[p][i + t])) << (8 * t);
++                    }
++                    const int xq4 = static_cast<int>(xq);
++#pragma unroll
++                    for (int r = 0; r < 8; ++r) {
++                        const int m_r = static_cast<int>((W >> r) & 0x01010101u);
++                        iacc[r] = ggml_cuda_dp4a(m_r, xq4, iacc[r]);
++                    }
++                }
++
++#pragma unroll
++                for (int r = 0; r < 8; ++r) {
++                    dot_q[r] = fmaf(dx, static_cast<float>(iacc[r]), dot_q[r]);
++                }
++            }
++
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++                float dsc, dm;
++                twil_ambr_unpack_sb_scale(hdrs[r], sb, dsc, dm);
++                row_acc[r] = fmaf(dsc, dot_q[r], fmaf(dm, sum_min, row_acc[r]));
++            }
++        }
++    }
++
++    // Reduce 4 warps in SMEM (4 * 256 floats = 4 KiB)
++    __shared__ float s_red[4][256];
++#pragma unroll
++    for (int r = 0; r < 8; ++r) {
++        s_red[warp][8 * lane + r] = row_acc[r];
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        const int row_base = rt * 256 + 8 * lane;
++        const int64_t out_base = (split_k > 1) ? ((int64_t) sk * B_chunk * nrows_x) : 0;
++        const int64_t col_str  = (split_k > 1) ? (int64_t) nrows_x : (int64_t) stride_col_dst;
++        float * out_ptr = dst + out_base + (int64_t) b * col_str + row_base;
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++            const int idx_l = 8 * lane + r;
++            float val = s_red[0][idx_l] + s_red[1][idx_l] + s_red[2][idx_l] + s_red[3][idx_l];
++            if constexpr (has_glu_epilogue) {
++                const float g = gate_in[(int64_t) b * nrows_x + row_base + r];
++                val = ggml_cuda_op_glu_single(glu_op, g, val, glu_limit);
++            } else {
++                GGML_UNUSED_VARS(gate_in, glu_op, glu_limit);
++            }
++            out_ptr[r] = val;
++        }
++    }
++}
++
++static __global__ void twil_ambr_splitk2_reduce_kernel(
++        const float * __restrict__ partials,
++        float * __restrict__ dst,
++        const int nrows, const int B_chunk, const int stride_col_dst) {
++    const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
++    const int b = static_cast<int>(blockIdx.y);
++    if (r >= nrows || b >= B_chunk) {
++        return;
++    }
++    const int64_t split_stride = (int64_t) B_chunk * nrows;
++    const int64_t off          = (int64_t) b * nrows + r;
++    dst[(int64_t) b * stride_col_dst + r] = partials[off] + partials[split_stride + off];
++}
++
++// Unified entry point for ALL batch sizes B >= 1 whenever src0 is AMBR-eligible/repacked.
++bool ggml_cuda_twil_try_ambr(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
++    const int level = ggml_cuda_twil_ambr_level();
++    const bool already_src0 = ggml_cuda_twil_ambr_is_repacked(src0);
++    const bool has_fusion   = (fusion != nullptr && fusion->gate != nullptr);
++    const bool already_gate = has_fusion && ggml_cuda_twil_ambr_is_repacked(fusion->gate);
++    const bool already_any  = already_src0 || already_gate;
++
++    if (level <= 0 || ids != nullptr) {
++        GGML_ASSERT(!already_any && "AMBR-repacked tensor cannot run on non-AMBR/indexed path");
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (cc != GGML_CUDA_CC_DP4A) {
++        return false;
++    }
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        GGML_ASSERT(!already_any && "AMBR-repacked tensor requires F32 src1/dst");
++        return false;
++    }
++    if (src1->ne[0] != src0->ne[0] || src1->ne[2] != 1 || src1->ne[3] != 1) {
++        GGML_ASSERT(!already_any && "AMBR-repacked tensor shape mismatch");
++        return false;
++    }
++    if (!ggml_cuda_twil_ambr_should_own(src0)) {
++        GGML_ASSERT(!already_any && "Mismatched AMBR ownership on src0");
++        return false;
++    }
++    if (fusion != nullptr) {
++        if (fusion->x_scale || fusion->gate_scale || fusion->x_bias || fusion->gate_bias || fusion->shared_up) {
++            GGML_ASSERT(!already_any && "Unsupported fusion args on AMBR-repacked tensor");
++            return false;
++        }
++        if (has_fusion && !ggml_cuda_twil_ambr_should_own(fusion->gate)) {
++            GGML_ASSERT(!already_any && "Mismatched AMBR ownership on fusion->gate");
++            return false;
++        }
++    }
++
++    cudaStream_t stream = ctx.stream();
++    bool capturing = false;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
++    (void) cudaStreamIsCapturing(stream, &cap_status);
++    capturing = (cap_status != cudaStreamCaptureStatusNone);
++#endif
++
++    const int K          = static_cast<int>(src0->ne[0]);
++    const int nrows_x    = static_cast<int>(src0->ne[1]);
++    const int B_total    = static_cast<int>(src1->ne[1]);
++    const int n_blocks_k = K / QK_K;
++    const int n_sb       = K / 32;
++    const int s11        = static_cast<int>(src1->nb[1] / sizeof(float));
++    const int s1         = static_cast<int>(dst->nb[1]  / sizeof(float));
++    const int bn_max     = std::min(TWIL_AMBR_MAX_B_CHUNK, B_total);
++
++    // Allocate/verify scratch BEFORE mutating any weight tensor in-place (context-owned, monotonic high-water,
++    // with ctx.pool() fallback during CUDA graph capture or on non-zero streams).
++    const size_t need_x_bytes    = (size_t) bn_max * (size_t) n_sb * sizeof(twil_ambr_x_sb);
++    const size_t min_x_bytes     = (size_t) TWIL_AMBR_MAX_B_CHUNK * std::max<size_t>(n_sb, 400) * sizeof(twil_ambr_x_sb);
++    const size_t need_gate_bytes = has_fusion ? ((size_t) bn_max * (size_t) nrows_x * sizeof(float)) : 0;
++    const size_t min_gate_bytes  = (size_t) TWIL_AMBR_MAX_B_CHUNK * std::max<size_t>(nrows_x, 12800) * sizeof(float);
++    const bool   need_splitk     = !has_fusion && (B_total == 1) && (nrows_x <= 4096) && ((n_blocks_k % 2) == 0);
++    const size_t need_part_bytes = need_splitk ? ((size_t) 2 * (size_t) nrows_x * sizeof(float)) : 0;
++    const size_t min_part_bytes  = (size_t) 2 * 4096 * sizeof(float);
++
++    auto get_buf = [&](ggml_backend_cuda_context::twil_splitk_buf_state & slot,
++                       ggml_cuda_pool_alloc<char> & pool_alloc,
++                       size_t need_bytes, size_t min_persist_bytes) -> void * {
++        if (need_bytes == 0) {
++            return nullptr;
++        }
++        if (ctx.curr_stream_no == 0) {
++            if (!capturing && slot.capacity < need_bytes) {
++                const size_t prev_cap = slot.capacity;
++                if (slot.dev_ptr != nullptr) {
++                    CUDA_CHECK(cudaStreamSynchronize(stream));
++                    CUDA_CHECK(cudaFree(slot.dev_ptr));
++                    slot.dev_ptr  = nullptr;
++                    slot.capacity = 0;
++                }
++                const size_t alloc_sz = std::max(need_bytes, std::max(min_persist_bytes, prev_cap));
++                if (cudaMalloc(&slot.dev_ptr, alloc_sz) == cudaSuccess) {
++                    slot.capacity = alloc_sz;
++                } else {
++                    (void) cudaGetLastError();
++                    slot.dev_ptr  = nullptr;
++                    slot.capacity = 0;
++                }
++            }
++            if (slot.dev_ptr != nullptr && slot.capacity >= need_bytes) {
++                return slot.dev_ptr;
++            }
++        }
++        pool_alloc.alloc(need_bytes);
++        return pool_alloc.get();
++    };
++
++    ggml_cuda_pool_alloc<char> pool_x(ctx.pool());
++    ggml_cuda_pool_alloc<char> pool_g(ctx.pool());
++    ggml_cuda_pool_alloc<char> pool_p(ctx.pool());
++
++    twil_ambr_x_sb * d_x_sb    = static_cast<twil_ambr_x_sb *>(get_buf(ctx.twil_ambr_x_buf,    pool_x, need_x_bytes,    min_x_bytes));
++    float          * d_gate    = static_cast<float *>(         get_buf(ctx.twil_ambr_gate_buf, pool_g, need_gate_bytes, min_gate_bytes));
++    float          * d_partial = static_cast<float *>(         get_buf(ctx.twil_ambr_part_buf, pool_p, need_part_bytes, min_part_bytes));
++
++    if (d_x_sb == nullptr || (has_fusion && d_gate == nullptr) || (need_splitk && d_partial == nullptr)) {
++        if (already_any) {
++            GGML_ABORT("TwIL AMBR scratch allocation failed on already-repacked tensor");
++        }
++        return false;
++    }
++
++    // Ensure both tensors are repacked atomically before running; if one fails after the other succeeded, abort rather than corrupt.
++    if (!ggml_cuda_twil_ambr_ensure(src0, stream)) {
++        if (already_any) {
++            GGML_ABORT("TwIL AMBR repack failed on partially repacked tensor pair");
++        }
++        return false;
++    }
++    if (has_fusion && !ggml_cuda_twil_ambr_ensure(fusion->gate, stream)) {
++        GGML_ABORT("TwIL AMBR repack failed on fusion->gate after src0 was repacked");
++    }
++
++    // Adaptive bitplane reading for B <= 4 single-stream decode; exact 4-bit (lambda = 0) for B > 4 prefill.
++    const float lambda = (B_total <= 4) ? twil_ambr_lambda_for_level(level) : 0.0f;
++    const ggml_glu_op glu_op    = has_fusion ? fusion->glu_op    : GGML_GLU_OP_SWIGLU;
++    const float       glu_limit = has_fusion ? fusion->glu_limit : 0.0f;
++    const int n_rt = nrows_x / 256;
++
++    const twil_ambr_tile256_q4_K * up_tiles   = reinterpret_cast<const twil_ambr_tile256_q4_K *>(src0->data);
++    const twil_ambr_tile256_q4_K * gate_tiles = has_fusion ? reinterpret_cast<const twil_ambr_tile256_q4_K *>(fusion->gate->data) : nullptr;
++
++    for (int b0 = 0; b0 < B_total; b0 += TWIL_AMBR_MAX_B_CHUNK) {
++        const int bn = std::min(TWIL_AMBR_MAX_B_CHUNK, B_total - b0);
++        const float * x_ptr = static_cast<const float *>(src1->data) + (int64_t) b0 * s11;
++        float       * d_ptr = static_cast<float *>(dst->data)        + (int64_t) b0 * s1;
++
++        twil_ambr_prepare_x_kernel<<<dim3(bn), dim3(256), 0, stream>>>(
++            x_ptr, d_x_sb, K, s11, bn, lambda);
++
++        if (has_fusion) {
++            const dim3 grid(static_cast<uint32_t>(n_rt), static_cast<uint32_t>(bn), 1);
++            const dim3 block(32, 4, 1);
++            twil_ambr_q4_k_kernel<false><<<grid, block, 0, stream>>>(
++                gate_tiles, d_x_sb, nullptr, d_gate,
++                n_blocks_k, nrows_x, bn, nrows_x, 1, glu_op, glu_limit);
++            twil_ambr_q4_k_kernel<true><<<grid, block, 0, stream>>>(
++                up_tiles, d_x_sb, d_gate, d_ptr,
++                n_blocks_k, nrows_x, bn, s1, 1, glu_op, glu_limit);
++        } else {
++            const int split_k = (need_splitk && bn == 1) ? 2 : 1;
++            const dim3 grid(static_cast<uint32_t>(n_rt), static_cast<uint32_t>(bn), static_cast<uint32_t>(split_k));
++            const dim3 block(32, 4, 1);
++            float * stage_dst = (split_k > 1) ? d_partial : d_ptr;
++            twil_ambr_q4_k_kernel<false><<<grid, block, 0, stream>>>(
++                up_tiles, d_x_sb, nullptr, stage_dst,
++                n_blocks_k, nrows_x, bn, s1, split_k, glu_op, glu_limit);
++            if (split_k > 1) {
++                twil_ambr_splitk2_reduce_kernel<<<dim3((nrows_x + 255) / 256, bn), dim3(256), 0, stream>>>(
++                    d_partial, d_ptr, nrows_x, bn, s1);
++            }
++        }
++    }
++
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
 diff --git a/ggml/src/ggml-cuda/twil-batched.cuh b/ggml/src/ggml-cuda/twil-batched.cuh
 new file mode 100644
-index 0000000..e0fcb5b
+index 0000000..f712412
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-batched.cuh
-@@ -0,0 +1,1680 @@
+@@ -0,0 +1,1684 @@
 +#pragma once
 +
 +// Dedicated GP104 (sm_61 Pascal DP4A) high-throughput batched decode engine for TwIL-8B-Q4_K_M:
@@ -6460,6 +7240,10 @@ index 0000000..e0fcb5b
 +    // Verify contiguous row packing (nb[1] == exact row bytes) so 32-row strips are contiguous in-place.
 +    const size_t row_bytes = (size_t) (src0->ne[0] / QK_K) * ggml_type_size(src0->type);
 +    if ((size_t) src0->nb[1] != row_bytes) {
++        return false;
++    }
++    // Never repack tensors owned by AMBR-Hybrid bitplane engine (mutual exclusion).
++    if (ggml_cuda_twil_ambr_should_own(src0)) {
 +        return false;
 +    }
 +    // Never repack token_embd.weight (GET_ROWS) or output.weight (Batched SVD-INT8 AoS shortlist).

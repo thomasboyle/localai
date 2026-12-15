@@ -35,6 +35,7 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
 
+import importlib.util
 import sys
 from pathlib import Path as _PathForUnshadow
 
@@ -44,6 +45,21 @@ sys.path[:] = [
     p for p in sys.path
     if p not in ("", ".") and str(_PathForUnshadow(p).resolve()) != _here
 ]
+
+
+def _load_paad():
+    key = "_localai_paad"
+    if key in sys.modules:
+        return sys.modules[key]
+    paad_path = _PathForUnshadow(_here) / "paad.py"
+    spec = importlib.util.spec_from_file_location(key, paad_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+PAAD = _load_paad()
 
 
 try:  # mcp >= 2
@@ -661,25 +677,73 @@ def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
     return "\n".join(shown) + f"\n[lines {start + 1}-{end} of {total}.{more}]"
 
 
+def _workspace_existing_file(path: str) -> Path:
+    """Resolve an existing file strictly inside the workspace ROOT (never external host paths)."""
+    p = _safe(path)
+    if not p.is_file():
+        raise ToolError(f"File not found in workspace: {path}")
+    return p
+
+
+def _expand_paad_copy(text: str) -> tuple[str, int]:
+    """Expand «COPY:path:L1-L2» / <<COPY:path:L1-L2>> markers from verified workspace read files."""
+    if "COPY:" not in text:
+        return text, 0
+    try:
+        return PAAD.expand_copy_markers(text, _workspace_existing_file, _check_fresh)
+    except ValueError as e:
+        raise ToolError(str(e))
+
+
 # ----------------------------------------------------------------------------- changing files
 @mcp.tool(annotations=DESTRUCTIVE)
 def write_file(path: str, content: str) -> str:
-    """Create a new file or fully replace a read file. Use edit_file for partial changes."""
+    """Create a new file or fully replace a read file. Supports <<COPY:path:L1-L2>> to splice read file lines without re-decoding them. Use edit_file for partial changes."""
     p = _safe(path)
     _check_writable(p)
     _check_fresh(p)
+    content, copied_lines = _expand_paad_copy(content)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     _mark_read(p)
-    return f"Wrote {len(content)} characters to {_rel(p)}" + _lint(p)
+    copy_note = f" (spliced {copied_lines} lines via COPY)" if copied_lines else ""
+    return f"Wrote {len(content)} characters to {_rel(p)}{copy_note}" + _lint(p)
 
 
 @mcp.tool(annotations=EDITS)
-def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-    """Replace exact old_string (without line numbers) with new_string in an existing file. Must be unique unless replace_all=true."""
+def edit_file(
+    path: str,
+    old_string: str = "",
+    new_string: str = "",
+    replace_all: bool = False,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    """Replace exact old_string OR 1-based inclusive line range (start_line..end_line after read_file) with new_string. Supports <<COPY:path:L1-L2>> inside new_string."""
     p = _existing_file(path)
     _check_writable(p)
     text = p.read_text(encoding="utf-8")
+    new_string, copied_lines = _expand_paad_copy(new_string)
+    copy_note = f" (spliced {copied_lines} lines via COPY)" if copied_lines else ""
+
+    # PAAD-Anchor: zero-hash-overhead 1-based line-range edit guarded by _READ_STATE freshness.
+    if start_line is not None or end_line is not None:
+        if start_line is None or end_line is None:
+            raise ToolError("Both start_line and end_line must be provided for line-range edits.")
+        _check_fresh(p)
+        try:
+            updated, replaced_n = PAAD.apply_line_anchor_edit(text, int(start_line), int(end_line), new_string)
+        except ValueError as e:
+            raise ToolError(str(e))
+        if updated == text:
+            raise ToolError("Line-range edit produced identical content; nothing to change.")
+        p.write_text(updated, encoding="utf-8")
+        _mark_read(p)
+        return f"Edited {_rel(p)}: replaced lines {start_line}-{end_line} ({replaced_n} lines){copy_note}." + _lint(p)
+
+    if not old_string:
+        raise ToolError("Provide either non-empty old_string or both start_line and end_line.")
+
     # pc3v: an old_string that matches the file exactly once already proves the model knows that text,
     # so the read-first rule only applies when it does not (iter_pc3u: a 48 s edit was refused, then re-decoded).
     if not (old_string.strip() and text.count(old_string) == 1):
@@ -708,7 +772,7 @@ def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = F
         raise ToolError(f"old_string appears {count} times in {path}. Include more surrounding lines to make it unique, or set replace_all=true.")
     p.write_text(text.replace(old_string, new_string), encoding="utf-8")
     _mark_read(p)
-    return f"Edited {_rel(p)}: replaced {count if replace_all else 1} occurrence(s)." + _lint(p)
+    return f"Edited {_rel(p)}: replaced {count if replace_all else 1} occurrence(s){copy_note}." + _lint(p)
 
 
 @mcp.tool(annotations=SHELL)

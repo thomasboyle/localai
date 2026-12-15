@@ -255,9 +255,14 @@ describe('llama launch environment & args', () => {
     assert.equal(env.GGML_CUDA_TWIL_MMVQ, '9');
     assert.equal(env.GGML_CUDA_TWIL_PREFILL, '1');
     assert.equal(env.GGML_CUDA_TWIL_BATCH_DECODE, '1');
+    assert.equal(env.GGML_CUDA_TWIL_AMBR, '1');
+    const noAmbrEnv = llama.buildChildEnv(base, 'bin', { isTwil: true, twilAmbr: 0, cudaDirs: [] });
+    assert.equal(noAmbrEnv.GGML_CUDA_TWIL_AMBR, undefined);
     const singleEnv = llama.buildChildEnv(base, 'bin', { isTwil: true, twilBatchDecode: false, cudaDirs: [] });
     assert.equal(singleEnv.GGML_CUDA_TWIL_BATCH_DECODE, undefined);
     assert.equal(llama.buildChildEnv(base, 'bin', { cudaDirs: [] }).GGML_CUDA_TWIL_MMVQ, undefined);
+    assert.equal(DEFAULTS.twil_parallel_single_stream, false);
+    assert.equal(DEFAULTS.twil_ambr, 1);
     for (const key of Object.keys(base)) {
       if (key !== 'GGML_CUDA_TWIL_PREFILL' && key !== 'GGML_CUDA_TWIL_BATCH_DECODE') assert.equal(env[key], undefined);
     }
@@ -1033,7 +1038,12 @@ describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orches
     llama.updateRuntimeFromLogLine(rt,
       'TwIL: DP4A batched decode active (sm_61, q4_K, J=24, fused_glu=1, soa32=1, split_k=1, regs=80, local=0B, smem=10752B)');
     llama.updateRuntimeFromLogLine(rt,
+      'TwIL: AMBR-Hybrid bitplane Q4_K active (sm_61, level=1, lambda=0.008, zero-VRAM-overhead, 32B-sector-coalesced)');
+    llama.updateRuntimeFromLogLine(rt,
       'TwIL: Double-DP4A shared-KV FlashAttention active (sm_61, kv=q8_0, W_cap=24, ncols1=20, ncols2=4, kv_rows=1, regs=96, local=0B, smem=39424B)');
+    assert.equal(rt.twilAmbrActive, true);
+    assert.equal(rt.twilAmbrLevel, 1);
+    assert.equal(rt.twilAmbrLambda, 0.008);
     assert.equal(rt.twilShortlistK, 4096);
     assert.equal(rt.twilShortlistMaxB, 32);
     assert.equal(rt.twilShortlistUnionCap, 32768);

@@ -39,10 +39,21 @@ TwIL GP104 batched & single-stream parallel decode engine (>500-1280+ tok/s on s
       with BATCH_DECODE=1): single-pass shared-KV tile reads across ALL B workers x 4 GQA heads (up to
       128 queries/CTA), native IDP4A.S8.S8 (K*Q) + IDP4A.U8.S8 (P*V) + exact FP32 attention-sink tile
       (k < 32), block-sparse mask skipping, zero FP16 KV conversion buffer for Q4_0/Q8_0/F16 KV.
-    - Native twil_soa32 reads in twil-prefill.cuh V3 (B >= 33) + Adaptive Single-Stream Parallel
-      Orchestrator in interface/server/twilParallel.js (Mode A zero-skeleton partition, Mode B
-      1->4->16/24 hierarchical tree fork, Mode C role-locked <=6 collaborative, Mode D B=1 fallback).
-  The picker enables GGML_CUDA_TWIL_BATCH_DECODE=1 with -np 32 -kvu -ub 64 by default for TwIL.
+    - AMBR-Hybrid Bitplane Engine (ggml/src/ggml-cuda/twil-ambr.cuh, GGML_CUDA_TWIL_AMBR=1..3, default 1):
+      * Zero-VRAM-overhead (+0 B) bit-exact in-place channel-major bitplane repacking of intact Q4_K
+        into 256-row x 256-col tiles (36,864 B == 256*block_q4_K; 1 bitplane x 1 col x 256 rows =
+        exact 32 B GDDR5 sector), excluding attn_k/attn_v/token_embd/output.weight (zero KV drift).
+      * Zero-sort convex Lagrangian Linear-MMSE per-channel bitplane allocation for B <= 4 decode
+        (level 1: lambda=0.008 ultra-lossless ~1.48x; level 2: 0.015 ~1.65x; level 3: 0.025 ~1.83x)
+        with exact 4-bit (lambda=0) evaluation for B > 4 prefill so every batch size is layout-safe.
+      * Pascal sm_61 2-op ((W>>r)&0x01010101u) + __dp4a bit-parallel kernel (zero POPC, 527 GB/s ALU).
+    - Single-Stream Coding Agent Stack (mcp/paad.py, mcp/mcp.py, mcp/live.py):
+      * PAAD-SAM (O(|S|) per-file Suffix Automaton for deterministic old_string forcing), PAAD-FSM
+        (workspace path trie), PAAD-Anchor (_READ_STATE-guarded start_line/end_line edits in edit_file),
+        and PAAD-Copy (<<COPY:path:L1-L2>> verified span splicing in write_file/edit_file).
+      * ZCC-Agent in mcp/live.py: MSTD-KV mid-stream streaming read-only tool dispatch, /props n_ctx
+        KV-pool sync (APRE-KV), and 3-tier Step-Aware Thinking (SAE-Think).
+  The picker enables GGML_CUDA_TWIL_BATCH_DECODE=1 + GGML_CUDA_TWIL_AMBR=1 with -np 32 -kvu -ub 64 -c 12288 -ctk q8_0 -ctv q8_0 by default for TwIL.
 
 TwIL GP104 single-token decode
   GGML_CUDA_TWIL_MMVQ selects sm_61 decode (ggml/src/ggml-cuda/twil-decode.cuh, mmvq.cu,

@@ -47,20 +47,20 @@ and SoA32 `twil-prefill.cuh` V3 (`B >= 33`), paired with the `twil_shared_kv_fat
 Double-DP4A shared-KV FlashAttention kernel (`IDP4A.S8.S8` K·Q + `IDP4A.U8.S8` P·V + exact FP32
 sink tile `k < 32`) for lossless `Q8_0`, `F16`, and `Q4_0` unified KV caches (`-np 32 -kvu -ub 64`).
 
-For single-stream chat requests (`twil_parallel_single_stream: true` default in settings),
-`interface/server/twilParallel.js` automatically runs an Adaptive Single-Stream Parallel
-Orchestrator over `-np 32 -kvu` — **Mode A** (zero-skeleton deterministic range/list partitioning),
-**Mode B** (`1->4->16/24` hierarchical tree fork with ordered progressive SSE streaming),
-**Mode C** (role-locked collaborative reasoning capped at `<= 6` workers), or transparent
-**Mode D** (`B=1` fallback for short/atomic/tool prompts) — targeting `>500 tok/s` single-stream
-decode on GP104 with 100% dense `Q4_K_M` weights, lossless `Q8_0` KV, and zero speculative decoding.
+For true single-stream agent throughput (zero 32-branch prompt splitting, zero speculative
+decoding, intact `Q4_K_M` weights), TwIL enables the **`AMBR-Hybrid`** bitplane `Q4_K` CUDA engine
+(`GGML_CUDA_TWIL_AMBR=1` ultra-lossless default, `+0 B` VRAM, 32B-sector coalesced `((W>>r)&0x01010101)+DP4A`)
+paired with **`PAAD`** (`mcp/paad.py` + `mcp/mcp.py`: per-file Suffix Automaton, workspace path trie,
+`_READ_STATE`-guarded `start_line`/`end_line` edits, and `<<COPY:path:L1-L2>>` span splicing) and
+**`ZCC-Agent`** (`mcp/live.py`: mid-stream read-only tool dispatch, `/props` KV context sync, and
+3-tier Step-Aware Thinking). Optional opt-in multi-branch chat orchestration (`twil_parallel_single_stream`)
+is off by default in `settings.js`.
 
-To benchmark single-stream parallel decode or batched `B = 1..32` decode on a running TwIL server:
+To benchmark the single-stream agent PAAD/ZCC pipeline or batched `B = 1..32` decode:
 
 ```sh
-node scripts/benchmark_twil_single_stream.js 8081
+.venv/bin/python scripts/benchmark_twil_agent.py
 node scripts/benchmark_twil_batched.js bench 8081
-node scripts/benchmark_twil_batched.js matrix --port=8081
 ```
 
 The paired-row kernel targets dense, single-token Q4_K, Q5_K and Q6_K

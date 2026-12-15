@@ -78,8 +78,10 @@ function launchArgs(settings) {
 
 function configureEnv(env, mode = 9, opts = {}) {
   if (![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].includes(mode)) throw new Error(`Invalid TwIL MMVQ mode: ${mode}`);
+  const ambrLevel = opts.ambrLevel !== undefined ? Number(opts.ambrLevel) : 1;
+  if (![0, 1, 2, 3].includes(ambrLevel)) throw new Error(`Invalid TwIL AMBR level: ${opts.ambrLevel}`);
   for (const key of Object.keys(env)) {
-    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ|TWIL_PREFILL|TWIL_BATCH_DECODE|TWIL_SHARED_KV_FATTN|TWIL_SHORTLIST|TWIL_PCIE_PCT)$)/i.test(key)) {
+    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ|TWIL_PREFILL|TWIL_BATCH_DECODE|TWIL_SHARED_KV_FATTN|TWIL_AMBR|TWIL_SHORTLIST|TWIL_PCIE_PCT)$)/i.test(key)) {
       delete env[key];
     }
   }
@@ -87,6 +89,7 @@ function configureEnv(env, mode = 9, opts = {}) {
   env.GGML_CUDA_TWIL_MMVQ = String(mode);
   env.GGML_CUDA_TWIL_PREFILL = '1';
   if (opts.batchDecode !== false) env.GGML_CUDA_TWIL_BATCH_DECODE = '1';
+  if (ambrLevel > 0) env.GGML_CUDA_TWIL_AMBR = String(ambrLevel);
   if (opts.sharedKvFattn === false) env.GGML_CUDA_TWIL_SHARED_KV_FATTN = '0';
   if (opts.shortlistK != null) env.GGML_CUDA_TWIL_SHORTLIST = String(opts.shortlistK);
   if (opts.pciePct != null) env.GGML_CUDA_TWIL_PCIE_PCT = String(opts.pciePct);

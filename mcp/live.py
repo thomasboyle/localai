@@ -86,6 +86,24 @@ try:
 except Exception:
     CHECKLIST = None
 
+
+def _load_paad():
+    key = "_localai_paad"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent / "paad.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+try:
+    PAAD = _load_paad()
+except Exception:
+    PAAD = None
+
 _PROJECT_MARKERS = frozenset({
     "package.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "cargo.toml", "go.mod",
     "pom.xml", "build.gradle", "build.gradle.kts", "cmakelists.txt", "makefile", "meson.build",
@@ -105,6 +123,7 @@ _VERIFY_CMD = re.compile(
 
 # pc3o: re-send in-turn reasoning? Off = history grows only by calls/results (no compaction thrash).
 KEEP_REASONING = os.environ.get("LIVE_KEEP_REASONING", "0") == "1"
+SAE_THINK_ENABLED = os.environ.get("LIVE_SAE_THINK", "1") != "0"
 
 LIVE_PROMPT = """Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
 
@@ -243,6 +262,56 @@ def step_think_budget(base: int | None, retry_streak: int) -> int | None:
         return b
     stepped = _RETRY_THINK_BUDGETS[0] if streak == 1 else _RETRY_THINK_BUDGETS[1]
     return min(b, stepped)
+
+
+def _can_midstream_prefetch(idx: int, name: str, tool_calls: list[dict[str, Any]], tools: dict[str, Any]) -> bool:
+    """Return True iff slot `idx` can be safely prefetched mid-stream without RAW/search-skip hazards."""
+    if name not in A.PARALLEL_READS or name in SEARCH_TOOLS:
+        return False
+    t_obj = tools.get(name)
+    if t_obj is None or not bool(getattr(t_obj, "read_only", False)):
+        return False
+    for prev_i in range(idx):
+        if prev_i >= len(tool_calls):
+            return False
+        p_nm = (tool_calls[prev_i].get("function") or {}).get("name") or ""
+        if p_nm not in A.PARALLEL_READS or p_nm in SEARCH_TOOLS:
+            return False
+        p_obj = tools.get(p_nm)
+        if p_obj is None or not bool(getattr(p_obj, "read_only", False)):
+            return False
+    return True
+
+
+def select_sae_think(
+    base: int | None,
+    *,
+    no_think: bool,
+    retry_streak: int,
+    steps_done: int,
+    located: bool,
+    did_edit: bool,
+    verify_state: str,
+    enabled: bool = SAE_THINK_ENABLED,
+) -> tuple[bool, int | None, int]:
+    """Step-Aware 3-Tier Thinking controller (SAE-Think): returns (effective_no_think, budget, tier).
+
+    Tier 0: deterministic follow-ups (post-edit verify run or post-pass final summary) -> direct action.
+    Tier 1: initial locate / search steps before synthesis -> compact 256-token budget.
+    Tier 2: editing, failure debugging, synthesis, or retries -> full stepped budget.
+    """
+    stepped = step_think_budget(base, retry_streak)
+    if no_think or not enabled or stepped is None or stepped < 0:
+        return no_think, stepped, 2
+    if retry_streak > 0 or verify_state == "failed":
+        return False, stepped, 2
+    # Tier 0: after edits when verification just passed (final summary) or needs a direct verify command.
+    if did_edit and verify_state in ("passed", "stale") and steps_done >= 2:
+        return True, 0, 0
+    # Tier 1: initial locate / broad read before entering synthesis/edit phase.
+    if not did_edit and (steps_done <= 1 or not located):
+        return False, min(stepped, 256), 1
+    return False, stepped, 2
 
 
 def think_head(text: str, n: int = 15) -> list[str]:
@@ -1179,6 +1248,7 @@ async def stream_async(
     iteration: int,
     simulate: bool = False,
     client: httpx.AsyncClient | None = None,
+    on_tool_call_ready: Callable[[int, str, str, str], None] | None = None,
 ) -> None:
     """Stream one completion into `result` (filled in place, so a cancelled call still leaves the
     partial text behind). Cancelling the awaiting task closes the connection, which makes
@@ -1222,6 +1292,7 @@ async def stream_async(
         payload["reasoning_format"] = "deepseek"
 
     splitter = A.ThinkSplitter()
+    tc_fsm = PAAD.IncrementalToolCallFSM() if (on_tool_call_ready and PAAD is not None) else None
     last_timings = 0.0
 
     def push(parts: list[tuple[str, str]]) -> None:
@@ -1299,6 +1370,15 @@ async def stream_async(
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += fn["arguments"]
                             _ga = slot["function"]["arguments"]
+                            if tc_fsm is not None and slot["function"]["name"]:
+                                parsed_ready = tc_fsm.feed(idx, fn["arguments"], _ga)
+                                if parsed_ready is not None:
+                                    if not slot["id"]:
+                                        slot["id"] = f"call_{uuid.uuid4().hex[:8]}"
+                                    try:
+                                        on_tool_call_ready(idx, slot["id"], slot["function"]["name"], _ga)
+                                    except Exception:
+                                        pass
                             if len(_ga) > 6000 and len(_ga) % 1000 < len(fn["arguments"]):
                                 _tail = _ga[-200:]
                                 if _tail.strip() and _ga.count(_tail) >= 4:
@@ -1373,6 +1453,7 @@ class LiveSession:
         self.detector = ERRFEED.RepeatDetector() if ERRFEED else None
         self._orig_text: dict[str, str] = {}     # file text before its first edit this burst (checklist diff)
         self._verify_state = "none"              # none | passed | failed | stale
+        self._ctx_synced = False                 # APRE-KV: synced cfg.ctx against llama-server /props once
         self._verify_out: list[str] = []
         self._preload_text = ""   # always empty now; kept so the checklist context code is unchanged
         self._burst_user_seen = False
@@ -2534,7 +2615,7 @@ class LiveSession:
         schemas = {n: t.schema for n, t in self.toolbox.tools.items()}
         return A.extract_text_calls(content or "", schemas)
 
-    async def _run_tool(self, name: str, raw: str, call_id: str) -> tuple[str, bool]:
+    async def _run_tool(self, name: str, raw: str, call_id: str, *, is_prefetch: bool = False) -> tuple[str, bool]:
         tool = self.toolbox.tools.get(name)
         if tool is None:
             return f"Unknown tool '{name}'. Available: {', '.join(sorted(self.toolbox.tools))}.", True
@@ -2675,6 +2756,8 @@ class LiveSession:
             self.emit({"type": "stalled", "idle_s": self.tool_limit, "what": "tool", "id": call_id})
             text, is_err = f"This tool ran longer than {self.tool_limit:g}s and was abandoned. Try a narrower or faster command.", True
         except asyncio.CancelledError:
+            if is_prefetch:
+                raise
             if self._stop:  # explicit interrupt: abandon the tool
                 text, is_err = "Interrupted by the user before this finished.", True
             else:
@@ -2734,6 +2817,29 @@ class LiveSession:
                    "status": ("error" if is_err else "ok"), "ms": ms})
         return text, is_err
 
+    async def _sync_server_ctx(self) -> None:
+        """APRE-KV: sync cfg.ctx upward to llama-server's actual /props n_ctx so 12K+ unified KV
+        pools are used without premature mid-loop compactions."""
+        if self._ctx_synced or self.simulate:
+            return
+        self._ctx_synced = True
+        try:
+            base = re.sub(r"/v1/?$", "", str(self.cfg.url or "").rstrip("/"))
+            if not base:
+                return
+            client = self._get_http_client()
+            resp = await client.get(base + "/props", timeout=2.0)
+            if resp.status_code != 200:
+                return
+            data = resp.json()
+            n_ctx = int((data.get("default_generation_settings") or {}).get("n_ctx") or data.get("n_ctx") or 0)
+            cur = int(getattr(self.cfg, "ctx", 8192) or 8192)
+            if n_ctx > cur:
+                self.cfg.ctx = n_ctx
+                self._log({"type": "ctx_synced", "old_ctx": cur, "n_ctx": n_ctx})
+        except Exception:
+            pass
+
     async def _run(self) -> None:
         """One burst of work: runs until the model has nothing left to do and nothing is queued."""
         self._steps_done = 0
@@ -2741,6 +2847,7 @@ class LiveSession:
         self._gap_retry = 0
         if not self._stop:
             self._new_burst_state()
+        await self._sync_server_ctx()
         acted = False
         final_text = ""
         t_start = time.monotonic()
@@ -2763,17 +2870,57 @@ class LiveSession:
                 self._steps_done += 1
                 # Tool list stays stable until a lockout or a low-signal prompt removes tools.
                 tool_specs = self._active_specs()
-                think_budget = step_think_budget(self.think_budget, getattr(self, "_tool_retry_streak", 0))
+                eff_no_think, think_budget, think_tier = select_sae_think(
+                    self.think_budget,
+                    no_think=self.cfg.no_think,
+                    retry_streak=getattr(self, "_tool_retry_streak", 0),
+                    steps_done=self._steps_done,
+                    located=bool(self.ledger.located),
+                    did_edit=bool(self.ledger.did_edit),
+                    verify_state=str(self._verify_state or "none"),
+                )
+                # MSTD-KV: dispatch safe non-search read-only tool calls the millisecond their JSON closes
+                # mid-stream, ONLY when every preceding call (0..idx-1) is also a safe non-search read-only
+                # tool (eliminating any Read-After-Write or skipped-search side-effect hazard!).
+                self._call_digests.clear()
+                prefetched: dict[str, asyncio.Task] = {}
+
+                def _on_midstream_call(idx: int, cid: str, nm: str, raw_a: str) -> None:
+                    if self._stop or len(prefetched) >= A.MAX_PARALLEL_READS or cid in prefetched:
+                        return
+                    if not _can_midstream_prefetch(idx, nm, result.tool_calls, self.toolbox.tools):
+                        return
+                    try:
+                        parsed = json.loads(raw_a or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        return
+                    if not isinstance(parsed, dict):
+                        return
+                    if self.ledger.gate(nm, parsed) is not None:
+                        return
+                    prefetched[cid] = asyncio.ensure_future(self._run_tool(nm, raw_a, cid, is_prefetch=True))
+                    self.emit({"type": "tool_prefetch", "id": cid, "name": nm, "iteration": self._steps_done})
+
+                async def _cancel_prefetched() -> None:
+                    for t in list(prefetched.values()):
+                        if not t.done():
+                            t.cancel()
+                    if prefetched:
+                        await asyncio.gather(*prefetched.values(), return_exceptions=True)
+                    prefetched.clear()
+
                 self.gen_task = asyncio.ensure_future(stream_async(
                     result, self.cfg.url, model=self.cfg.model, messages=self._view(),
                     tools=tool_specs or None, temperature=self.cfg.temperature,
                     max_tokens=self.cfg.max_tokens,
-                    no_think=self.cfg.no_think,
+                    no_think=eff_no_think,
                     think_budget=think_budget, on_event=self.emit, iteration=self._steps_done,
-                    simulate=self.simulate, client=None if self.simulate else self._get_http_client()))
+                    simulate=self.simulate, client=None if self.simulate else self._get_http_client(),
+                    on_tool_call_ready=_on_midstream_call))
                 try:
                     await self.gen_task
                 except asyncio.CancelledError:
+                    await _cancel_prefetched()
                     if self._stalled and not self._stop:
                         # The model went silent. Retry once, then hand control back with state intact.
                         self._stalled = False
@@ -2807,13 +2954,15 @@ class LiveSession:
                     pass
                 self.emit({"type": "step_stats", "n": self._steps_done, "content_chars": len(result.content),
                            "reasoning_chars": len(result.reasoning), "finish": result.finish,
-                           "think_budget": think_budget,
+                           "think_budget": think_budget, "think_tier": think_tier,
+                           "prefetched_calls": len(prefetched),
                            "calls": [c["function"]["name"] for c in result.tool_calls],
                            "prompt_n": tm.get("prompt_n"), "cache_n": tm.get("cache_n"),
                            "prompt_ms": tm.get("prompt_ms"), "predicted_n": tm.get("predicted_n"),
                            "predicted_ms": tm.get("predicted_ms"), "tok_s": tm.get("predicted_per_second"),
                            "usage": result.usage if isinstance(getattr(result, "usage", None), dict) else None})
                 if result.error:
+                    await _cancel_prefetched()
                     self.emit({"type": "error", "error": result.error, "turn_id": self._burst_id})
                     final_text = f"[model error] {result.error}"
                     break
@@ -2845,6 +2994,8 @@ class LiveSession:
                 self.events.append(assistant)
 
                 if not calls:
+                    if prefetched:
+                        await _cancel_prefetched()
                     if self.pending:      # something arrived as the model finished: answer that too
                         continue
                     if not content.strip():
@@ -2880,7 +3031,6 @@ class LiveSession:
                 step_ok = False
                 step_err = False
                 bad_calls = getattr(self, "_bad_calls", set())
-                self._call_digests.clear()
 
                 def _can_parallel_ro(call_obj: dict) -> bool:
                     if call_obj["id"] in bad_calls:
@@ -2924,11 +3074,18 @@ class LiveSession:
                     self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
                                         "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
 
+                async def _await_or_run(bc: dict) -> tuple[str, bool]:
+                    cid = bc["id"]
+                    if cid in prefetched:
+                        return await prefetched.pop(cid)
+                    return await self._run_tool(bc["function"]["name"], bc["function"]["arguments"], cid)
+
                 idx_c = 0
                 while idx_c < len(calls):
                     if self._stop:
+                        await _cancel_prefetched()
                         break
-                    # Run contiguous batches of independent read-only calls concurrently.
+                    # Run contiguous batches of independent read-only calls concurrently (reusing MSTD-KV prefetched tasks!).
                     if _can_parallel_ro(calls[idx_c]):
                         j = idx_c + 1
                         while j < min(len(calls), idx_c + A.MAX_PARALLEL_READS) and _can_parallel_ro(calls[j]):
@@ -2936,10 +3093,7 @@ class LiveSession:
                         if j - idx_c >= 2:
                             batch = calls[idx_c:j]
                             self.set_state("tool", tool=batch[0]["function"]["name"])
-                            batch_res = await asyncio.gather(*(
-                                self._run_tool(bc["function"]["name"], bc["function"]["arguments"], bc["id"])
-                                for bc in batch
-                            ))
+                            batch_res = await asyncio.gather(*(_await_or_run(bc) for bc in batch))
                             for bc, (btxt, berr) in zip(batch, batch_res):
                                 _record_tool_event(bc, bc["function"]["name"], bc["function"]["arguments"], btxt, berr)
                             idx_c = j
@@ -2956,6 +3110,14 @@ class LiveSession:
                             cmd = ""
                         explore = is_explore_command(str(cmd))
                     if explore and ran_locate:
+                        if c["id"] in prefetched:
+                            t_drop = prefetched.pop(c["id"])
+                            if not t_drop.done():
+                                t_drop.cancel()
+                            try:
+                                await t_drop
+                            except asyncio.CancelledError:
+                                pass
                         text = ("[harness] Skipped extra search in this reply. "
                                 "read_file a cited path from the first result.")
                         step_err = True
@@ -2963,6 +3125,14 @@ class LiveSession:
                                             "_meta": {"name": name, "digest": "skipped extra search"}})
                         continue
                     if c["id"] in bad_calls:
+                        if c["id"] in prefetched:
+                            t_bad = prefetched.pop(c["id"])
+                            if not t_bad.done():
+                                t_bad.cancel()
+                            try:
+                                await t_bad
+                            except asyncio.CancelledError:
+                                pass
                         text = (f"[harness] Your {name} call was cut off (finish={result.finish}) before its arguments "
                                 "were complete, so nothing was run or written. Write less per call: keep the code "
                                 "compact, or write the core of the file first and add the rest with edit_file.")
@@ -2972,10 +3142,12 @@ class LiveSession:
                         step_err = True
                         continue
                     self.set_state("tool", tool=name)
-                    text, is_err = await self._run_tool(name, raw_args, c["id"])
+                    text, is_err = await _await_or_run(c)
                     if explore:
                         ran_locate = True
                     _record_tool_event(c, name, raw_args, text, is_err)
+                if prefetched:
+                    await _cancel_prefetched()
                 # Tool results for skipped calls must still exist, or the next request is malformed.
                 answered = {m.get("tool_call_id") for m in self.events if m["role"] == "tool"}
                 for c in calls:

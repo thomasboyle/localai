@@ -670,6 +670,7 @@ function buildChildEnv(baseEnv, binDir, {
   isTwil = false,
   twilMmvq,
   twilBatchDecode,
+  twilAmbr,
   isInkling = false,
   disableCudaGraphs = false,
   allowPascalGraphs = false,
@@ -692,7 +693,7 @@ function buildChildEnv(baseEnv, binDir, {
   cudaDirs = null,
 } = {}) {
   const childEnv = { ...(baseEnv || {}) };
-  if (isTwil) twil.configureEnv(childEnv, twilMmvq, { batchDecode: twilBatchDecode });
+  if (isTwil) twil.configureEnv(childEnv, twilMmvq, { batchDecode: twilBatchDecode, ambrLevel: twilAmbr });
   const sep = platform === 'win32' ? ';' : ':';
 
   if (isInkling) {
@@ -972,6 +973,14 @@ function updateRuntimeFromLogLine(runtime, line) {
     if (bmaxMatch) runtime.twilShortlistMaxB = Number(bmaxMatch[1]);
     const unionMatch = s.match(/union_cap=(\d+)/);
     if (unionMatch) runtime.twilShortlistUnionCap = Number(unionMatch[1]);
+    return;
+  }
+
+  const twilAmbr = s.match(/TwIL: AMBR-Hybrid bitplane Q4_K active \(sm_61, level=(\d+), lambda=([\d.]+)/);
+  if (twilAmbr) {
+    runtime.twilAmbrActive = true;
+    runtime.twilAmbrLevel = Number(twilAmbr[1]);
+    runtime.twilAmbrLambda = Number(twilAmbr[2]);
     return;
   }
 
@@ -1550,6 +1559,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       isTwil,
       twilMmvq: settings.twil_mmvq,
       twilBatchDecode: settings.twil_batch_decode,
+      twilAmbr: settings.twil_ambr,
       isInkling: inklingInfo.isInkling,
       disableCudaGraphs,
       allowPascalGraphs,
