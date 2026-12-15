@@ -206,7 +206,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
     if (cached.tensorTableOffset != null) {
       const fd = fs.openSync(filePath, 'r');
       try {
-        const inklingLayout = parseTensorLayout(
+        const tensorLayout = parseTensorLayout(
           fd,
           st.size,
           maxBytes,
@@ -215,7 +215,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
           cached.meta.loopStart,
           cached.meta.loopEnd
         );
-        const upgraded = { ...cached.meta, inklingLayout };
+        const upgraded = { ...cached.meta, tensorLayout };
         cached.meta = upgraded;
         cached.withLayout = true;
         return upgraded;
@@ -387,9 +387,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
     const loopCount = num(kv[p + 'loop.count'] ?? kv[p + 'loop_count']);
     const isMoE = Boolean(expertCount && expertCount > 0);
 
-    let inklingLayout = null;
+    let tensorLayout = null;
     if (includeTensorLayout) {
-      inklingLayout = parseTensorLayout(fd, st.size, maxBytes, tensorTableOffset, nTensors, loopStart, loopEnd, buf, n);
+      tensorLayout = parseTensorLayout(fd, st.size, maxBytes, tensorTableOffset, nTensors, loopStart, loopEnd, buf, n);
     }
     const embeddedMtp = scanEmbeddedMtp(fd, st.size, tensorTableOffset, nTensors, buf, n);
 
@@ -416,7 +416,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
       isMoE,
       hasEmbeddedMtp: embeddedMtp,
       parameterCount: num(kv['general.parameter_count']),
-      inklingLayout,
+      tensorLayout,
     };
 
     if (metaCache.size >= META_CACHE_MAX) {
@@ -432,15 +432,6 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { includeTensorLayo
     return result;
   } finally {
     fs.closeSync(fd);
-  }
-}
-
-function readInklingWeightLayout(filePath) {
-  try {
-    const meta = readGgufMeta(filePath, 96 * 1024 * 1024, { includeTensorLayout: true });
-    return meta ? meta.inklingLayout : null;
-  } catch {
-    return null;
   }
 }
 
@@ -569,7 +560,6 @@ function summarizeModel(filePath, fileSize, fileName, stat = null) {
 
 module.exports = {
   readGgufMeta,
-  readInklingWeightLayout,
   hasEmbeddedMtp,
   estimateKvMib,
   estimateMoeGpuFit,

@@ -81,7 +81,7 @@ function configureEnv(env, mode = 9, opts = {}) {
   const ambrLevel = opts.ambrLevel !== undefined ? Number(opts.ambrLevel) : 1;
   if (![0, 1, 2, 3].includes(ambrLevel)) throw new Error(`Invalid TwIL AMBR level: ${opts.ambrLevel}`);
   for (const key of Object.keys(env)) {
-    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ|TWIL_PREFILL|TWIL_BATCH_DECODE|TWIL_SHARED_KV_FATTN|TWIL_AMBR|TWIL_SHORTLIST|TWIL_PCIE_PCT)$)/i.test(key)) {
+    if (/^(LLAMA_ARG_|GGML_CUDA_(DISABLE_GRAPHS|TWIL_MMVQ|TWIL_PREFILL|TWIL_BATCH_DECODE|TWIL_SHARED_KV_FATTN|TWIL_AMBR|TWIL_SHORTLIST|TWIL_PCIE_PCT)$)/i.test(key)) {
       delete env[key];
     }
   }

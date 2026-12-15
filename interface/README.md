@@ -34,7 +34,7 @@ when `twil_batch_decode: false` single-stream mode is selected).
 For an existing CUDA build directory after updating the source:
 
 ```sh
-cmake --build llama.cpp/build-cuda-inkling2 --config Release --target llama-server
+cmake --build llama.cpp/build-cuda --config Release --target llama-server
 ```
 
 With `GGML_CUDA_TWIL_BATCH_DECODE=1` (default), TwIL repacks `Q4_K`/`Q6_K` layer weights

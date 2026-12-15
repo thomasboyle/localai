@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const twil = require('./twil');
+const inkling2 = require('./inkling2');
 const { summarizeModel, estimateKvMib, estimateMoeGpuFit } = require('./ggufMeta');
 
 function isMmproj(name) {
@@ -44,7 +45,7 @@ function walkGguf(dir, out = []) {
 
 function pairMmproj(files, opts = {}) {
   const mmprojs = files.filter((f) => isMmproj(f.name));
-  const models = files.filter((f) => !isMmproj(f.name) && !isVocabOnly(f.name, f.size) && !/^mtp-/i.test(f.name));
+  const models = files.filter((f) => !isMmproj(f.name) && !isVocabOnly(f.name, f.size) && !/^mtp-/i.test(f.name) && !/^dspark[-_]?inkling/i.test(f.name));
   const ctx = Number(opts.contextSize) || 32768;
   const ctk = opts.ctk || 'q8_0';
   const ctv = opts.ctv || 'q4_0';
@@ -58,9 +59,29 @@ function pairMmproj(files, opts = {}) {
     if (!paired && !isTwil) paired = mmprojs.find((p) => p.dir === m.dir);
     const summary = summarizeModel(m.path, m.size, m.name, m.mtimeMs != null ? { size: m.size, mtimeMs: m.mtimeMs } : null);
     const meta = summary.meta;
+    const isInkling2Mini = !isTwil && inkling2.matches(meta, m.path);
     let fit = null;
     if (isTwil) {
       fit = { note: 'TwIL GP104 CUDA: full offload required' };
+    } else if (isInkling2Mini) {
+      const plan = inkling2.chooseGpuPlan({
+        freeVramMib: vramMib,
+        ctx,
+        layout: meta && meta.tensorLayout ? meta.tensorLayout : null,
+        dsparkPath: inkling2.findDsparkDraft(m.path),
+        specMode: opts.inkling2SpecMode || 'ngram',
+      });
+      fit = {
+        vramMib,
+        contextSize: ctx,
+        kvType: 'f16',
+        kvMib: plan.kvMib,
+        coreN: plan.coreN,
+        maxCore: plan.maxCore,
+        opOffload: plan.opOffload,
+        estCudaMib: plan.estCudaMib,
+        note: `Inkling 2 Mini lossless (F16 KV): static core${plan.coreN}/${plan.maxCore} on GPU (${plan.opOffload ? '--op-offload' : '--no-op-offload'} -ub 256)`,
+      };
     } else if (meta && meta.isMoE) {
       fit = estimateMoeGpuFit(meta, m.size, {
         fileName: m.name,
@@ -87,20 +108,16 @@ function pairMmproj(files, opts = {}) {
           : `fit will pack layers after ${ctx} KV`,
       };
     }
-    const isInkling = Boolean(
-      (meta && /^inkling2/i.test(String(meta.architecture || ''))) ||
-      /inkling/i.test(m.name)
-    );
     return {
       path: m.path,
       name: m.name,
       size: m.size,
       sizeGB: Math.round((m.size / (1024 ** 3)) * 100) / 100,
       isTwil,
+      isInkling2Mini,
       mmproj: paired ? paired.path : null,
       visionCapable: Boolean(paired),
       architecture: meta ? meta.architecture : null,
-      isInkling,
       layers: meta ? meta.layers : null,
       isMoE: Boolean(meta && meta.isMoE),
       expertCount: meta ? meta.expertCount : 0,

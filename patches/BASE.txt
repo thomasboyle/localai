@@ -1,17 +1,12 @@
 llama.cpp
   remote: https://github.com/ggml-org/llama.cpp.git
-  branch: inkling2-opt (tracks origin/master)
+  branch: twil-opt (tracks origin/master)
   commit: 45ada8cc3e2eb2793907eeb4a05acb1e61412036
   patch: llama.cpp.patch
 
 Upstream master (45ada8cc3, 2026-12-14) already includes:
-  - #33256 (split-local host weight copies -> ~8.5x smaller CUDA0 compute buffer on inkling2_loop, unlocks --op-offload + -ub 1024/2048 on 8 GB GPUs)
-  - #33963 (in-graph CUDA MoE cache lookup & overlapped async fill for ubatch <= 8, removing 48 per-layer host syncs/token)
-  - #33726 (fused Inkling 2 relative-position bias CUDA kernel)
-  - #33925 & #34098 (in-place Inkling 2 loop-controller inputs/outputs, also fixing #34369)
   - #34122 (fused RMS_NORM*w -> q8_1 scratch, eliminating ~60% of quantize_q8_1 launches)
   - #31234 (in-tile q4_0/q8_0 KV dequantization in Flash Attention, tested on sm_61)
-  - #32218 (Inkling 2 DSpark Markov-RNN speculative decoding)
 
 TwIL GP104 batched & single-stream parallel decode engine (>500-1280+ tok/s on sm_61)
   GGML_CUDA_TWIL_BATCH_DECODE=1 selects the dedicated sm_61 Tile-SoA32 + skinny DP4A batched
@@ -93,40 +88,39 @@ TwIL GP104 prefill engine
     - Fused Granite residual SCALE + ADD (scale_add_f32_vec4) eliminating 80 scale launches/pass.
   The picker sets GGML_CUDA_TWIL_PREFILL=1 for TwIL only; decode (batch <= 8) remains on MMVQ.
 
-Inkling 2 CUDA kernels & GP104 + MoE-cache patches
-  kernels/inkling2.cu
-  kernels/inkling2.cuh
-  patches/llama.cpp.patch includes:
-    - PR #33130 + #34577 + cpu_share staging fix + 2x VRAM efficiency stack (src/llama-moe-cache.cpp, common/arg.cpp: deduplicate shared physical expert banks across inkling2_loop passes -> 3x effective cache slots & cross-pass hits; CUDA negative-slot skip `n_zero=0` reclaiming ~110-150 MiB of dead zero-slot VRAM and zeroing GDDR5 waste; `LLAMA_MOE_CACHE_BORROW_TOKENS` cap (default 2) reclaiming ~300-350 MiB of trapped `-ub 2048` compute scratch from 31-token reserve; Persistent-Core-First borrowing keeping 3x looped core layers in dedicated VRAM for 3x D2D prefill reuse & zero post-prefill wipe when `gs.n_slots > n_fit`; multi-group tiered borrow + `--moe-cache-mib -1` borrow-only mode)
-    - PR #33473 + inkling2_loop alias tracking (repurpose idle -ub 1024/2048 prefill compute scratch buffer as extra MoE cache during decode)
-    - Dual Copy Engine async DMA overlap (ggml/src/ggml-backend.cpp, ggml/src/ggml-backend-impl.h, ggml/src/ggml-cpu/ggml-cpu.cpp, ggml/src/ggml-cuda/common.cuh, ggml/src/ggml-cuda/ggml-cuda.cu):
-      * Copy Engine #1 (H2D `host_copy_stream`): opt-in via `GGML_SCHED_HOST_PREFETCH=1` (default OFF on WDDM where cross-stream events flush KMD queues and cost ~10% prefill; useful on Linux / TCC).
-      * Copy Engine #2 (D2H `d2h_copy_stream`): always-on dedicated non-blocking D2H stream for GPU->Host activation prefetches during hybrid CPU+GPU decode (full-duplex PCIe).
-    - PR #34150 (avoid extra logit copy for Inkling 2 padded vocab)
-    - ggml/src/ggml-cuda/inkling2.cu (GP104-tuned situ, short_conv, depth_mix, and F32/F16/BF16/Q8_0 loop_ctrl merged with upstream #33726 rel_bias, #33925/#34098 strided/in-place loop_ctrl, and #34513 fusion)
-    - ggml/src/ggml-cuda/common.cuh (branchless IEEE-754 ue4m3 & f8_e4m3 -> FP32 replacing slow Pascal libm ldexpf() in NVFP4 MMQ/MMVQ)
-    - ggml/src/ggml-cuda/vecdotq.cuh & mmq-load-tiles.cuh (sign-symmetric `get_int_nvfp4_fast` cutting Pascal sm_61 quarter-rate `__byte_perm` PRMT ops in half 8->4 with 0 table loads + single 32-bit scale load + hoisted q8_1 scale + FMA in `vec_dot_nvfp4_q8_1` & `ggml_cuda_mmq_load_tiles_nvfp4`, 100% bit-exact for both prefill and decode)
-    - ggml/src/ggml-cuda/mmvq.cu (2-row-per-block NVFP4 decode on Pascal sm_61 + batch cap 4->5)
-    - ggml/src/ggml-cuda/fattn.cu & fattn-vec.cuh (in-place Q4_0 KV vec attention for T<=8 indexed-bias spec decode)
-    - ggml/src/ggml-cuda/norm.cu (single-pass register-resident float4 l2_clip_f32_reg128)
-    - ggml/src/ggml-cpu/* (AVX2 NVFP4, Q8_0, and Q5_K multi-row GEMV / multi-col strip GEMM CPU MoE offload with prefetch, static 4-row-aligned T=1 GEMV partitioning with zero atomic contention, skip src1 quant for -1/masked experts, and AVX2+FMA vectorized ggml_vec_tanh_f32 / ggml_vec_sigmoid_f32 for CPU SiTU)
-    - Cache-Aware Dynamic-k & GPU-Native Decode k_eff Routing (src/llama-moe-cache.cpp, src/llama-moe-cache.h, src/llama-graph.cpp):
-      * Zero-sync `#33963` in-graph device LRU/fill enabled on BOTH dedicated AND borrowed groups AND on per-expert scaled `NVFP4` groups (mirrors ~27 KiB of per-expert `F32` scales into a pinned `CUDA_Host` buffer so `ggml_internal_cache_fill` fills `scale_banks` directly on GPU with zero host syncs; also enables `neg_skip` `n_zero=0` on weight-scaled NVFP4 groups and `LLAMA_MOE_CACHE_SINGLE_PASS` single-pass lookup).
-      * In-graph GPU Cache-Affinity & Warm-Lock Hit-Only Routing (`LLAMA_MOE_CACHE_AFFINITY_BONUS` / `LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM`): fused into a single ~2 us CUDA kernel (`ggml_internal_cache_bias` in `ggml/src/ggml-cuda/internal-ops.cu`, collapsing 9 ops/layer -> 1) that counts resident experts in `g.dev.map` and applies soft/warm-lock bias while keeping router `weights` unbiased.
-      * Same-stream `#33963` mode (`GGML_CUDA_CACHE_SAME_STREAM=1` in `ggml/src/ggml-cuda/internal-ops.cu`): runs `cache_fill` and `cache_book` directly on `ctx.stream()` to eliminate hundreds of Windows WDDM cross-stream `cudaStreamWaitEvent` KMD flushes/token and produce a pure single-stream Pascal CUDA Graph.
-      * Fast 2-micro-kernel warm-locked MoE router & direct VRAM slot lookup (`LLAMA_MOE_CACHE_FAST_WARM_ROUTE=1` in `internal-ops.cu`, `llama-moe-cache.cpp`, `llama-graph.cpp`): collapses all 14 router + `#33963` assign/fill/book ops per layer into 2 tiny GPU kernels (~3 us total, -576 kernels/token at 48L) on prefill-warmed dedicated caches.
-      * GPU-native decode-only expert budgets (`LLAMA_MOE_DECODE_K`, `_CORE`, `_OUTER`, `_PASS0`, `_PASS1`, `_GPU`, `_GPU_PASS0`) directly in `ggml_argsort_top_k` with automatic exact renormalization.
-      * Fused single-pass AVX2+FMA CPU `SiTU` (`ggml_map_custom2` in `src/llama-graph.cpp`, collapsing 9 ops/barriers -> 1 on pure-CPU decode layers).
-    - Opt-in Pascal `sm_61` CUDA Graphs & NVFP4 Scale-Fold Fusion (`ggml/src/ggml-cuda/ggml-cuda.cu`, `graph.cuh`, `fusion.cu`):
-      * `GGML_CUDA_ALLOW_PASCAL_GRAPHS=1`: captures contiguous GPU splits into a single `cudaGraphLaunch` (also overrides inherited `GGML_CUDA_DISABLE_GRAPHS` and ignores `=0`).
-      * `GGML_CUDA_ALLOW_PASCAL_FUSION=1`: unlocks `ggml_cuda_should_fuse_mul_mat_vec_q` on Pascal `sm_61`, folding NVFP4 per-tensor/per-expert weight scales directly into `mul_mat_vec_q` (`mm.cu`) and eliminating ~350+ separate scale kernels/token (100% lossless).
-    - Exact 2-Stage Coarse-to-Fine `Q8_0` LM-Head Shortlist & Lossless Unpadded Output Slice (`ggml/src/ggml-cuda/internal-ops.cu`, `src/models/inkling2.cpp`):
-      * Always slices `model.output` to `hparams.n_vocab_unpadded` rows before `build_lora_mm` (100% lossless elimination of padded vocab rows).
-      * `LLAMA_OUTPUT_SHORTLIST_K` (e.g. `4096`): builds a one-time coalesced `F16 [128, V]` Rademacher Count-Sketch of `Q8_0` `output.weight` (~48 MiB), scores all `V` tokens (~0.22 ms), picks `>= K` candidates via L2 histogram, and computes exact full-precision `Q8_0` dot products for every candidate (~0.06 ms) — cutting `output_head` from `469 MiB / 2.40 ms` -> `~0.32 ms` with 100% vocab coverage and full CUDA-graph compatibility.
-      * `LLAMA_INKLING_SKIP_MOE_PASS0=1`: optional decode-only skip of Pass-0 routed MoE while keeping all 48 virtual layers' attention, KV, `short_conv`, `depth_mix`, and `loop_ctrl` intact.
-    - Test-time Looped-Transformer Depth Scaling (`src/models/inkling2-loop.cpp`):
-      * `LLAMA_INKLING_LOOP_PASSES` (`1` or `2`; default `3`): overrides `n_passes` before KV/short-conv slot allocation so prefill and decode states stay 100% consistent; when `n_passes == 1`, passes `TENSOR_SKIP` on unused F32 `loop_layers` to reclaim `+108.42 MiB` VRAM (plus `-172 MiB` KV savings), unlocking `core8`/`core9` static GPU core layers and `50+ tok/s` decode on GP104.
-    - Note: Pascal CUDA graphs remain disabled by default (upstream < VOLTA gate); opt in via `GGML_CUDA_ALLOW_PASCAL_GRAPHS=1`.
+Pascal CUDA graphs
+  ggml/src/ggml-cuda/ggml-cuda.cu, ggml/src/ggml-cuda/graph.cuh:
+    - Pascal CUDA graphs remain disabled by default (upstream < VOLTA gate); opt in via
+      GGML_CUDA_ALLOW_PASCAL_GRAPHS=1 (set by both TwIL and Inkling 2 Mini GP104 profiles).
+
+Inkling 2 Mini 100%-lossless single-chat decode stack (i9-9900K + 32GB DDR4-3200 + GTX 1070 Ti 8GB)
+  Zero reduced quants (unquantized F16 KV default) and 0-ULP bit-exact upstream arithmetic:
+    - Pascal sm_61 bit-exact NVFP4 CUDA kernels (ggml/src/ggml-cuda/vecdotq.cuh,
+      mmq-load-tiles.cuh, mmvq.cu, mm.cu): carry-safe 4-PRMT get_int_nvfp4_fast + single 32-bit
+      scale load preserving exact upstream FMA order, T=1 2-row NVFP4 mul_mat_id on sm_61
+      (GGML_CUDA_CC_DP4A), conditional bias guard for signed-zero parity, and narrow opt-in
+      GGML_CUDA_ALLOW_PASCAL_FUSION=1 NVFP4 per-expert F32 scale fold inside ggml_cuda_mul_mat_id.
+    - Dual Copy Engine D2H activation prefetch + bounded WDDM spin-poll (ggml/src/ggml-backend*,
+      ggml/src/ggml-cuda/common.cuh, ggml-cuda.cu, ggml-cpu.cpp): dedicated non-blocking
+      d2h_copy_stream (Copy Engine #2) for hybrid GPU->CPU activation handoff, host weight
+      prefetch OFF by default on WDDM (GGML_SCHED_HOST_PREFETCH=0), and opt-in bounded
+      cudaEventQuery/cudaStreamQuery spin-poll (GGML_CUDA_WDDM_SPIN_US=2000) falling back to
+      blocking sync with zero idle CPU burn or deadlock risk.
+    - Stock-order 0-ULP bit-exact AVX2+FMA CPU MoE overhaul (ggml/src/ggml-cpu/quants.h,
+      arch/x86/quants.c, ggml-cpu.c, src/llama-graph.cpp): 4x1 GEMV + stripN (T=2..8) GEMM
+      for NVFP4 & Q8_0 and 2x1 GEMV + 2-row-blocked stripN GEMM for Q5_K preserving exact stock
+      per-column FMA order with post-hsum fused scalar/per-expert scale, row-parallel src1
+      quantization fixing cross-core false sharing & skipping -1 ids, zero-atomic static
+      4-row-aligned bands for T=1..8, exact tanhf/expf fused CPU SiTU, and exact non-FMA
+      left-to-right fused CPU MoE weighted-sum (8x smaller CPU->GPU H2D activation transfer).
+    - Lossless Inkling 2 output & speculative decoding (src/models/inkling2.cpp, common/common.h,
+      tools/server/server-context.cpp, common/speculative.cpp, src/models/dspark.cpp): skip
+      redundant T=1 ggml_cont on contiguous unpadded output view, bounded lookup_n_rs_seq (<= 3,
+      ~11 MiB) partial recurrent short_conv rollback for ngram-mod without full replay, and exact
+      upstream PR #34340 (f294bd88) DSpark greedy fast-path backport.
+  The picker (interface/server/inkling2.js) auto-packs max static looped-core layers (core7-core9)
+  using unquantized F16 KV and -ub 256 (--no-op-offload when it unlocks +1 static core bank).
+  Verify speed & exactness on Windows PC with scripts/benchmark_inkling2_lossless.py.
 
 Apply from the project root with:
   git -C llama.cpp fetch origin

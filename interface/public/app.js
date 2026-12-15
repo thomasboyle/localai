@@ -2190,7 +2190,6 @@ function describeOffloadHint(m, mode) {
   if (!m) return modeLabel + ': select a model to see layers / MoE experts / VRAM fit.';
   if (m.isTwil) return m.offloadHint.note + ' · ' + m.sizeGB + ' GB';
   const bits = [];
-  if (m.isInkling) bits.push('Inkling2 GP104 CUDA kernel');
   if (m.layers != null) bits.push(m.layers + ' layers');
   if (m.isMoE) bits.push('MoE ' + m.expertCount + ' experts (' + m.expertUsed + ' active)');
   else bits.push('dense');
@@ -2252,31 +2251,17 @@ function setModelStatusDot(stateName, aria) {
   dot.setAttribute('aria-label', aria || ('Model status: ' + s));
 }
 
-function updateModelPickerTooltip({ file, port, health, phase, percent, adopted, inklingKernel, runtime } = {}) {
+function updateModelPickerTooltip({ file, port, health, phase, percent, adopted, runtime } = {}) {
   const tip = [];
   if (file) tip.push('File: ' + file);
   if (port != null && port !== '') tip.push('Port: ' + port);
   if (health) tip.push('Health: ' + health);
   if (phase) tip.push('Phase: ' + phase + (percent != null ? ' ' + percent + '%' : ''));
   if (adopted) tip.push('Adopted');
-  if (inklingKernel && inklingKernel.active) {
-    if (inklingKernel.warning) {
-      tip.push('Kernel warning: ' + inklingKernel.warning);
-    } else {
-      tip.push('Kernel: Inkling2 GP104 CUDA');
-    }
-  }
-  if (runtime && (runtime.offloadedLayers != null || runtime.totalCudaMib > 0 || runtime.gpuCoreCount != null || runtime.moeCacheMib > 0)) {
+  if (runtime && (runtime.offloadedLayers != null || runtime.totalCudaMib > 0)) {
     const parts = [];
     if (runtime.offloadedLayers != null && runtime.totalLayers != null) {
       parts.push(`${runtime.offloadedLayers}/${runtime.totalLayers} GPU layers`);
-    } else if (runtime.moeCacheMib > 0 && (runtime.gpuCoreCount || 0) === 0) {
-      parts.push(`MoE cache ${runtime.moeCacheMib} MiB`);
-    } else if (runtime.gpuCoreCount != null) {
-      parts.push(`${runtime.gpuCoreCount}/9 core MoE${runtime.moeCacheMib > 0 ? ` + ${runtime.moeCacheMib} MiB cache` : ''}`);
-    }
-    if (runtime.kvType) {
-      parts.push(`${runtime.kvType.toUpperCase()} KV`);
     }
     const usedMib = runtime.totalCudaMib > 0 ? runtime.totalCudaMib : runtime.estCudaMib;
     if (usedMib > 0) {
@@ -2335,8 +2320,6 @@ const SETTINGS_FIELDS = [
   ['gpu_layers', 'gpu-offload', 'GPU offload'],
   ['threads', 'number', 'Threads'],
   ['llama_server_path', 'text', 'llama-server path'],
-  ['inkling_llama_server_path', 'text', 'Inkling 2 accelerated llama-server path'],
-  ['inkling_moe_ot', 'text', 'Inkling 2 Mini -ot override (blank = default 8 GB GP104 split)'],
   ['llama_port', 'number', 'llama-server port'],
   ['models_folder', 'text', 'Models folder'],
   ['mcp_python_path', 'text', 'MCP Python interpreter (python prefers the project .venv)'],
@@ -2552,7 +2535,7 @@ async function refreshLlamaStatus() {
     modelGate.syncFromStatus(st, { hasActiveLocalLoad });
     syncModelGateState();
     $('model-status').textContent = st.probe?.ok
-      ? `Model: ${name} · :${st.port}${st.adopted ? ' (adopted)' : ''}${st.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}${st.vision ? ' · vision' : ''}${st.phase && st.phase !== 'ready' ? ' · ' + st.phase : ''}`
+      ? `Model: ${name} · :${st.port}${st.adopted ? ' (adopted)' : ''}${st.vision ? ' · vision' : ''}${st.phase && st.phase !== 'ready' ? ' · ' + st.phase : ''}`
       : (state.modelLoading ? `Model: loading ${name}` : 'Model: not running');
     if (st.probe?.ok && (st.phase === 'ready' || !st.starting) && (!hasActiveLocalLoad || state.modelReady)) {
       if (wasLoading && !hasActiveLocalLoad) {
@@ -2562,7 +2545,7 @@ async function refreshLlamaStatus() {
       if (modelExists(st.modelPath)) $('model-select').value = st.modelPath;
       updateModelQuantTag(st.modelPath || $('model-select')?.value);
       const errEl = $('model-load-error');
-      const warnText = st.inklingKernel?.warning || st.runtime?.warning || '';
+      const warnText = st.runtime?.warning || '';
       if (errEl && warnText) {
         errEl.textContent = warnText;
       }
@@ -2573,7 +2556,6 @@ async function refreshLlamaStatus() {
         phase: st.phase || 'Ready',
         percent: 100,
         adopted: !!st.adopted,
-        inklingKernel: st.inklingKernel,
         runtime: st.runtime,
       });
     } else if (!hasActiveLocalLoad && state.modelLoading) {
@@ -2589,7 +2571,7 @@ async function refreshLlamaStatus() {
       } else {
         setModelStatusDot('idle', 'Model status: idle');
       }
-      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle', inklingKernel: st.inklingKernel, runtime: st.runtime });
+      updateModelPickerTooltip({ file: name !== 'none' ? name : undefined, port: st.port, phase: st.phase || 'idle', runtime: st.runtime });
     }
   } catch {
     $('model-status').textContent = 'Model: unreachable';
@@ -2845,9 +2827,9 @@ async function selectModelAuto(modelPath, { reason } = {}) {
         syncModelGateState();
         if (ev.phase === 'ready') {
           const name = (ev.modelPath || modelPath || '').split(/[/\\]/).pop();
-          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}${ev.inklingKernel?.active ? ' · Inkling2 CUDA' : ''}`;
+          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}`;
           updateModelQuantTag(ev.modelPath || modelPath);
-          const warnText = ev.inklingKernel?.warning || ev.runtime?.warning || '';
+          const warnText = ev.runtime?.warning || '';
           if (warnText) {
             const errEl = $('model-load-error');
             if (errEl) errEl.textContent = warnText;
@@ -2859,7 +2841,6 @@ async function selectModelAuto(modelPath, { reason } = {}) {
             phase: 'Ready',
             percent: 100,
             adopted: !!ev.adopted,
-            inklingKernel: ev.inklingKernel,
             runtime: ev.runtime,
           });
         }

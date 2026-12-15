@@ -86,7 +86,7 @@ async function tune(port, baseline) {
   const model = settings.selected_model;
   assert.ok(twil.matches(model), 'Select balanced TwIL in the picker, then close the interface before tuning.');
   const meta = readGgufMeta(model, undefined, { includeTensorLayout: true });
-  const bytes = meta.isMoE || meta.hasEmbeddedMtp ? null : meta.inklingLayout.denseWeightBytes;
+  const bytes = meta.isMoE || meta.hasEmbeddedMtp ? null : meta.tensorLayout.denseWeightBytes;
   if (bytes) {
     const shortlistBytes = Math.max(0, bytes - 310e6); // exact Q6_K LM-head shortlist saves ~310 MB/tok
     console.log(`Dense weight estimate: ${(bytes / 1e9).toFixed(3)} GB/token (${(shortlistBytes / 1e9).toFixed(3)} GB/token with Q6_K LM-head shortlist); ` +

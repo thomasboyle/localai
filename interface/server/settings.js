@@ -15,9 +15,7 @@ const DEFAULTS = {
   context_size: 8192,
   gpu_layers: 'auto', // auto = -ngl auto + -fit (packs whole MoE experts)
   threads: 8,
-  llama_server_path: path.join(REPO_ROOT, 'llama.cpp', 'build-cuda-inkling2', 'bin', 'llama-server.exe'),
-  inkling_llama_server_path: path.join(REPO_ROOT, 'llama.cpp', 'build-cuda-inkling2', 'bin', 'llama-server.exe'),
-  inkling_moe_ot: '',
+  llama_server_path: path.join(REPO_ROOT, 'llama.cpp', 'build-cuda', 'bin', 'llama-server.exe'),
   llama_port: 8081,
   models_folder: path.join(REPO_ROOT, 'models'),
   ui_port: 3847,
@@ -25,6 +23,7 @@ const DEFAULTS = {
   parallel_slots: 1,
   twil_parallel_single_stream: false,
   twil_ambr: 1,
+  inkling2_spec_mode: 'ngram',
   reasoning: 'on',
   extra_args: ['-fa', 'on', '-np', '1', '--no-ui', '--jinja'],
   selected_model: null,
