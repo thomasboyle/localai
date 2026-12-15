@@ -215,12 +215,12 @@ describe('llama launch environment & args', () => {
       const [entry] = require('../interface/server/models').scan(dir);
       assert.equal(entry.isTwil, true);
       assert.equal(entry.mmproj, null);
-      const settings = { ...DEFAULTS, gpu_layers: 0, parallel_slots: 4,
+      const settings = { ...DEFAULTS, gpu_layers: 0, parallel_slots: 4, flash_attn: false,
         extra_args: ['--spec-type', 'ngram-mod', '-md', 'draft.gguf', '--device=none',
           '-ot', '.*=CPU', '-ctk', 'f16', '--cache-type-v=f16'] };
       const args = llama.buildArgs(settings, entry.path, null);
       for (const [flag, value] of Object.entries({
-        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '1', '-ctk': 'f16', '--cache-type-v': 'f16',
+        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '1', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
       })) {
         assert.ok(args.includes(flag));
         assert.equal(args[args.indexOf(flag) + 1], value);
@@ -236,12 +236,16 @@ describe('llama launch environment & args', () => {
 
   it('isolates TwIL graph replay and refuses unverified, partial or spilling offload', () => {
     const base = { GGML_CUDA_DISABLE_GRAPHS: '1', GGML_CUDA_ALLOW_PASCAL_FUSION: '1',
+      GGML_CUDA_TWIL_PREFILL: '0',
       LLAMA_ARG_SPEC_TYPE: 'draft-mtp', LLAMA_OUTPUT_SHORTLIST_K: '512' };
     const env = llama.buildChildEnv(base, 'bin', { isTwil: true, cudaDirs: [] });
     assert.equal(env.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
-    assert.equal(env.GGML_CUDA_TWIL_MMVQ, '1');
+    assert.equal(env.GGML_CUDA_TWIL_MMVQ, '2');
+    assert.equal(env.GGML_CUDA_TWIL_PREFILL, '1');
     assert.equal(llama.buildChildEnv(base, 'bin', { cudaDirs: [] }).GGML_CUDA_TWIL_MMVQ, undefined);
-    for (const key of Object.keys(base)) assert.equal(env[key], undefined);
+    for (const key of Object.keys(base)) {
+      if (key !== 'GGML_CUDA_TWIL_PREFILL') assert.equal(env[key], undefined);
+    }
     const twil = require('../interface/server/twil');
     const rt = llama.createRuntimeState({ freeMib: 7500 });
     assert.match(twil.offloadError(rt), /full CUDA0/);
@@ -260,9 +264,23 @@ describe('llama launch environment & args', () => {
     const rt = llama.createRuntimeState();
     llama.updateRuntimeFromLogLine(rt, 'TwIL: paired MMVQ active (sm_61, q4_K, mode=2, packed=1)');
     llama.updateRuntimeFromLogLine(rt, 'TwIL: paired MMVQ active (sm_61, q6_K, mode=2, packed=0)');
+    llama.updateRuntimeFromLogLine(rt, 'TwIL: DP4A prefill active (sm_61, q4_K, fused_glu=1)');
     assert.equal(rt.twilKernelMode, 2);
     assert.equal(rt.twilPacked, true);
-    assert.throws(() => llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 4 }), /Invalid TwIL/);
+    assert.equal(rt.twilPrefillActive, true);
+    assert.equal(rt.twilPrefillFusedGlu, true);
+    assert.throws(() => llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 7 }), /Invalid TwIL/);
+  });
+
+  it('reports warp-local reductions and vector reads only when dispatched', () => {
+    for (const [mode, warp, vector] of [[4, 1, 0], [5, 1, 1], [6, 0, 1]]) {
+      const env = llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: mode, cudaDirs: [] });
+      const rt = llama.createRuntimeState();
+      llama.updateRuntimeFromLogLine(rt, `TwIL: paired MMVQ active (sm_61, q4_K, mode=${env.GGML_CUDA_TWIL_MMVQ}, packed=1) warp_row=${warp} vector_load=${vector}`);
+      assert.equal(rt.twilKernelMode, mode);
+      assert.equal(Boolean(rt.twilWarpRow), Boolean(warp));
+      assert.equal(Boolean(rt.twilVectorLoad), Boolean(vector));
+    }
   });
 
   it('handles CUDA graph/fusion env vars for Pascal vs Volta+ and preserves Windows Path', () => {
@@ -527,6 +545,7 @@ describe('llama launch environment & args', () => {
       assert.ok(meta.inklingLayout.coreMoeLayerMib > 20);
       assert.ok(meta.inklingLayout.nonMoeGpuMib > 2);
       assert.ok(meta.inklingLayout.cpuBaseMib > 2);
+      assert.equal(meta.inklingLayout.denseWeightBytes, null);
       assert.equal(meta.hasEmbeddedMtp, false);
       assert.equal(ggufMeta.hasEmbeddedMtp(f), false);
     } finally {

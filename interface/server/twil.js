@@ -21,15 +21,16 @@ function launchArgs(settings) {
   return args;
 }
 
-function configureEnv(env, mode = 1) {
-  if (![0, 1, 2, 3].includes(mode)) throw new Error(`Invalid TwIL MMVQ mode: ${mode}`);
+function configureEnv(env, mode = 2) {
+  if (![0, 1, 2, 3, 4, 5, 6].includes(mode)) throw new Error(`Invalid TwIL MMVQ mode: ${mode}`);
   for (const key of Object.keys(env)) {
-    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ)$)/i.test(key)) {
+    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ|TWIL_PREFILL)$)/i.test(key)) {
       delete env[key];
     }
   }
   env.GGML_CUDA_ALLOW_PASCAL_GRAPHS = '1';
   env.GGML_CUDA_TWIL_MMVQ = String(mode);
+  env.GGML_CUDA_TWIL_PREFILL = '1';
 }
 
 function offloadError(runtime) {

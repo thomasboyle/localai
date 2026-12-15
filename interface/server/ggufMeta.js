@@ -98,6 +98,8 @@ function parseTensorLayout(fd, fileSize, maxBytes, startOffset, nTensors, loopSt
   let nonMoeGpuBytes = 0;
   let cpuBaseBytes = 0;
   let coreMoeBytes = 0;
+  let hasOutput = false;
+  let knownDense = true;
   const coreLayerBytes = {};
   for (let i = 0; i < nTensors; i++) {
     if (o + 8 > n) ensure(8);
@@ -115,6 +117,8 @@ function parseTensorLayout(fd, fileSize, maxBytes, startOffset, nTensors, loopSt
     const ttype = buf.readUInt32LE(o); o += 4;
     o += 8; // tensor data offset
     const entry = GGML_TYPE_SIZES[ttype];
+    if (!entry || tname.includes('_exps.')) knownDense = false;
+    if (tname === 'output.weight') hasOutput = true;
     const blkSz = entry ? entry[0] : 1;
     const blkBytes = entry ? entry[1] : 2;
     const tbytes = Math.ceil(ne / blkSz) * blkBytes;
@@ -140,6 +144,8 @@ function parseTensorLayout(fd, fileSize, maxBytes, startOffset, nTensors, loopSt
   }
   const coreLayerCount = Math.max(1, Object.keys(coreLayerBytes).length || (coreEnd - coreStart));
   return {
+    // Without a separate output head, the full token embedding doubles as the projection.
+    denseWeightBytes: knownDense ? nonMoeGpuBytes + (hasOutput ? 0 : cpuBaseBytes) : null,
     coreStart,
     coreEnd,
     coreLayers: coreLayerCount,

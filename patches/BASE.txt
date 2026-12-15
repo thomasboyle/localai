@@ -16,7 +16,21 @@ Upstream master (45ada8cc3, 2026-12-14) already includes:
 TwIL GP104 single-token decode
   GGML_CUDA_TWIL_MMVQ selects sm_61 decode: 0 = stock, 1 = paired Q4_K/Q5_K/Q6_K,
   2 = paired with packed Q4_K header loads, 3 = packed Q4_K with stock Q5_K/Q6_K.
+  4 = warp-local reduction, 5 = warp-local + vectorized Q4_K reads,
+  6 = paired rows + vectorized Q4_K reads. Modes 4-6 use mode 2 for partial K iterations.
   The picker sets it for TwIL only. Rebuild llama-server after applying the updated patch.
+
+TwIL GP104 prefill engine
+  GGML_CUDA_TWIL_PREFILL=1 selects the dedicated sm_61 DP4A prefill engine
+  (ggml/src/ggml-cuda/twil-prefill.cuh, mmq.cu, fusion.cu, scale.cu, common.cuh, ggml-cuda.cu):
+    - 128x64 CTA (128 threads, 2 blocks/SM, 8x8 register tile per lane) with bank-conflict-free
+      K-major shared tiles, register-double-buffered LDS.128 loads, one-time nibble unpacking &
+      FP32 d*sc / -dmin*m pre-scaling, and bit-exact IEEE-754 0x4B400000 full-rate int->float.
+    - Fused gate + up + GLU epilogue in registers for Q4_K/Q5_K/Q6_K with coalesced float4 stores.
+    - Unified 160-byte FP32-scale Q8_1 activations (twil_block_q8_1) with safe per-graph reuse
+      across Q/K/V projections (even when V is Q6_K and Q/K are Q4_K).
+    - Fused Granite residual SCALE + ADD (scale_add_f32_vec4) eliminating 80 scale launches/pass.
+  The picker sets GGML_CUDA_TWIL_PREFILL=1 for TwIL only; decode (batch <= 8) remains on MMVQ.
 
 Inkling 2 CUDA kernels & GP104 + MoE-cache patches
   kernels/inkling2.cu

@@ -35,9 +35,13 @@ cmake --build llama.cpp/build-cuda-inkling2 --config Release --target llama-serv
 ```
 
 The paired-row kernel targets dense, single-token Q4_K, Q5_K and Q6_K
-matrix-vector products on SM 6.1. It uses the existing dot products and
-two-warp reduction order. Prefill and unsupported shapes use the normal
-backend. The profile opts into Pascal graph replay and
+matrix-vector products on SM 6.1. For prefill (batches > 8), `GGML_CUDA_TWIL_PREFILL=1`
+enables the dedicated SM 6.1 DP4A prefill engine (`128x64` / `8x8` register-tiled
+Q4_K/Q5_K/Q6_K GEMMs with fused `gate+up+SwiGLU`, unified FP32-scale Q8_1 reuse
+across Q/K/V, and fused Granite `SCALE+ADD` residuals). Look for
+`TwIL: DP4A prefill active` in `interface/data/server.log` after the first
+prefill. Unsupported shapes fall back to the normal backend. The profile forces
+`-fa on`, opts into Pascal graph replay and
 requires all layers on CUDA0. It starts a fresh process rather than adopting
 an unverified server. If weights, KV and scratch space do not fit, free VRAM
 or reduce context size. The profile preserves explicit K/V cache types and
@@ -58,11 +62,31 @@ the interface and stop llama-server. Run the tuner on the GP104:
 node scripts/benchmark_twil.js tune twil-baseline.json
 ```
 
-It launches one server at a time using the picker profile. Mode 0 uses the
-stock matvec, 1 pairs rows, 2 also reads each aligned Q4_K header in a single
-vector load, and 3 applies the packed kernel only to Q4_K. The packed load
-changes how existing scale bits are read, not their values. Modes 1-3 require
-the server's kernel marker. The tuner rejects token mismatches and repeats
+It launches one server at a time using the picker profile. Mode 2 is the
+default when there is no saved mode. The tuner runs it first, followed by
+the three new variants and the older controls.
+
+| Mode | Single-token decode |
+| --- | --- |
+| 0 | Stock matvec |
+| 1 | Paired rows |
+| 2 | Paired rows with packed Q4_K header reads |
+| 3 | Mode 2 for Q4_K only; stock Q5_K and Q6_K |
+| 4 | Mode 2 with one warp per row, avoiding inter-warp synchronization |
+| 5 | Mode 4 with vector Q4_K weight reads and register exchange |
+| 6 | Mode 2 with the same vector reads, retaining paired rows |
+
+The new paths require full K iterations; remaining shapes retain the paired
+kernel. The warp-local path computes the two native partial sums separately
+before combining them. The vector path restores the original word order
+before the integer dot products. Neither repacks the GGUF nor changes scales.
+
+The table reports decode latency and estimated weight GB/s from the GGUF
+tensor layout. This assumes one pass over dense weights per token, excluding
+the input embedding when there is a separate output head. It is not measured
+DRAM traffic and excludes KV and scratch buffers.
+
+Modes 1-6 require the server's kernel marker. The tuner rejects token mismatches and repeats
 qualifying candidates in descending speed order. It saves `twil_mmvq` in
 settings only when a mode clears 50 tok/s on both runs. Otherwise it exits
 with an error and leaves the selection unchanged.
@@ -77,6 +101,14 @@ Use the same model, context, cache precision and hardware for both runs.
 The check requires identical greedy token IDs on three 256-token samples
 and median single-stream decode of at least 50 tok/s, excluding prefill.
 This is a regression check, not proof of identical output for all prompts.
+
+To verify GP104 prefill throughput (>1000 tok/s target) and greedy output
+parity on uncached 512-, 1024-, and 2048-token prompts:
+
+```sh
+node scripts/benchmark_twil_prefill.js baseline twil-prefill-baseline.json
+node scripts/benchmark_twil_prefill.js check twil-prefill-baseline.json
+```
 
 ## Notes
 

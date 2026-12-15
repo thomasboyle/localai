@@ -941,6 +941,15 @@ function updateRuntimeFromLogLine(runtime, line) {
   if (twilKernel) {
     runtime.twilKernelMode = Number(twilKernel[2]);
     if (twilKernel[3] === '1') runtime.twilPacked = true;
+    if (s.includes('warp_row=1')) runtime.twilWarpRow = true;
+    if (s.includes('vector_load=1')) runtime.twilVectorLoad = true;
+    return;
+  }
+
+  const twilPrefill = s.match(/TwIL: DP4A prefill active \(sm_61, (\w+), fused_glu=([01])\)/);
+  if (twilPrefill) {
+    runtime.twilPrefillActive = true;
+    if (twilPrefill[2] === '1') runtime.twilPrefillFusedGlu = true;
     return;
   }
 
@@ -1101,8 +1110,8 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
     '--metrics',
     '--no-ui',
   ];
-  // Inkling 2 always uses GPU flash attention + fused CUDA kernels regardless of settings toggle.
-  if (isInkling || settings.flash_attn) args.push('-fa', 'on');
+  // Inkling 2 and TwIL always use GPU flash attention + fused CUDA kernels regardless of settings toggle.
+  if (isInkling || isTwil || settings.flash_attn) args.push('-fa', 'on');
   if (isTwil) {
     if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
     if (mmprojPath) args.push('--mmproj', mmprojPath);
