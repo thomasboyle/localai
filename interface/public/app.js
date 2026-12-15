@@ -2188,6 +2188,7 @@ function parseModelLabel(fileOrPath) {
 function describeOffloadHint(m, mode) {
   const modeLabel = mode === 'manual' ? 'Manual -ngl' : 'Auto';
   if (!m) return modeLabel + ': select a model to see layers / MoE experts / VRAM fit.';
+  if (m.isTwil) return m.offloadHint.note + ' · ' + m.sizeGB + ' GB';
   const bits = [];
   if (m.isInkling) bits.push('Inkling2 GP104 CUDA kernel');
   if (m.layers != null) bits.push(m.layers + ' layers');

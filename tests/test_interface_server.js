@@ -204,6 +204,67 @@ describe('AgentBridge', () => {
 });
 
 describe('llama launch environment & args', () => {
+  it('routes only balanced TwIL to full CUDA without draft pairing or KV changes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'twil-'));
+    const name = 'TwIL-8B-Q4_K_M-balanced.gguf';
+    const model = path.join(dir, name);
+    try {
+      fs.writeFileSync(model, Buffer.alloc(2 * 1024 * 1024));
+      fs.writeFileSync(path.join(dir, 'mtp-' + name), '');
+      fs.writeFileSync(path.join(dir, 'mmproj-other.gguf'), '');
+      const [entry] = require('../interface/server/models').scan(dir);
+      assert.equal(entry.isTwil, true);
+      assert.equal(entry.mmproj, null);
+      const settings = { ...DEFAULTS, gpu_layers: 0, parallel_slots: 4,
+        extra_args: ['--spec-type', 'ngram-mod', '-md', 'draft.gguf', '--device=none',
+          '-ot', '.*=CPU', '-ctk', 'f16', '--cache-type-v=f16'] };
+      const args = llama.buildArgs(settings, entry.path, null);
+      for (const [flag, value] of Object.entries({
+        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '1', '-ctk': 'f16', '--cache-type-v': 'f16',
+      })) {
+        assert.ok(args.includes(flag));
+        assert.equal(args[args.indexOf(flag) + 1], value);
+      }
+      assert.doesNotMatch(args.join(' '), /spec-|draft|mtp-|=none|=CPU/);
+      assert.equal(await llama.adoptIfMatching(settings, model), null);
+      const other = llama.buildArgs(DEFAULTS, model.replace('-balanced', ''), null);
+      assert.equal(other[other.indexOf('-ngl') + 1], 'auto');
+    } finally {
+      fs.rmSync(dir, { recursive: true });
+    }
+  });
+
+  it('isolates TwIL graph replay and refuses unverified, partial or spilling offload', () => {
+    const base = { GGML_CUDA_DISABLE_GRAPHS: '1', GGML_CUDA_ALLOW_PASCAL_FUSION: '1',
+      LLAMA_ARG_SPEC_TYPE: 'draft-mtp', LLAMA_OUTPUT_SHORTLIST_K: '512' };
+    const env = llama.buildChildEnv(base, 'bin', { isTwil: true, cudaDirs: [] });
+    assert.equal(env.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
+    assert.equal(env.GGML_CUDA_TWIL_MMVQ, '1');
+    assert.equal(llama.buildChildEnv(base, 'bin', { cudaDirs: [] }).GGML_CUDA_TWIL_MMVQ, undefined);
+    for (const key of Object.keys(base)) assert.equal(env[key], undefined);
+    const twil = require('../interface/server/twil');
+    const rt = llama.createRuntimeState({ freeMib: 7500 });
+    assert.match(twil.offloadError(rt), /full CUDA0/);
+    llama.updateRuntimeFromLogLine(rt, 'CUDA0 model buffer size = 4800 MiB');
+    llama.updateRuntimeFromLogLine(rt, 'offloaded 32/33 layers to GPU');
+    assert.match(twil.offloadError(rt), /full CUDA0/);
+    llama.updateRuntimeFromLogLine(rt, 'offloaded 33/33 layers to GPU');
+    assert.equal(twil.offloadError(rt), null);
+    llama.updateRuntimeFromLogLine(rt, 'CUDA0 KV buffer size = 3000 MiB');
+    assert.match(twil.offloadError(rt), /VRAM/);
+  });
+
+  it('distinguishes a selected TwIL mode from the kernel actually dispatched', () => {
+    const env = llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 2, cudaDirs: [] });
+    assert.equal(env.GGML_CUDA_TWIL_MMVQ, '2');
+    const rt = llama.createRuntimeState();
+    llama.updateRuntimeFromLogLine(rt, 'TwIL: paired MMVQ active (sm_61, q4_K, mode=2, packed=1)');
+    llama.updateRuntimeFromLogLine(rt, 'TwIL: paired MMVQ active (sm_61, q6_K, mode=2, packed=0)');
+    assert.equal(rt.twilKernelMode, 2);
+    assert.equal(rt.twilPacked, true);
+    assert.throws(() => llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 4 }), /Invalid TwIL/);
+  });
+
   it('handles CUDA graph/fusion env vars for Pascal vs Volta+ and preserves Windows Path', () => {
     const baseEnv = {
       Path: 'C:\\Windows\\System32;C:\\Custom\\CUDA\\bin',

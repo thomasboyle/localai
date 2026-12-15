@@ -13,6 +13,11 @@ Upstream master (45ada8cc3, 2026-12-14) already includes:
   - #31234 (in-tile q4_0/q8_0 KV dequantization in Flash Attention, tested on sm_61)
   - #32218 (Inkling 2 DSpark Markov-RNN speculative decoding)
 
+TwIL GP104 single-token decode
+  GGML_CUDA_TWIL_MMVQ selects sm_61 decode: 0 = stock, 1 = paired Q4_K/Q5_K/Q6_K,
+  2 = paired with packed Q4_K header loads, 3 = packed Q4_K with stock Q5_K/Q6_K.
+  The picker sets it for TwIL only. Rebuild llama-server after applying the updated patch.
+
 Inkling 2 CUDA kernels & GP104 + MoE-cache patches
   kernels/inkling2.cu
   kernels/inkling2.cuh

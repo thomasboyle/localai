@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const twil = require('./twil');
 const { summarizeModel, estimateKvMib, estimateMoeGpuFit } = require('./ggufMeta');
 
 function isMmproj(name) {
@@ -50,14 +51,17 @@ function pairMmproj(files, opts = {}) {
   const vramMib = Number(opts.vramMib) || 8192;
 
   return models.map((m) => {
+    const isTwil = twil.matches(m.path);
     const base = m.name.replace(/\.gguf$/i, '').toLowerCase();
     // Prefer mmproj in same folder whose name shares a token with the model
     let paired = mmprojs.find((p) => p.dir === m.dir && p.name.toLowerCase().includes(base.slice(0, 12)));
-    if (!paired) paired = mmprojs.find((p) => p.dir === m.dir);
+    if (!paired && !isTwil) paired = mmprojs.find((p) => p.dir === m.dir);
     const summary = summarizeModel(m.path, m.size, m.name, m.mtimeMs != null ? { size: m.size, mtimeMs: m.mtimeMs } : null);
     const meta = summary.meta;
     let fit = null;
-    if (meta && meta.isMoE) {
+    if (isTwil) {
+      fit = { note: 'TwIL GP104 CUDA: full offload required' };
+    } else if (meta && meta.isMoE) {
       fit = estimateMoeGpuFit(meta, m.size, {
         fileName: m.name,
         contextSize: ctx,
@@ -92,6 +96,7 @@ function pairMmproj(files, opts = {}) {
       name: m.name,
       size: m.size,
       sizeGB: Math.round((m.size / (1024 ** 3)) * 100) / 100,
+      isTwil,
       mmproj: paired ? paired.path : null,
       visionCapable: Boolean(paired),
       architecture: meta ? meta.architecture : null,

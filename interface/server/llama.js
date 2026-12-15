@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { DATA, REPO_ROOT, KERNELS_DIR } = require('./paths');
 const { readGgufMeta, readInklingWeightLayout } = require('./ggufMeta');
+const twil = require('./twil');
 
 const state = {
   child: null,
@@ -424,6 +425,7 @@ function isAcceleratedInklingProcess(procInfo, expectedServerPath) {
 }
 
 async function adoptIfMatching(settings, modelPath) {
+  if (twil.matches(modelPath)) return null;
   const inklingInfo = detectInklingModel(modelPath);
   let resolved = null;
   if (inklingInfo.isInkling) {
@@ -443,7 +445,8 @@ async function adoptIfMatching(settings, modelPath) {
     const sameModel = !modelPath || (model && samePath(model, modelPath));
     if (!sameModel && modelPath) continue;
 
-    const effectiveModel = model || modelPath;
+    const effectiveModel = model || modelPath || probeResult.props?.model_path;
+    if (twil.matches(effectiveModel) || twil.matches(probeResult.props?.model_path)) continue;
     const effectiveInkling = detectInklingModel(effectiveModel);
     if (effectiveInkling.isInkling) {
       let target = resolved;
@@ -477,7 +480,7 @@ async function adoptIfMatching(settings, modelPath) {
     // Never blindly adopt an Inkling model by port without verifying the accelerated binary.
     const propsPath = p.props && (p.props.model_path || p.props.model_alias);
     const effectiveModel = modelPath || propsPath || state.modelPath;
-    if (detectInklingModel(effectiveModel).isInkling) {
+    if (twil.matches(effectiveModel) || detectInklingModel(effectiveModel).isInkling) {
       return null;
     }
     if (!modelPath || (propsPath && samePath(propsPath, modelPath))) {
@@ -664,6 +667,8 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
  *   otherwise removes the variable (because llama.cpp checks `getenv(...) != nullptr`).
  */
 function buildChildEnv(baseEnv, binDir, {
+  isTwil = false,
+  twilMmvq,
   isInkling = false,
   disableCudaGraphs = false,
   allowPascalGraphs = false,
@@ -686,6 +691,7 @@ function buildChildEnv(baseEnv, binDir, {
   cudaDirs = null,
 } = {}) {
   const childEnv = { ...(baseEnv || {}) };
+  if (isTwil) twil.configureEnv(childEnv, twilMmvq);
   const sep = platform === 'win32' ? ';' : ':';
 
   if (isInkling) {
@@ -931,6 +937,13 @@ function updateRuntimeFromLogLine(runtime, line) {
   const s = String(line).trim();
   if (!s) return;
 
+  const twilKernel = s.match(/TwIL: paired MMVQ active \(sm_61, (\w+), mode=(\d+), packed=([01])\)/);
+  if (twilKernel) {
+    runtime.twilKernelMode = Number(twilKernel[2]);
+    if (twilKernel[3] === '1') runtime.twilPacked = true;
+    return;
+  }
+
   let m = s.match(/ggml_cuda_init:\s+found\s+(\d+)\s+CUDA\s+devices?/i);
   if (m) {
     runtime.cudaDevices = Number(m[1]);
@@ -1070,6 +1083,7 @@ function evaluateRuntimeHealth(runtime, { isInkling = false, isInkling2Mini = fa
  * - Manual numeric gpu_layers: pass -ngl N and turn fit off (fit aborts when ngl is set).
  */
 function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
+  const isTwil = twil.matches(modelPath);
   const ctx = Number(settings.context_size) || 32768;
   const info = inklingInfo || detectInklingModel(modelPath);
   const isInkling = Boolean(info.isInkling);
@@ -1082,13 +1096,19 @@ function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
     '--host', '127.0.0.1',
     '--port', String(settings.llama_port),
     '-c', String(ctx),
-    '-ngl', nglArg,
+    '-ngl', isTwil ? 'all' : nglArg,
     '-t', String(settings.threads),
     '--metrics',
     '--no-ui',
   ];
   // Inkling 2 always uses GPU flash attention + fused CUDA kernels regardless of settings toggle.
   if (isInkling || settings.flash_attn) args.push('-fa', 'on');
+  if (isTwil) {
+    if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
+    if (mmprojPath) args.push('--mmproj', mmprojPath);
+    else args.push('--cache-reuse', '256');
+    return args.concat(twil.launchArgs(settings));
+  }
   if (settings.parallel_slots) args.push('-np', String(settings.parallel_slots));
   if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
   // Extract <think>/channel thought into reasoning_content for every thinking model.
@@ -1328,7 +1348,7 @@ async function stopServerOnPort(port, gen) {
  * Begin a model select/load. Returns loadGen immediately semantics via emit.
  * Stale gens are ignored.
  */
-async function selectModel(settings, modelPath, mmprojPath) {
+async function selectModel(settings, modelPath, mmprojPath, { requireIdle = false } = {}) {
   const gen = ++state.loadGen;
   state.starting = true;
   state.lastError = null;
@@ -1342,7 +1362,8 @@ async function selectModel(settings, modelPath, mmprojPath) {
     if (!modelPath) throw new Error('No model path');
     if (!fs.existsSync(modelPath)) throw new Error(`model not found: ${modelPath}`);
 
-    const inklingInfo = detectInklingModel(modelPath);
+    const isTwil = twil.matches(modelPath);
+    const inklingInfo = isTwil ? { isInkling: false, isInkling2Mini: false } : detectInklingModel(modelPath);
     const { serverPath, inklingKernel } = resolveServerBinary(settings, inklingInfo);
     state.serverPath = serverPath;
     state.inklingKernel = inklingKernel;
@@ -1353,10 +1374,11 @@ async function selectModel(settings, modelPath, mmprojPath) {
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
     const servers = await findRunningServers();
+    if (requireIdle && servers.length) throw new Error('Close running llama-server processes before tuning TwIL.');
     for (const s of servers) {
       const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
       const model = parseModelFromCmd(s.CommandLine);
-      if (model && samePath(model, modelPath)) {
+      if (!isTwil && model && samePath(model, modelPath)) {
         if (inklingInfo.isInkling && !isAcceleratedInklingProcess(s, serverPath)) {
           continue;
         }
@@ -1391,7 +1413,8 @@ async function selectModel(settings, modelPath, mmprojPath) {
 
     // Also adopt via /props on configured port (skipped for Inkling so we never adopt an unverified binary)
     const portProbe = await probe(settings.llama_port);
-    if (portProbe.ok && !inklingInfo.isInkling) {
+    if (requireIdle && portProbe.status != null) throw new Error(`Tuning port ${settings.llama_port} is in use.`);
+    if (portProbe.ok && !inklingInfo.isInkling && !isTwil) {
       const propsPath = portProbe.props && (portProbe.props.model_path || portProbe.props.model_alias);
       if (propsPath && samePath(propsPath, modelPath)) {
         if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -1427,7 +1450,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
       percent: 10,
       message: inklingInfo.isInkling
         ? 'Starting llama-server (Inkling 2 GP104 CUDA kernel)…'
-        : 'Starting llama-server…',
+        : isTwil ? 'Starting TwIL GP104 CUDA engine…' : 'Starting llama-server…',
       inklingKernel,
     });
     const binDir = path.dirname(serverPath);
@@ -1454,6 +1477,8 @@ async function selectModel(settings, modelPath, mmprojPath) {
     const disableCudaGraphs = !allowPascalGraphs && inklingInfo.isInkling && (isPascalOrOlderGpu(preLaunchVram) || (inklingInfo.isInkling2Mini && !preLaunchVram));
 
     const childEnv = buildChildEnv(process.env, binDir, {
+      isTwil,
+      twilMmvq: settings.twil_mmvq,
       isInkling: inklingInfo.isInkling,
       disableCudaGraphs,
       allowPascalGraphs,
@@ -1507,11 +1532,15 @@ async function selectModel(settings, modelPath, mmprojPath) {
         { kvType: inklingInfo.isInkling2Mini ? kvType : null, moeCacheMib, opOffload, estCudaMib, disableCudaGraphs }
       );
       if (attempt > 1) runtime.autoAdjusted = true;
+      if (isTwil) {
+        runtime.engine = 'twil-gp104';
+        runtime.twilMmvq = Number(childEnv.GGML_CUDA_TWIL_MMVQ);
+      }
       state.runtime = runtime;
 
       const kernelNote = inklingInfo.isInkling
         ? ` [inkling2-cuda-kernel${disableCudaGraphs ? ' pascal-no-graphs' : ''}${inklingKernel.warning ? ' WARNING: ' + inklingKernel.warning : ''}]`
-        : '';
+        : isTwil ? ' [twil-gp104]' : '';
       const vramNote = preLaunchVram
         ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}${inklingInfo.isInkling2Mini ? ` profile=a21 core=${gpuCoreCount}/12 ub=${ubatch} cache=${moeCacheMib === -1 ? 'borrow' : moeCacheMib + 'MiB'} kv=${kvType} opOffload=${opOffload ? 1 : 0} est=${estCudaMib}MiB` : ''}]`
         : '';
@@ -1632,6 +1661,13 @@ async function selectModel(settings, modelPath, mmprojPath) {
         customMoeOt: false,
       });
 
+      const twilError = isTwil && twil.offloadError(runtime);
+      if (twilError) {
+        intentionalStop = true;
+        await stopOwned();
+        if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+        throw new Error(twilError);
+      }
       const canShrinkCore = !lockA21Profile && health.recommendedGpuCoreCount != null && health.recommendedGpuCoreCount < gpuCoreCount;
       const nextUbatch = (!lockA21Profile && !canShrinkCore && health.vramOverflowMib > 0 && opOffload && ubatch > 512)
         ? (ubatch >= 2048 ? 1024 : 512)
