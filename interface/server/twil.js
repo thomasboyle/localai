@@ -30,10 +30,10 @@ function effectiveContextSize(settings) {
     ? Math.max(1, Math.min(32, Number.isInteger(rawSlots) ? rawSlots : 32))
     : 1;
   if (batchDecode && slots > 1 && !explicitKvIsF16(settings.extra_args || [])) {
-    // Unified KV (-kvu) across 32 concurrent slots needs >=16384 total cells so Mode A/B
-    // branches never hit context exceeded; with default lossless Q8_0 KV, 16384 cells = ~1,360 MiB
-    // (fits comfortably inside 8 GiB WDDM VRAM alongside TwIL-8B-Q4_K_M weights).
-    return Math.max(baseCtx, 16384);
+    // 12288 unified Q8_0 KV cells (~1,020 MiB) + -ub 64 (~180 MiB compute) fits with >450 MiB
+    // safety margin inside 8 GiB Windows 11 WDDM (~6,964 MiB free) with ZERO PCIe paging,
+    // while giving 2.6x-4.5x headroom for 24-32 parallel branches.
+    return Math.max(baseCtx, 12288);
   }
   return baseCtx;
 }
@@ -47,9 +47,9 @@ function launchArgs(settings) {
   const args = ['-dev', 'CUDA0', '-sm', 'none', '-fit', 'off', '-np', String(slots)];
   if (batchDecode && slots > 1) {
     // Unified KV shares prompt-prefix cells across all 32 concurrent streams on Pascal sm_61
-    // (unlocked via fattn.cu/twil-fattn.cuh kv_rows), and -ub 256 drives 4 full 128x64 J-tiles
-    // in twil-prefill.cuh V3 (~4x faster parallel branch prefill than -ub 64) while fitting 8 GiB VRAM.
-    args.push('-kvu', '-b', '2048', '-ub', '256');
+    // (unlocked via fattn.cu/twil-fattn.cuh kv_rows), and -ub 64 keeps compute scratch compact
+    // (~180 MiB vs ~500 MiB at -ub 256) so 8 GiB WDDM GP104 cards never spill to shared RAM.
+    args.push('-kvu', '-b', '2048', '-ub', '64');
   } else {
     args.push('-b', '2048', '-ub', '512');
   }

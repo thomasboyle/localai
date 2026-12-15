@@ -1723,8 +1723,16 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
         return { cancelled: true, loadGen: gen };
       }
 
-      if (isTwil && (!runtime.totalLayers || !runtime.cudaModelMib)) {
-        await sleep(100);
+      if (isTwil) {
+        // llama-server's async common_log thread on Windows can flush model-load/offload lines
+        // slightly after /health first returns 200; wait up to 1.5s for pipe flush.
+        const drainDeadline = Date.now() + 1500;
+        while ((!runtime.totalLayers || !runtime.cudaModelMib) && Date.now() < drainDeadline) {
+          if (stdoutBuf.trim()) { parseServerLine(stdoutBuf, gen, runtime); stdoutBuf = ''; }
+          if (stderrBuf.trim()) { parseServerLine(stderrBuf, gen, runtime); stderrBuf = ''; }
+          if (runtime.totalLayers && runtime.cudaModelMib) break;
+          await sleep(50);
+        }
       }
       if (stdoutBuf.trim()) {
         parseServerLine(stdoutBuf, gen, runtime);

@@ -221,16 +221,16 @@ describe('llama launch environment & args', () => {
           '-ot', '.*=CPU', '-ctk', 'f16', '--cache-type-v=f16'] };
       const args = llama.buildArgs(settings, entry.path, null);
       for (const [flag, value] of Object.entries({
-        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '32', '-ub': '256', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
+        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '32', '-ub': '64', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
       })) {
         assert.ok(args.includes(flag));
         assert.equal(args[args.indexOf(flag) + 1], value);
       }
       assert.ok(args.includes('-kvu'));
       assert.equal(args[args.indexOf('-c') + 1], '8192');
-      // Default batched TwIL (no explicit KV flags) selects lossless Q8_0 KV + 16384 unified KV floor.
+      // Default batched TwIL (no explicit KV flags) selects lossless Q8_0 KV + 12288 unified KV floor.
       const defaultTwilArgs = llama.buildArgs({ ...DEFAULTS, context_size: 8192 }, entry.path, null);
-      assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-c') + 1], '16384');
+      assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-c') + 1], '12288');
       assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-ctk') + 1], 'q8_0');
       assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-ctv') + 1], 'q8_0');
       const singleArgs = llama.buildArgs({ ...settings, twil_batch_decode: false }, entry.path, null);
@@ -1113,7 +1113,8 @@ describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orches
         active++;
         peakActive = Math.max(peakActive, active);
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const last = body.messages.at(-1).content;
+        const isRaw = req.url === '/completion';
+        const last = isRaw ? body.prompt : body.messages.at(-1).content;
         const m = /integers (\d+) through (\d+)/.exec(last);
         const lo = Number(m[1]);
         const hi = Number(m[2]);
@@ -1127,13 +1128,20 @@ describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orches
           if (body.stream) {
             res.writeHead(200, { 'Content-Type': 'text/event-stream' });
             const mid = Math.ceil(text.length / 2);
-            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(0, mid) } }] })}\n\n`);
-            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(mid) } }], timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 20 } })}\n\n`);
-            res.write('data: [DONE]\n\n');
+            if (isRaw) {
+              res.write(`data: ${JSON.stringify({ content: text.slice(0, mid) })}\n\n`);
+              res.write(`data: ${JSON.stringify({ content: text.slice(mid), stop: true, timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 12 } })}\n\n`);
+            } else {
+              res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(0, mid) } }] })}\n\n`);
+              res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(mid) } }], timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 20 } })}\n\n`);
+              res.write('data: [DONE]\n\n');
+            }
             res.end();
           } else {
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ choices: [{ message: { content: text } }], timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 20 } }));
+            res.end(JSON.stringify(isRaw
+              ? { content: text, timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 12 } }
+              : { choices: [{ message: { content: text } }], timings: { predicted_n: (hi - lo + 1) * 4, predicted_ms: delayMs, prompt_n: 20 } }));
           }
         }, delayMs);
       });
@@ -1190,20 +1198,26 @@ describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orches
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const last = body.messages.at(-1).content;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        const isRaw = req.url === '/completion';
+        const last = isRaw ? body.prompt : body.messages.at(-1).content;
+        const reply = (content, predN, promptN) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(isRaw
+            ? { content, timings: { predicted_n: predN, predicted_ms: 10, prompt_n: promptN } }
+            : { choices: [{ message: { content } }], timings: { predicted_n: predN, predicted_ms: 10, prompt_n: promptN } }));
+        };
         if (last.includes('major sections')) {
-          const content = failOutline ? 'No headings here.' : '1. Refraction\n2. Dispersion\n3. Reflection\n4. Geometry';
-          res.end(JSON.stringify({ choices: [{ message: { content } }], timings: { predicted_n: 16, prompt_n: 20 } }));
-          return;
+          const content = failOutline
+            ? 'No headings here.'
+            : (isRaw ? 'Refraction\n2. Dispersion\n3. Reflection\n4. Geometry' : '1. Refraction\n2. Dispersion\n3. Reflection\n4. Geometry');
+          return reply(content, 16, 20);
         }
         if (last.includes('sub-headings')) {
-          res.end(JSON.stringify({ choices: [{ message: { content: '1. Entry\n2. Exit' } }], timings: { predicted_n: 8, prompt_n: 30 } }));
-          return;
+          return reply(isRaw ? 'Entry\n2. Exit' : '1. Entry\n2. Exit', 8, 30);
         }
-        const m = /section (\d+) \("([^"]+)"\)/.exec(last);
+        const m = isRaw ? /## (\d+)\. ([^\n]+)/.exec(last) : /section (\d+) \("([^"]+)"\)/.exec(last);
         const bodyText = m ? `Content for section ${m[1]} (${m[2]}).` : 'Fallback.';
-        res.end(JSON.stringify({ choices: [{ message: { content: bodyText } }], timings: { predicted_n: 12, prompt_n: 40 } }));
+        return reply(bodyText, 12, 40);
       });
     });
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));

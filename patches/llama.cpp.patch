@@ -6183,10 +6183,10 @@ index 8ff75c8..e384661 100644
 +    ggml_tensor * mul_node);
 diff --git a/ggml/src/ggml-cuda/twil-batched.cuh b/ggml/src/ggml-cuda/twil-batched.cuh
 new file mode 100644
-index 0000000..852f15b
+index 0000000..e0fcb5b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-batched.cuh
-@@ -0,0 +1,1676 @@
+@@ -0,0 +1,1680 @@
 +#pragma once
 +
 +// Dedicated GP104 (sm_61 Pascal DP4A) high-throughput batched decode engine for TwIL-8B-Q4_K_M:
@@ -7264,9 +7264,11 @@ index 0000000..852f15b
 +        const int64_t y_s0 = (int64_t) (q_step *  2 + warp_k) * j_stride;
 +
 +        if constexpr (type == GGML_TYPE_Q4_K) {
++            constexpr int N1 = (J_TILE == 32) ? 4 : 1;
++            constexpr int N2 = (J_TILE == 24) ? 2 : 1;
 +            int isum0[4][4];
-+            int isum1[4][4];
-+            int isum2[4][2];
++            int isum1[4][N1];
++            int isum2[4][N2];
 +            {
 +                const int4 rx = *(const int4 *) &st.x_qs[k_base][x_off];
 +                const int4 ry0 = twil_batched_ldg_s32x4((const int4 *) (y_qs + y_k0 + y_col0));
@@ -7328,6 +7330,8 @@ index 0000000..852f15b
 +            }
 +        } else {
 +            // Q6_K: 2 sub-blocks of 16 weights (4 int4 steps each) per warp_k
++            constexpr int N1 = (J_TILE == 32) ? 4 : 1;
++            constexpr int N2 = (J_TILE == 24) ? 2 : 1;
 +            const float4 yd0 = twil_batched_ldg_f32x4((const float4 *) (y_d + y_s0 + y_col0));
 +            const float2 yd2 = (J_TILE == 24)
 +                ? twil_batched_ldg_f32x2((const float2 *) (y_d + y_s0 + y_col1))
@@ -7340,8 +7344,8 @@ index 0000000..852f15b
 +            for (int sb = 0; sb < 2; ++sb) {
 +                const int k0 = k_base + sb * 4;
 +                int isum0[4][4];
-+                int isum1[4][4];
-+                int isum2[4][2];
++                int isum1[4][N1];
++                int isum2[4][N2];
 +                {
 +                    const int4 rx  = *(const int4 *) &st.x_qs[k0][x_off];
 +                    const int4 ry0 = twil_batched_ldg_s32x4((const int4 *) (y_qs + y_k0 + (int64_t) (sb * 4) * j_stride + y_col0));
@@ -9537,7 +9541,7 @@ index 0000000..b28d255
 +}
 diff --git a/ggml/src/ggml-cuda/twil-fattn.cuh b/ggml/src/ggml-cuda/twil-fattn.cuh
 new file mode 100644
-index 0000000..be481a5
+index 0000000..b8fb4a1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-fattn.cuh
 @@ -0,0 +1,787 @@
@@ -9678,8 +9682,8 @@ index 0000000..be481a5
 +        }
 +    } else if constexpr (type_KV == GGML_TYPE_Q8_0) {
 +        const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(row_ptr) + g;
-+        out_d  = __half2float(blk->d);
-+        out_qs = twil_pack_s8x4(blk->qs[4 * l8 + 0], blk->qs[4 * l8 + 1], blk->qs[4 * l8 + 2], blk->qs[4 * l8 + 3]);
++        out_d = __half2float(blk->d);
++        memcpy(&out_qs, blk->qs + 4 * l8, sizeof(int));
 +    } else {
 +        const half * h = reinterpret_cast<const half *>(row_ptr) + 4 * lane;
 +        const float f0x = __half2float(h[0]);
@@ -10269,8 +10273,8 @@ index 0000000..be481a5
 +    const int n_tiles    = std::max(1, (n_kv + TWIL_FA_NBATCH - 1) / TWIL_FA_NBATCH);
 +    const int nsm        = ggml_cuda_info().devices[ctx.device].nsm;
 +
-+    // Target 2 CTAs/SM across all SMs; keep pb_cnt <= 8 for low combine overhead.
-+    int pb_cnt = std::max(1, (2 * nsm + n_kv_heads - 1) / n_kv_heads);
++    // Fit cleanly inside 1 full wave (<= 2*nsm CTAs -> pb_cnt = 4 on 19-SM GP104 = 32 CTAs, zero straggler wave!).
++    int pb_cnt = std::max(1, (2 * nsm) / n_kv_heads);
 +    pb_cnt = std::min(pb_cnt, std::min(8, n_tiles));
 +
 +    cudaStream_t stream = ctx.stream();

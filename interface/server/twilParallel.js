@@ -211,10 +211,30 @@ function copySamplingParams(payload, overrides = {}) {
   return out;
 }
 
-function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onDelta }) {
+function copyCompletionParams(payload, overrides = {}) {
+  const out = {
+    temperature: payload.temperature,
+    top_p: payload.top_p,
+    top_k: payload.top_k,
+    min_p: payload.min_p,
+    repeat_penalty: payload.repeat_penalty,
+    presence_penalty: payload.presence_penalty,
+    seed: payload.seed,
+    cache_prompt: true,
+    timings_per_token: true,
+    ...overrides,
+  };
+  for (const k of Object.keys(out)) {
+    if (out[k] === undefined) delete out[k];
+  }
+  return out;
+}
+
+function requestUpstreamCompletion({ host = '127.0.0.1', port, endpoint = '/v1/chat/completions', body, signal, onDelta }) {
   return new Promise((resolve, reject) => {
     const rawBody = JSON.stringify(body);
     const streaming = body.stream === true;
+    const isRawCompletion = endpoint === '/completion';
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -227,7 +247,7 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
       {
         hostname: host,
         port,
-        path: '/v1/chat/completions',
+        path: endpoint,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
@@ -250,11 +270,13 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
           res.on('end', () => {
             try {
               const json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-              const content = json.choices?.[0]?.message?.content || '';
-              const tokens = Number(json.timings?.predicted_n ?? json.usage?.completion_tokens ?? 0);
+              const content = isRawCompletion
+                ? (typeof json.content === 'string' ? json.content : '')
+                : (json.choices?.[0]?.message?.content || '');
+              const tokens = Number(json.timings?.predicted_n ?? json.tokens_predicted ?? json.usage?.completion_tokens ?? 0);
               const predictedMs = Number(json.timings?.predicted_ms ?? 0);
               const promptMs = Number(json.timings?.prompt_ms ?? 0);
-              const promptTokens = Number(json.usage?.prompt_tokens ?? json.timings?.prompt_n ?? 0);
+              const promptTokens = Number(json.timings?.prompt_n ?? json.tokens_evaluated ?? json.usage?.prompt_tokens ?? 0);
               finish(null, { content, tokens, predictedMs, promptMs, promptTokens, raw: json });
             } catch (e) {
               finish(e);
@@ -282,7 +304,7 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
           } catch {
             return;
           }
-          const delta = obj.choices?.[0]?.delta?.content;
+          const delta = isRawCompletion ? obj.content : obj.choices?.[0]?.delta?.content;
           if (typeof delta === 'string' && delta.length > 0) {
             fullText += delta;
             if (onDelta) onDelta(delta);
@@ -292,6 +314,10 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
             if (Number.isFinite(obj.timings.predicted_ms)) predictedMs = obj.timings.predicted_ms;
             if (Number.isFinite(obj.timings.prompt_ms)) promptMs = obj.timings.prompt_ms;
             if (Number.isFinite(obj.timings.prompt_n)) promptTokens = obj.timings.prompt_n;
+          }
+          if (isRawCompletion) {
+            if (!tokens && Number.isFinite(obj.tokens_predicted)) tokens = obj.tokens_predicted;
+            if (!promptTokens && Number.isFinite(obj.tokens_evaluated)) promptTokens = obj.tokens_evaluated;
           }
           if (obj.usage) {
             if (!tokens && Number.isFinite(obj.usage.completion_tokens)) tokens = obj.usage.completion_tokens;
@@ -403,6 +429,7 @@ async function runOrderedParallelBranches({ host, port, branchSpecs, stream, res
     requestUpstreamCompletion({
       host,
       port,
+      endpoint: spec.endpoint || '/v1/chat/completions',
       body: { ...spec.body, stream },
       signal,
       onDelta: stream
@@ -431,50 +458,76 @@ async function runOrderedParallelBranches({ host, port, branchSpecs, stream, res
   return { results, parallelMs, headersSent };
 }
 
-async function generateModeBHeadings({ host, port, baseMessages, payload, plan, signal }) {
+async function generateModeBHeadings({ host, port, baseMessages, userText, useRaw, payload, plan, signal }) {
   const tSkel0 = performance.now();
   const l1Prompt = plan.twoLevel
     ? `List ${plan.pillars} short numbered major sections (2-4 words each), one per line only.`
     : `List ${plan.branches} short numbered sections (2-4 words each), one per line only.`;
 
-  const l1Body = copySamplingParams(payload, {
-    messages: [...baseMessages, { role: 'user', content: l1Prompt }],
-    max_tokens: plan.twoLevel ? 32 : 72,
-    temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
-    stream: false,
-  });
+  const l1Req = useRaw
+    ? {
+        endpoint: '/completion',
+        body: copyCompletionParams(payload, {
+          prompt: `Topic: ${userText}\n${l1Prompt}\n1. `,
+          n_predict: plan.twoLevel ? 32 : 72,
+          temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
+          stop: ['\n\n'],
+          stream: false,
+        }),
+      }
+    : {
+        endpoint: '/v1/chat/completions',
+        body: copySamplingParams(payload, {
+          messages: [...baseMessages, { role: 'user', content: l1Prompt }],
+          max_tokens: plan.twoLevel ? 32 : 72,
+          temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
+          stream: false,
+        }),
+      };
 
-  const l1Res = await requestUpstreamCompletion({ host, port, body: l1Body, signal });
-  const pillars = parseNumberedHeadings(l1Res.content, plan.twoLevel ? plan.pillars : plan.branches);
+  const l1Res = await requestUpstreamCompletion({ host, port, ...l1Req, signal });
+  const l1Text = useRaw ? `1. ${l1Res.content}` : l1Res.content;
+  const pillars = parseNumberedHeadings(l1Text, plan.twoLevel ? plan.pillars : plan.branches);
   let totalSkeletonTokens = l1Res.tokens || 0;
 
   if (!plan.twoLevel || pillars.length < 3) {
     const skeletonMs = performance.now() - tSkel0;
-    return { headings: pillars, skeletonMs, skeletonTokens: totalSkeletonTokens, outlineText: l1Res.content };
+    return { headings: pillars, skeletonMs, skeletonTokens: totalSkeletonTokens, outlineText: l1Text };
   }
 
   // Level-2 (B=4 concurrent): expand each major pillar into balanced sub-headings in one batched pass.
   const subCount = plan.subPerPillar;
   const l2Promises = pillars.map((pillar, idx) => {
     const l2Prompt = `List ${subCount} short numbered sub-headings (2-4 words each) for section ${idx + 1} ("${pillar}"), one per line only.`;
-    return requestUpstreamCompletion({
-      host,
-      port,
-      signal,
-      body: copySamplingParams(payload, {
-        messages: [...baseMessages, { role: 'user', content: l2Prompt }],
-        max_tokens: 44,
-        temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
-        stream: false,
-      }),
-    });
+    const reqSpec = useRaw
+      ? {
+          endpoint: '/completion',
+          body: copyCompletionParams(payload, {
+            prompt: `Topic: ${userText}\nSection ${idx + 1}: ${pillar}\n${l2Prompt}\n1. `,
+            n_predict: 44,
+            temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
+            stop: ['\n\n'],
+            stream: false,
+          }),
+        }
+      : {
+          endpoint: '/v1/chat/completions',
+          body: copySamplingParams(payload, {
+            messages: [...baseMessages, { role: 'user', content: l2Prompt }],
+            max_tokens: 44,
+            temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
+            stream: false,
+          }),
+        };
+    return requestUpstreamCompletion({ host, port, signal, ...reqSpec });
   });
 
   const l2Results = await Promise.all(l2Promises);
   const headings = [];
   for (let i = 0; i < pillars.length; i++) {
     totalSkeletonTokens += l2Results[i].tokens || 0;
-    const subs = parseNumberedHeadings(l2Results[i].content, subCount);
+    const subText = useRaw ? `1. ${l2Results[i].content}` : l2Results[i].content;
+    const subs = parseNumberedHeadings(subText, subCount);
     if (subs.length >= 2) {
       for (const s of subs) headings.push(`${pillars[i]} — ${s}`);
     } else {
@@ -505,6 +558,10 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
   }
 
   const baseMessages = buildBaseMessages(payload);
+  const userText = extractUserText(baseMessages);
+  // Single-turn prompts use raw /completion to bypass ~80-token Jinja chat boilerplate per branch
+  // (cutting 24-32x branch prefill by ~5-8x and preventing hidden <think> reasoning tokens).
+  const useRaw = baseMessages.length === 1 && baseMessages[0].role === 'user' && payload.use_chat_workers !== true;
   const maxTokens = Math.max(160, Number(payload.max_tokens || 2048));
   const stream = payload.stream !== false;
   const id = `chatcmpl-twil-${Date.now()}`;
@@ -516,13 +573,29 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
     let branchSpecs = [];
 
     if (plan.mode === 'A') {
-      // Zero-skeleton deterministic partition with minimal per-shard prompt tokens to avoid 32x prefill overhead.
+      // Zero-skeleton deterministic partition with ultra-compact per-shard prompt tokens.
       const perShardBudget = Math.max(24, Math.ceil((maxTokens * 1.2) / plan.shards.length));
       branchSpecs = plan.shards.map((shard, idx) => {
+        if (useRaw) {
+          const prompt = plan.kind === 'range'
+            ? `${userText}\nOnly integers ${shard.start} through ${shard.end}:\n`
+            : `${userText}\nOnly numbered items ${shard.start} through ${shard.end}:\n`;
+          return {
+            endpoint: '/completion',
+            prefixText: idx === 0 ? '' : '\n',
+            suffixText: '',
+            body: copyCompletionParams(payload, {
+              prompt,
+              n_predict: perShardBudget,
+              stop: ['\n\n'],
+            }),
+          };
+        }
         const rangeInstr = plan.kind === 'range'
           ? `Only integers ${shard.start} through ${shard.end}, no intro.`
           : `Only numbered items ${shard.start} through ${shard.end}, no intro.`;
         return {
+          endpoint: '/v1/chat/completions',
           prefixText: idx === 0 ? '' : '\n',
           suffixText: '',
           body: copySamplingParams(payload, {
@@ -536,6 +609,8 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
         host,
         port,
         baseMessages,
+        userText,
+        useRaw,
         payload,
         plan,
         signal: abortController.signal,
@@ -555,7 +630,20 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
 
       branchSpecs = skel.headings.map((heading, idx) => {
         const prev = idx > 0 ? ` (after "${skel.headings[idx - 1]}")` : '';
+        if (useRaw) {
+          return {
+            endpoint: '/completion',
+            prefixText: `${idx === 0 ? '' : '\n\n'}## ${idx + 1}. ${heading}\n\n`,
+            suffixText: '',
+            body: copyCompletionParams(payload, {
+              prompt: `Request: ${userText}\nWrite section ${idx + 1}${prev} concisely:\n\n## ${idx + 1}. ${heading}\n\n`,
+              n_predict: perSectionBudget,
+              stop: stops,
+            }),
+          };
+        }
         return {
+          endpoint: '/v1/chat/completions',
           prefixText: `${idx === 0 ? '' : '\n\n'}## ${idx + 1}. ${heading}\n\n`,
           suffixText: '',
           body: copySamplingParams(payload, {
