@@ -935,7 +935,7 @@ function createRuntimeState(preLaunchVram = null, gpuCoreCount = null, moeOt = n
 
 function updateRuntimeFromLogLine(runtime, line) {
   if (!runtime || !line) return;
-  const s = String(line).trim();
+  const s = String(line).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
   if (!s) return;
 
   const twilKernel = s.match(/TwIL: paired MMVQ active \(sm_61, (\w+), mode=(\d+), packed=([01])\)/);
@@ -1631,13 +1631,16 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       state.adoptedPid = null;
       state.startedAt = Date.now();
 
-      let lineBuf = '';
-      const onChunk = (buf) => {
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      const makeChunkHandler = (isErr) => (buf) => {
         const text = buf.toString('utf8');
         try { fs.appendFileSync(logPath, text); } catch { /* */ }
-        lineBuf += text;
-        const parts = lineBuf.split(/\r?\n/);
-        lineBuf = parts.pop() || '';
+        let merged = (isErr ? stderrBuf : stdoutBuf) + text;
+        const parts = merged.split(/\r?\n/);
+        const tail = parts.pop() || '';
+        if (isErr) stderrBuf = tail;
+        else stdoutBuf = tail;
         for (const line of parts) parseServerLine(line, gen, runtime);
       };
       child.on('error', (err) => {
@@ -1648,8 +1651,8 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
           emit({ loadGen: gen, phase: 'error', message: state.lastError, error: state.lastError, ready: false });
         }
       });
-      child.stdout.on('data', onChunk);
-      child.stderr.on('data', onChunk);
+      child.stdout.on('data', makeChunkHandler(false));
+      child.stderr.on('data', makeChunkHandler(true));
 
       child.on('exit', (code, signal) => {
         try {
@@ -1720,9 +1723,16 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
         return { cancelled: true, loadGen: gen };
       }
 
-      if (lineBuf.trim()) {
-        parseServerLine(lineBuf, gen, runtime);
-        lineBuf = '';
+      if (isTwil && (!runtime.totalLayers || !runtime.cudaModelMib)) {
+        await sleep(100);
+      }
+      if (stdoutBuf.trim()) {
+        parseServerLine(stdoutBuf, gen, runtime);
+        stdoutBuf = '';
+      }
+      if (stderrBuf.trim()) {
+        parseServerLine(stderrBuf, gen, runtime);
+        stderrBuf = '';
       }
 
       const health = evaluateRuntimeHealth(runtime, {

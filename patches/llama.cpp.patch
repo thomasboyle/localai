@@ -7865,10 +7865,10 @@ index 0000000..852f15b
 +}
 diff --git a/ggml/src/ggml-cuda/twil-decode.cuh b/ggml/src/ggml-cuda/twil-decode.cuh
 new file mode 100644
-index 0000000..c5fb651
+index 0000000..b28d255
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-decode.cuh
-@@ -0,0 +1,1660 @@
+@@ -0,0 +1,1666 @@
 +#pragma once
 +
 +// TwIL-8B GP104 (sm_61) high-efficiency single-token decode engine.
@@ -9101,7 +9101,7 @@ index 0000000..c5fb651
 +    }
 +}
 +
-+// Kernel 1b: Single-pass batched DP4A sketch scoring (reads 12.85 MB S_q ONCE across all B tokens)
++// Kernel 1b: Single-pass batched DP4A sketch scoring (chunked <=8 tokens/pass for 0B register spills)
 +// + 1-pass 512-bin FP16-radix histogram (zero minmax pass, zero minmax atomics) + dst fill.
 +template <int B_CAP>
 +__launch_bounds__(256, 4)
@@ -9113,66 +9113,72 @@ index 0000000..c5fb651
 +        float * __restrict__ dst,
 +        int * __restrict__ hist,
 +        const int V, const int B, const int stride_col_dst) {
-+    __shared__ int s_xp[B_CAP][TWIL_SL_D4];
++    static constexpr int CHUNK = (B_CAP <= 8) ? B_CAP : 8;
++    __shared__ int s_xp[CHUNK][TWIL_SL_D4];
 +    __shared__ int shist[TWIL_SL_BINS];
 +
 +    const int tid = threadIdx.x;
-+    for (int idx = tid; idx < B * TWIL_SL_D4; idx += 256) {
-+        const int bi = idx / TWIL_SL_D4;
-+        const int di = idx & (TWIL_SL_D4 - 1);
-+        s_xp[bi][di] = xp_q[idx];
-+    }
-+    __syncthreads();
++    const int v   = blockIdx.x * 256 + tid;
++    const float sc = (v < V) ? __half2float(__ldg(S_scale + v)) : 0.0f;
 +
-+    const int v = blockIdx.x * 256 + tid;
-+    uint16_t bins[B_CAP];
-+    if (v < V) {
-+        int acc[B_CAP];
-+#pragma unroll
-+        for (int b = 0; b < B_CAP; ++b) {
-+            acc[b] = 0;
++    for (int b0 = 0; b0 < B; b0 += CHUNK) {
++        const int bn = min(CHUNK, B - b0);
++        for (int idx = tid; idx < bn * TWIL_SL_D4; idx += 256) {
++            const int bi = idx / TWIL_SL_D4;
++            const int di = idx & (TWIL_SL_D4 - 1);
++            s_xp[bi][di] = xp_q[(size_t) (b0 + bi) * TWIL_SL_D4 + di];
 +        }
-+#pragma unroll 4
-+        for (int d4 = 0; d4 < TWIL_SL_D4; ++d4) {
-+            const int sw = twil_ldcs_s32(S_q + (size_t) d4 * V + v);
++        __syncthreads();
++
++        uint16_t bins[CHUNK];
++        if (v < V) {
++            int acc[CHUNK];
 +#pragma unroll
-+            for (int b = 0; b < B_CAP; ++b) {
-+                if (b < B) {
-+                    acc[b] = ggml_cuda_dp4a(sw, s_xp[b][d4], acc[b]);
++            for (int i = 0; i < CHUNK; ++i) {
++                acc[i] = 0;
++            }
++#pragma unroll 4
++            for (int d4 = 0; d4 < TWIL_SL_D4; ++d4) {
++                const int sw = twil_ldcs_s32(S_q + (size_t) d4 * V + v);
++#pragma unroll
++                for (int i = 0; i < CHUNK; ++i) {
++                    if (i < bn) {
++                        acc[i] = ggml_cuda_dp4a(sw, s_xp[i][d4], acc[i]);
++                    }
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < CHUNK; ++i) {
++                if (i < bn) {
++                    const float sf = fminf(fmaxf(static_cast<float>(acc[i]) * sc, -60000.0f), 60000.0f);
++                    const half  ch = __float2half(sf);
++                    const int   gb = b0 + i;
++                    coarse_h[(size_t) gb * V + v]         = ch;
++                    dst[(size_t) gb * stride_col_dst + v] = -1e4f;
++                    bins[i] = static_cast<uint16_t>(twil_sl_h2o(ch) >> 7);
 +                }
 +            }
 +        }
-+        const float sc = __half2float(__ldg(S_scale + v));
-+#pragma unroll
-+        for (int b = 0; b < B_CAP; ++b) {
-+            if (b < B) {
-+                const float sf = fminf(fmaxf(static_cast<float>(acc[b]) * sc, -60000.0f), 60000.0f);
-+                const half  ch = __float2half(sf);
-+                coarse_h[(size_t) b * V + v]              = ch;
-+                dst[(size_t) b * stride_col_dst + v]      = -1e4f;
-+                bins[b] = static_cast<uint16_t>(twil_sl_h2o(ch) >> 7);
-+            }
-+        }
-+    }
 +
-+    for (int b = 0; b < B; ++b) {
-+        shist[tid]       = 0;
-+        shist[tid + 256] = 0;
-+        __syncthreads();
-+        if (v < V) {
-+            atomicAdd(&shist[bins[b]], 1);
++        for (int i = 0; i < bn; ++i) {
++            shist[tid]       = 0;
++            shist[tid + 256] = 0;
++            __syncthreads();
++            if (v < V) {
++                atomicAdd(&shist[bins[i]], 1);
++            }
++            __syncthreads();
++            int * hrow = hist + (size_t) (b0 + i) * TWIL_SL_BINS;
++            const int c0 = shist[tid];
++            const int c1 = shist[tid + 256];
++            if (c0 > 0) {
++                atomicAdd(&hrow[tid], c0);
++            }
++            if (c1 > 0) {
++                atomicAdd(&hrow[tid + 256], c1);
++            }
++            __syncthreads();
 +        }
-+        __syncthreads();
-+        int * hrow = hist + (size_t) b * TWIL_SL_BINS;
-+        const int c0 = shist[tid];
-+        const int c1 = shist[tid + 256];
-+        if (c0 > 0) {
-+            atomicAdd(&hrow[tid], c0);
-+        }
-+        if (c1 > 0) {
-+            atomicAdd(&hrow[tid + 256], c1);
-+        }
-+        __syncthreads();
 +    }
 +}
 +
@@ -9271,9 +9277,9 @@ index 0000000..c5fb651
 +
 +    const block_q6_K * row = W + (int64_t) v * stride_x;
 +
-+    // Process up to 16 batch tokens per pass (for B <= 16: single pass; for B = 17..32: 2 passes,
-+    // second pass hits 100% L2 for this 3.36 KB row while keeping <= 48 regs/thread & 8 CTAs/SM!).
-+    constexpr int CHUNK = (B_CAP <= 16) ? B_CAP : 16;
++    // Process up to 8 batch tokens per pass so registers stay <= 48/thread (0B spills at 8 CTAs/SM),
++    // while each 3.36 KB AoS Q6_K row stays L2-hot across chunks.
++    constexpr int CHUNK = (B_CAP <= 8) ? B_CAP : 8;
 +    for (int b0 = 0; b0 < B; b0 += CHUNK) {
 +        const int bn = min(CHUNK, B - b0);
 +        float a[CHUNK];
@@ -9531,10 +9537,10 @@ index 0000000..c5fb651
 +}
 diff --git a/ggml/src/ggml-cuda/twil-fattn.cuh b/ggml/src/ggml-cuda/twil-fattn.cuh
 new file mode 100644
-index 0000000..1543c04
+index 0000000..be481a5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-fattn.cuh
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,787 @@
 +#pragma once
 +
 +// Dedicated GP104 (sm_61 Pascal Double-DP4A) Shared-KV FlashAttention engine for TwIL-8B:
@@ -9722,8 +9728,10 @@ index 0000000..1543c04
 +        float P_f32[TWIL_FA_NWARPS][TWIL_FA_NBATCH + 1]; // 1,056 B (warp-local exact sink probs)
 +    } p;
 +
++    float KQ_max[N_Q];                                // up to   512 B (keeps 16 regs/thread free!)
++    float KQ_sum[N_Q];                                // up to   512 B (keeps 16 regs/thread free!)
 +    int tile_active; // >0 if any query in this CTA has a finite mask entry in the current KV tile
-+}; // W=32 total: 43.13 KiB (2 CTAs/SM = 86.26 KiB <= 96 KiB on GP104!)
++}; // W=32 total: 44.14 KiB (2 CTAs/SM = 88.28 KiB <= 96 KiB on GP104, 0B register spills!)
 +
 +template <ggml_type type_KV, int W_CAP, bool use_kv_rows>
 +__launch_bounds__(256, 2)
@@ -9801,14 +9809,15 @@ index 0000000..1543c04
 +        }
 +    }
 +
-+    float KQ_max[CPW];
-+    float KQ_sum[CPW];
 +    float4 VKQ[CPW];
 +#pragma unroll
 +    for (int jc0 = 0; jc0 < CPW; ++jc0) {
-+        KQ_max[jc0] = -FLT_MAX * 0.5f;
-+        KQ_sum[jc0] = 0.0f;
-+        VKQ[jc0]    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        const int jc = warp * CPW + jc0;
++        if (lane == 0) {
++            smem.KQ_max[jc] = -FLT_MAX * 0.5f;
++            smem.KQ_sum[jc] = 0.0f;
++        }
++        VKQ[jc0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 +    }
 +
 +    __syncthreads();
@@ -9886,31 +9895,37 @@ index 0000000..1543c04
 +            for (int jc0 = 0; jc0 < CPW; ++jc0) {
 +                const int jc = warp * CPW + jc0;
 +                const int j  = jc >> 2;
-+                float score = -INFINITY;
-+                if (j < ne01 && (k0 + lane) < n_kv) {
-+                    const float mv = mask ? __half2float(__ldg(mask + (int64_t) j * s31 + (k0 + lane))) : 0.0f;
-+                    if (mv > -1e20f) {
-+                        float dot = 0.0f;
-+#pragma unroll
-+                        for (int g = 0; g < 4; ++g) {
-+                            int isum = 0;
-+#pragma unroll
-+                            for (int i = 0; i < 8; ++i) {
-+                                isum = ggml_cuda_dp4a(smem.Q_qs[jc][8 * g + i], smem.K_qs[lane][8 * g + i], isum);
-+                            }
-+                            dot = fmaf(smem.Q_d[jc][g] * smem.K_d[lane][g], static_cast<float>(isum), dot);
-+                        }
-+                        score = dot + mv;
-+                    }
++                const float mv = (j < ne01 && (k0 + lane) < n_kv)
++                    ? (mask ? __half2float(__ldg(mask + (int64_t) j * s31 + (k0 + lane))) : 0.0f)
++                    : -INFINITY;
++                if (!__any_sync(0xffffffffu, mv > -1e20f)) {
++                    continue;
 +                }
-+                const float m_tile = warp_reduce_max<32>(score);
-+                const float m_new  = fmaxf(KQ_max[jc0], m_tile);
-+                const float s_old  = (KQ_max[jc0] > -1e20f && m_new > -1e20f) ? expf(KQ_max[jc0] - m_new) : 0.0f;
-+                const float pv     = (score > -1e20f && m_new > -1e20f) ? expf(score - m_new) : 0.0f;
-+                const float p_sum  = warp_reduce_sum<32>(pv);
++                float score = -INFINITY;
++                if (mv > -1e20f) {
++                    float dot = 0.0f;
++#pragma unroll
++                    for (int g = 0; g < 4; ++g) {
++                        int isum = 0;
++#pragma unroll
++                        for (int i = 0; i < 8; ++i) {
++                            isum = ggml_cuda_dp4a(smem.Q_qs[jc][8 * g + i], smem.K_qs[lane][8 * g + i], isum);
++                        }
++                        dot = fmaf(smem.Q_d[jc][g] * smem.K_d[lane][g], static_cast<float>(isum), dot);
++                    }
++                    score = dot + mv;
++                }
++                const float old_max = smem.KQ_max[jc];
++                const float m_tile  = warp_reduce_max<32>(score);
++                const float m_new   = fmaxf(old_max, m_tile);
++                const float s_old   = (old_max > -1e20f && m_new > -1e20f) ? expf(old_max - m_new) : 0.0f;
++                const float pv      = (score > -1e20f && m_new > -1e20f) ? expf(score - m_new) : 0.0f;
++                const float p_sum   = warp_reduce_sum<32>(pv);
 +                VKQ[jc0].x *= s_old; VKQ[jc0].y *= s_old; VKQ[jc0].z *= s_old; VKQ[jc0].w *= s_old;
-+                KQ_sum[jc0] = KQ_sum[jc0] * s_old + p_sum;
-+                KQ_max[jc0] = m_new;
++                if (lane == 0) {
++                    smem.KQ_sum[jc] = smem.KQ_sum[jc] * s_old + p_sum;
++                    smem.KQ_max[jc] = m_new;
++                }
 +
 +                smem.p.P_f32[warp][lane] = pv;
 +                __syncwarp();
@@ -9935,33 +9950,42 @@ index 0000000..1543c04
 +            for (int jc0 = 0; jc0 < CPW; ++jc0) {
 +                const int jc = warp * CPW + jc0;
 +                const int j  = jc >> 2;
-+                float score = -INFINITY;
-+                if (j < ne01 && (k0 + lane) < n_kv) {
-+                    const float mv = mask ? __half2float(__ldg(mask + (int64_t) j * s31 + (k0 + lane))) : 0.0f;
-+                    if (mv > -1e20f) {
-+                        float dot = 0.0f;
-+#pragma unroll
-+                        for (int g = 0; g < 4; ++g) {
-+                            int isum = 0;
-+#pragma unroll
-+                            for (int i = 0; i < 8; ++i) {
-+                                isum = ggml_cuda_dp4a(smem.Q_qs[jc][8 * g + i], smem.K_qs[lane][8 * g + i], isum);
-+                            }
-+                            dot = fmaf(smem.Q_d[jc][g] * smem.K_d[lane][g], static_cast<float>(isum), dot);
-+                        }
-+                        score = dot + mv;
++                const float mv = (j < ne01 && (k0 + lane) < n_kv)
++                    ? (mask ? __half2float(__ldg(mask + (int64_t) j * s31 + (k0 + lane))) : 0.0f)
++                    : -INFINITY;
++                if (!__any_sync(0xffffffffu, mv > -1e20f)) {
++                    if (lane == 0) {
++                        smem.p.q.P_scale[jc] = 0.0f;
 +                    }
++                    continue;
 +                }
-+                const float m_tile = warp_reduce_max<32>(score);
-+                const float m_new  = fmaxf(KQ_max[jc0], m_tile);
-+                const float s_old  = (KQ_max[jc0] > -1e20f && m_new > -1e20f) ? expf(KQ_max[jc0] - m_new) : 0.0f;
-+                const float pv     = (score > -1e20f && m_new > -1e20f) ? expf(score - m_new) : 0.0f;
-+                const float p_sum  = warp_reduce_sum<32>(pv);
-+                const float p_max  = warp_reduce_max<32>(pv);
++                float score = -INFINITY;
++                if (mv > -1e20f) {
++                    float dot = 0.0f;
++#pragma unroll
++                    for (int g = 0; g < 4; ++g) {
++                        int isum = 0;
++#pragma unroll
++                        for (int i = 0; i < 8; ++i) {
++                            isum = ggml_cuda_dp4a(smem.Q_qs[jc][8 * g + i], smem.K_qs[lane][8 * g + i], isum);
++                        }
++                        dot = fmaf(smem.Q_d[jc][g] * smem.K_d[lane][g], static_cast<float>(isum), dot);
++                    }
++                    score = dot + mv;
++                }
++                const float old_max = smem.KQ_max[jc];
++                const float m_tile  = warp_reduce_max<32>(score);
++                const float m_new   = fmaxf(old_max, m_tile);
++                const float s_old   = (old_max > -1e20f && m_new > -1e20f) ? expf(old_max - m_new) : 0.0f;
++                const float pv      = (score > -1e20f && m_new > -1e20f) ? expf(score - m_new) : 0.0f;
++                const float p_sum   = warp_reduce_sum<32>(pv);
++                const float p_max   = warp_reduce_max<32>(pv);
 +
 +                VKQ[jc0].x *= s_old; VKQ[jc0].y *= s_old; VKQ[jc0].z *= s_old; VKQ[jc0].w *= s_old;
-+                KQ_sum[jc0] = KQ_sum[jc0] * s_old + p_sum;
-+                KQ_max[jc0] = m_new;
++                if (lane == 0) {
++                    smem.KQ_sum[jc] = smem.KQ_sum[jc] * s_old + p_sum;
++                    smem.KQ_max[jc] = m_new;
++                }
 +
 +                const uint32_t pu = (p_max > 0.0f)
 +                    ? static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv * (255.0f / p_max)))))
@@ -10051,16 +10075,20 @@ index 0000000..1543c04
 +    if (sinks != nullptr && pb_idx == 0) {
 +#pragma unroll
 +        for (int jc0 = 0; jc0 < CPW; ++jc0) {
-+            const int jc   = warp * CPW + jc0;
-+            const int c    = jc & 3;
-+            const float sv = sinks[head0 + c];
-+            const float m_new = fmaxf(KQ_max[jc0], sv);
-+            const float s_old = (KQ_max[jc0] > -1e20f) ? expf(KQ_max[jc0] - m_new) : 0.0f;
-+            KQ_max[jc0] = m_new;
-+            KQ_sum[jc0] = KQ_sum[jc0] * s_old + expf(sv - m_new);
++            const int jc      = warp * CPW + jc0;
++            const int c       = jc & 3;
++            const float sv    = sinks[head0 + c];
++            const float old_m = smem.KQ_max[jc];
++            const float m_new = fmaxf(old_m, sv);
++            const float s_old = (old_m > -1e20f) ? expf(old_m - m_new) : 0.0f;
++            if (lane == 0) {
++                smem.KQ_max[jc] = m_new;
++                smem.KQ_sum[jc] = smem.KQ_sum[jc] * s_old + expf(sv - m_new);
++            }
 +            VKQ[jc0].x *= s_old; VKQ[jc0].y *= s_old; VKQ[jc0].z *= s_old; VKQ[jc0].w *= s_old;
 +        }
 +    }
++    __syncwarp();
 +
 +    // 4. Write final normalized output (pb_cnt == 1) or partial output + (max, sum) meta (pb_cnt > 1).
 +#pragma unroll
@@ -10074,13 +10102,13 @@ index 0000000..1543c04
 +        const int row_idx = ((j * ne02) + (head0 + c)) * pb_cnt + pb_idx;
 +        float4 out = VKQ[jc0];
 +        if (pb_cnt == 1) {
-+            const float rs = KQ_sum[jc0];
++            const float rs = smem.KQ_sum[jc];
 +            out.x = fattn_normalize(out.x, rs);
 +            out.y = fattn_normalize(out.y, rs);
 +            out.z = fattn_normalize(out.z, rs);
 +            out.w = fattn_normalize(out.w, rs);
 +        } else if (lane == 0) {
-+            dst_meta[row_idx] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
++            dst_meta[row_idx] = make_float2(smem.KQ_max[jc], smem.KQ_sum[jc]);
 +        }
 +        float * out_ptr = &dst[(int64_t) row_idx * TWIL_FA_DV + 4 * lane];
 +        if (dst_aligned16) {

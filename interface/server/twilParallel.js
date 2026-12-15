@@ -198,8 +198,10 @@ function copySamplingParams(payload, overrides = {}) {
     presence_penalty: payload.presence_penalty,
     seed: payload.seed,
     cache_prompt: true,
-    timings_per_token: false,
+    timings_per_token: true,
     stream_options: { include_usage: true },
+    reasoning_budget: 0,
+    reasoning_budget_tokens: 0,
     chat_template_kwargs: { enable_thinking: false },
     ...overrides,
   };
@@ -251,8 +253,9 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
               const content = json.choices?.[0]?.message?.content || '';
               const tokens = Number(json.timings?.predicted_n ?? json.usage?.completion_tokens ?? 0);
               const predictedMs = Number(json.timings?.predicted_ms ?? 0);
+              const promptMs = Number(json.timings?.prompt_ms ?? 0);
               const promptTokens = Number(json.usage?.prompt_tokens ?? json.timings?.prompt_n ?? 0);
-              finish(null, { content, tokens, predictedMs, promptTokens, raw: json });
+              finish(null, { content, tokens, predictedMs, promptMs, promptTokens, raw: json });
             } catch (e) {
               finish(e);
             }
@@ -265,6 +268,7 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
         let fullText = '';
         let tokens = 0;
         let predictedMs = 0;
+        let promptMs = 0;
         let promptTokens = 0;
 
         const processLine = (line) => {
@@ -286,6 +290,7 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
           if (obj.timings) {
             if (Number.isFinite(obj.timings.predicted_n)) tokens = obj.timings.predicted_n;
             if (Number.isFinite(obj.timings.predicted_ms)) predictedMs = obj.timings.predicted_ms;
+            if (Number.isFinite(obj.timings.prompt_ms)) promptMs = obj.timings.prompt_ms;
             if (Number.isFinite(obj.timings.prompt_n)) promptTokens = obj.timings.prompt_n;
           }
           if (obj.usage) {
@@ -308,7 +313,7 @@ function requestUpstreamCompletion({ host = '127.0.0.1', port, body, signal, onD
           if (!tokens && fullText.length > 0) {
             tokens = Math.max(1, Math.round(fullText.length / 4));
           }
-          finish(null, { content: fullText, tokens, predictedMs, promptTokens });
+          finish(null, { content: fullText, tokens, predictedMs, promptMs, promptTokens });
         });
         res.on('error', (e) => finish(e));
       }
@@ -429,12 +434,12 @@ async function runOrderedParallelBranches({ host, port, branchSpecs, stream, res
 async function generateModeBHeadings({ host, port, baseMessages, payload, plan, signal }) {
   const tSkel0 = performance.now();
   const l1Prompt = plan.twoLevel
-    ? `Create an ultra-compact numbered outline of exactly ${plan.pillars} distinct major sections for answering the user's request above. Output ONLY the ${plan.pillars} short numbered titles (1. ... through ${plan.pillars}. ...), one per line, no explanations.`
-    : `Create an ultra-compact numbered outline of exactly ${plan.branches} distinct, non-overlapping sections for answering the user's request above. Output ONLY the ${plan.branches} short numbered titles, one per line, no explanations.`;
+    ? `List ${plan.pillars} short numbered major sections (2-4 words each), one per line only.`
+    : `List ${plan.branches} short numbered sections (2-4 words each), one per line only.`;
 
   const l1Body = copySamplingParams(payload, {
     messages: [...baseMessages, { role: 'user', content: l1Prompt }],
-    max_tokens: plan.twoLevel ? 48 : 96,
+    max_tokens: plan.twoLevel ? 32 : 72,
     temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
     stream: false,
   });
@@ -451,17 +456,14 @@ async function generateModeBHeadings({ host, port, baseMessages, payload, plan, 
   // Level-2 (B=4 concurrent): expand each major pillar into balanced sub-headings in one batched pass.
   const subCount = plan.subPerPillar;
   const l2Promises = pillars.map((pillar, idx) => {
-    const l2Prompt =
-      `Major outline:\n${pillars.map((p, i) => `${i + 1}. ${p}`).join('\n')}\n\n` +
-      `List exactly ${subCount} concise, non-overlapping sub-headings for Section ${idx + 1} ("${pillar}"). ` +
-      `Output ONLY ${subCount} short numbered titles, one per line.`;
+    const l2Prompt = `List ${subCount} short numbered sub-headings (2-4 words each) for section ${idx + 1} ("${pillar}"), one per line only.`;
     return requestUpstreamCompletion({
       host,
       port,
       signal,
       body: copySamplingParams(payload, {
         messages: [...baseMessages, { role: 'user', content: l2Prompt }],
-        max_tokens: 64,
+        max_tokens: 44,
         temperature: Math.min(Number(payload.temperature ?? 0.7), 0.3),
         stream: false,
       }),
@@ -514,12 +516,12 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
     let branchSpecs = [];
 
     if (plan.mode === 'A') {
-      // Zero-skeleton deterministic partition: 0 ms skeleton overhead!
+      // Zero-skeleton deterministic partition with minimal per-shard prompt tokens to avoid 32x prefill overhead.
       const perShardBudget = Math.max(24, Math.ceil((maxTokens * 1.2) / plan.shards.length));
       branchSpecs = plan.shards.map((shard, idx) => {
         const rangeInstr = plan.kind === 'range'
-          ? `Output ONLY the entries for integers ${shard.start} through ${shard.end} (inclusive), matching the exact requested format, with no preamble or trailing commentary.`
-          : `Output ONLY numbered items ${shard.start} through ${shard.end} (inclusive), concise and distinct, with no preamble or trailing commentary.`;
+          ? `Only integers ${shard.start} through ${shard.end}, no intro.`
+          : `Only numbered items ${shard.start} through ${shard.end}, no intro.`;
         return {
           prefixText: idx === 0 ? '' : '\n',
           suffixText: '',
@@ -545,31 +547,30 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
         return { handled: false, plan: { ...plan, fallback: 'insufficient_headings' } };
       }
 
-      const outlineBlock = skel.headings.map((h, i) => `${i + 1}. ${h}`).join('\n');
-      // Shared prefix across all W branches so -kvu unified KV caches prompt + outline ONCE!
-      const sharedOutlineMessages = [
-        ...baseMessages,
-        { role: 'assistant', content: `Outline:\n${outlineBlock}` },
-      ];
+      // Pass ONLY the branch's own heading (+ prior heading for continuity) instead of pasting
+      // all 24 headings into every branch — slashes parallel branch prefill by ~8-10x!
       const perSectionBudget = Math.max(48, Math.ceil((maxTokens * 1.15) / skel.headings.length));
       const userStops = Array.isArray(payload.stop) ? payload.stop : (typeof payload.stop === 'string' ? [payload.stop] : []);
       const stops = [...new Set([...userStops, '\n## ', '\n# '])];
 
-      branchSpecs = skel.headings.map((heading, idx) => ({
-        prefixText: `${idx === 0 ? '' : '\n\n'}## ${idx + 1}. ${heading}\n\n`,
-        suffixText: '',
-        body: copySamplingParams(payload, {
-          messages: [
-            ...sharedOutlineMessages,
-            {
-              role: 'user',
-              content: `Write ONLY section ${idx + 1} ("${heading}") concisely (~${Math.max(30, Math.round(perSectionBudget * 0.7))} words). Do not repeat the heading or write other sections.`,
-            },
-          ],
-          max_tokens: perSectionBudget,
-          stop: stops,
-        }),
-      }));
+      branchSpecs = skel.headings.map((heading, idx) => {
+        const prev = idx > 0 ? ` (after "${skel.headings[idx - 1]}")` : '';
+        return {
+          prefixText: `${idx === 0 ? '' : '\n\n'}## ${idx + 1}. ${heading}\n\n`,
+          suffixText: '',
+          body: copySamplingParams(payload, {
+            messages: [
+              ...baseMessages,
+              {
+                role: 'user',
+                content: `Write ONLY section ${idx + 1} ("${heading}")${prev} in ~${Math.max(35, Math.round(perSectionBudget * 0.7))} words. No heading.`,
+              },
+            ],
+            max_tokens: perSectionBudget,
+            stop: stops,
+          }),
+        };
+      });
     } else if (plan.mode === 'C') {
       // Role-Locked Collaborative Reasoning (W <= 6 for 8B coherence).
       const perRoleBudget = Math.max(96, Math.ceil((maxTokens * 1.15) / plan.roles.length));
@@ -606,27 +607,39 @@ async function runParallelChat({ host = '127.0.0.1', port, payload, req, res, co
 
     const parallelTokens = results.reduce((sum, r) => sum + (r.tokens || 0), 0);
     const totalTokens = parallelTokens + (plan.mode === 'B' ? Math.round(skeletonTokens * 0.5) : 0);
-    const totalDecodeMs = Math.max(0.01, skeletonMs + parallelMs);
-    const effectiveTps = totalTokens / (totalDecodeMs / 1000);
+    const maxPredMs = results.reduce((mx, r) => Math.max(mx, Number(r.predictedMs || 0)), 0);
+    const maxPromptMs = results.reduce((mx, r) => Math.max(mx, Number(r.promptMs || 0)), 0);
+    const decodeWindowMs = maxPredMs > 0 ? Math.min(parallelMs, maxPredMs) : parallelMs;
+    const prefillWindowMs = Math.max(0, parallelMs - decodeWindowMs);
+    const totalWallMs = Math.max(0.01, skeletonMs + parallelMs);
+    const effectiveTps = totalTokens / (totalWallMs / 1000);
     const parallelTps = parallelTokens / (parallelMs / 1000);
-    const promptTokens = results[0]?.promptTokens || 0;
+    const decodeTps = parallelTokens / (Math.max(0.01, decodeWindowMs) / 1000);
+    const promptTokens = results.reduce((sum, r) => sum + (r.promptTokens || 0), 0);
 
     const twilMeta = {
       mode: plan.mode,
       reason: plan.reason,
       branches: branchSpecs.length,
       skeleton_ms: Number(skeletonMs.toFixed(2)),
+      prefill_ms: Number(prefillWindowMs.toFixed(2)),
+      max_branch_prompt_ms: Number(maxPromptMs.toFixed(2)),
+      decode_ms: Number(decodeWindowMs.toFixed(2)),
       parallel_ms: Number(parallelMs.toFixed(2)),
-      total_ms: Number(totalDecodeMs.toFixed(2)),
+      total_ms: Number(totalWallMs.toFixed(2)),
       parallel_tokens: parallelTokens,
-      effective_tps: Number(effectiveTps.toFixed(2)),
+      prompt_tokens_total: promptTokens,
+      decode_tps: Number(decodeTps.toFixed(2)),
       parallel_tps: Number(parallelTps.toFixed(2)),
+      effective_tps: Number(effectiveTps.toFixed(2)),
     };
 
     const timings = {
       predicted_n: totalTokens,
-      predicted_ms: totalDecodeMs,
+      predicted_ms: totalWallMs,
       predicted_per_second: effectiveTps,
+      decode_ms: decodeWindowMs,
+      decode_per_second: decodeTps,
       prompt_n: promptTokens,
     };
     const usage = {

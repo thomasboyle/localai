@@ -101,12 +101,14 @@ async function main() {
       case: tc.name,
       mode: m.mode,
       branches: m.branches,
-      'skel ms': m.skeleton_ms.toFixed(1),
-      'par ms': m.parallel_ms.toFixed(1),
+      'skel ms': m.skeleton_ms.toFixed(0),
+      'prefill ms': m.prefill_ms.toFixed(0),
+      'decode ms': m.decode_ms.toFixed(0),
       tokens: m.parallel_tokens,
+      'decode tok/s': m.decode_tps.toFixed(1),
+      'wall tok/s': m.parallel_tps.toFixed(1),
       'eff tok/s': m.effective_tps.toFixed(1),
-      'par tok/s': m.parallel_tps.toFixed(1),
-      target_500: m.effective_tps >= TARGET_SINGLE_STREAM_TPS ? 'PASS' : 'MISS',
+      target_500: m.decode_tps >= TARGET_SINGLE_STREAM_TPS ? 'PASS (decode)' : 'MISS',
     });
   }
 

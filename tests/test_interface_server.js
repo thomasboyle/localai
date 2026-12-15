@@ -221,7 +221,7 @@ describe('llama launch environment & args', () => {
           '-ot', '.*=CPU', '-ctk', 'f16', '--cache-type-v=f16'] };
       const args = llama.buildArgs(settings, entry.path, null);
       for (const [flag, value] of Object.entries({
-        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '32', '-ub': '64', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
+        '-ngl': 'all', '-dev': 'CUDA0', '-fit': 'off', '-np': '32', '-ub': '256', '-fa': 'on', '-ctk': 'f16', '--cache-type-v': 'f16',
       })) {
         assert.ok(args.includes(flag));
         assert.equal(args[args.indexOf(flag) + 1], value);
@@ -1234,6 +1234,8 @@ describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orches
       assert.equal(out.handled, true);
       assert.equal(out.plan.mode, 'B');
       assert.equal(out.twilMeta.branches, 8);
+      assert.ok(out.twilMeta.decode_tps > 0);
+      assert.equal(Number.isFinite(out.twilMeta.prefill_ms), true);
       const parsed = JSON.parse(jsonBody);
       assert.match(parsed.choices[0].message.content, /## 1\. Refraction — Entry/);
       assert.match(parsed.choices[0].message.content, /## 8\. Geometry — Exit/);

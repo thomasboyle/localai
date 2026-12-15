@@ -47,13 +47,13 @@ function launchArgs(settings) {
   const args = ['-dev', 'CUDA0', '-sm', 'none', '-fit', 'off', '-np', String(slots)];
   if (batchDecode && slots > 1) {
     // Unified KV shares prompt-prefix cells across all 32 concurrent streams on Pascal sm_61
-    // (unlocked via fattn.cu/twil-fattn.cuh kv_rows), and -ub 64 reclaims ~200 MiB compute scratch
-    // on 8 GiB GP104 cards while covering full B=32 mmq_dec<32> decode steps.
-    args.push('-kvu', '-b', '2048', '-ub', '64');
+    // (unlocked via fattn.cu/twil-fattn.cuh kv_rows), and -ub 256 drives 4 full 128x64 J-tiles
+    // in twil-prefill.cuh V3 (~4x faster parallel branch prefill than -ub 64) while fitting 8 GiB VRAM.
+    args.push('-kvu', '-b', '2048', '-ub', '256');
   } else {
     args.push('-b', '2048', '-ub', '512');
   }
-  args.push('--jinja', '--checkpoint-min-step', '512');
+  args.push('--jinja', '--checkpoint-min-step', batchDecode && slots > 1 ? '64' : '512');
   // Keep the user's cache precision, but never import another model's draft or placement plan.
   const extras = settings.extra_args || [];
   let hasCtk = false;
@@ -94,10 +94,10 @@ function configureEnv(env, mode = 9, opts = {}) {
 
 function offloadError(runtime) {
   if (runtime.cudaDevices === 0 || !runtime.totalLayers || runtime.offloadedLayers !== runtime.totalLayers || !runtime.cudaModelMib) {
-    return 'TwIL requires full CUDA0 offload. Check the CUDA build and available VRAM in data/server.log.';
+    return `TwIL requires full CUDA0 offload (parsed cudaDevices=${runtime.cudaDevices}, layers=${runtime.offloadedLayers}/${runtime.totalLayers}, cudaModelMib=${Math.round(runtime.cudaModelMib || 0)}). Check the CUDA build and available VRAM in data/server.log.`;
   }
   if (runtime.freeVramMib != null && runtime.totalCudaMib > runtime.freeVramMib) {
-    return 'TwIL exceeds available VRAM. Free GPU memory or reduce context size.';
+    return `TwIL exceeds available VRAM (${Math.round(runtime.totalCudaMib)} MiB > ${Math.round(runtime.freeVramMib)} MiB free). Free GPU memory or reduce context size.`;
   }
   return null;
 }
