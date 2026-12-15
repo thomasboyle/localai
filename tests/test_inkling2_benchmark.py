@@ -89,6 +89,16 @@ class TestInkling2LosslessBenchmark(unittest.TestCase):
             free_vram_mib=7000.0,
         )
         self.assertEqual(len(no_ds), 3)
+        self.assertEqual(profiles[1].args[profiles[1].args.index("--poll") + 1], "100")
+
+        diag = bench.build_diagnostic_specs(
+            model_path="models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+            server_path="llama-server",
+            free_vram_mib=7000.0,
+        )
+        self.assertEqual(diag[0].name, "diag_opt_t1")
+        self.assertEqual(diag[0].env_overrides["GGML_CUDA_D2H_STREAM"], "0")
+        self.assertEqual(diag[1].env_overrides["GGML_CUDA_D2H_STREAM"], "1")
 
     def test_clean_env_strips_twil_and_legacy_lossy_vars(self) -> None:
         cleaned = bench.build_clean_env(

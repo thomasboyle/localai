@@ -290,6 +290,7 @@ function launchArgs({
     '-c', String(ctx),
     '-np', '1',
     '-t', String(threads),
+    '--poll', '100',
     '-ngl', '99',
     '-fit', 'off',
     '-fa', 'on',

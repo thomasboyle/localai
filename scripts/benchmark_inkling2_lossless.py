@@ -377,6 +377,7 @@ def build_profile_specs(
     # 2. optimized_strict_t1
     plan_t1 = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off")
     opt_t1_args = common_head + [
+        "--poll", "100",
         "-b", str(plan_t1.batch),
         "-ub", str(plan_t1.ubatch),
         "--op-offload" if plan_t1.op_offload else "--no-op-offload",
@@ -387,7 +388,7 @@ def build_profile_specs(
         description=(
             f"Optimized lossless T=1 (core{plan_t1.core_n}, -ub {plan_t1.ubatch} "
             f"{'--op-offload' if plan_t1.op_offload else '--no-op-offload'}, F16 KV, "
-            "Pascal graphs+scale-fold+WDDM spin+AVX2+CE#2)"
+            "Pascal graphs+scale-fold+WDDM spin+poll100+low-shuffle AVX2)"
         ),
         server_path=str(server_path),
         args=opt_t1_args,
@@ -399,6 +400,7 @@ def build_profile_specs(
     # 3. optimized_ngram_spec
     plan_ngram = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="ngram")
     ngram_args = common_head + [
+        "--poll", "100",
         "-b", str(plan_ngram.batch),
         "-ub", str(plan_ngram.ubatch),
         "--op-offload" if plan_ngram.op_offload else "--no-op-offload",
@@ -428,6 +430,7 @@ def build_profile_specs(
         plan_ds = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=dspark_path, spec_mode="auto")
         if plan_ds.use_dspark:
             ds_args = common_head + [
+                "--poll", "100",
                 "-b", str(plan_ds.batch),
                 "-ub", str(plan_ds.ubatch),
                 "--op-offload" if plan_ds.op_offload else "--no-op-offload",
@@ -456,6 +459,86 @@ def build_profile_specs(
                 plan=asdict(plan_ds),
             ))
     return profiles
+
+
+def build_diagnostic_specs(
+    model_path: str,
+    server_path: str,
+    free_vram_mib: Optional[float],
+    ctx: int = 8192,
+    threads: int = 8,
+    port: int = 8091,
+    host: str = "127.0.0.1",
+) -> List[ProfileSpec]:
+    """Per-lever lossless ablation suite to isolate every ms/token on Windows WDDM + Coffee Lake."""
+    plan = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off")
+    base_env = {
+        "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
+        "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
+        "GGML_CUDA_WDDM_SPIN_US": "2000",
+        "GGML_CUDA_D2H_STREAM": "0",
+        "GGML_SCHED_HOST_PREFETCH": "0",
+    }
+    strip = ["GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION"]
+
+    def make_spec(
+        name: str,
+        desc: str,
+        *,
+        t: int = threads,
+        poll: int = 100,
+        core_n: int = plan.core_n,
+        op_offload: bool = plan.op_offload,
+        env_patch: Optional[Dict[str, str]] = None,
+    ) -> ProfileSpec:
+        env = dict(base_env)
+        if env_patch:
+            env.update(env_patch)
+        args = [
+            "-m", str(model_path),
+            "--host", host,
+            "--port", str(port),
+            "-c", str(ctx),
+            "-np", "1",
+            "-t", str(t),
+            "--poll", str(poll),
+            "-ngl", "99",
+            "-fit", "off",
+            "-fa", "on",
+            "-ctk", "f16",
+            "-ctv", "f16",
+            "-b", str(plan.batch),
+            "-ub", str(plan.ubatch),
+            "--load-mode", "none",
+            "--op-offload" if op_offload else "--no-op-offload",
+            "-ot", build_moe_ot(core_n),
+            "--metrics",
+            "--no-ui",
+            "--jinja",
+        ]
+        p_dict = asdict(plan)
+        p_dict["core_n"] = core_n
+        p_dict["op_offload"] = op_offload
+        return ProfileSpec(
+            name=name,
+            description=desc,
+            server_path=str(server_path),
+            args=args,
+            env_overrides=env,
+            env_strip=list(strip),
+            plan=p_dict,
+        )
+
+    return [
+        make_spec("diag_opt_t1", f"Reference optimized T=1 (core{plan.core_n}, poll=100, d2h=0, spin=2000, t={threads})"),
+        make_spec("diag_d2h_stream_on", "Ablation: GGML_CUDA_D2H_STREAM=1 (WDDM cross-stream test)", env_patch={"GGML_CUDA_D2H_STREAM": "1"}),
+        make_spec("diag_spin_off", "Ablation: GGML_CUDA_WDDM_SPIN_US=0", env_patch={"GGML_CUDA_WDDM_SPIN_US": "0"}),
+        make_spec("diag_graphs_off", "Ablation: GGML_CUDA_ALLOW_PASCAL_GRAPHS=0", env_patch={"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "0", "GGML_CUDA_DISABLE_GRAPHS": "1"}),
+        make_spec("diag_fusion_off", "Ablation: GGML_CUDA_ALLOW_PASCAL_FUSION=0", env_patch={"GGML_CUDA_ALLOW_PASCAL_FUSION": "0"}),
+        make_spec("diag_poll_50", "Ablation: --poll 50 (default threadpool spin)", poll=50),
+        make_spec("diag_t12", "Ablation: -t 12 (HT test on 9900K)", t=12),
+        make_spec("diag_t16", "Ablation: -t 16 (all logical threads on 9900K)", t=16),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1086,6 +1169,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--parity-tokens", type=int, default=96)
     ap.add_argument("--quick", action="store_true", help="Fast 1-rep / 96-token sanity run")
+    ap.add_argument("--diagnose", action="store_true", help="Run per-lever ablation suite (d2h, spin, graphs, fusion, poll, threads)")
     ap.add_argument("--skip-parity", action="store_true")
     ap.add_argument("--strict-parity", action="store_true", help="Exit code 1 if any profile fails parity gate")
     ap.add_argument("--profiles", default=None, help="Comma-separated subset of profile names to run")
@@ -1095,7 +1179,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    if args.quick:
+    if args.diagnose:
+        args.reps = 1
+        args.tokens = min(args.tokens, 128)
+        args.skip_parity = True
+    elif args.quick:
         args.reps = 1
         args.tokens = min(args.tokens, 96)
         args.parity_tokens = min(args.parity_tokens, 48)
@@ -1113,17 +1201,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     initial_gpu = query_nvidia_smi()
     free_vram = initial_gpu["vram_free_mib"] if initial_gpu else None
 
-    specs = build_profile_specs(
-        model_path=str(model_path),
-        server_path=str(server_path),
-        baseline_server_path=args.baseline_server,
-        dspark_path=dspark_path,
-        free_vram_mib=free_vram,
-        ctx=args.ctx,
-        threads=args.threads,
-        port=args.port,
-        host=args.host,
-    )
+    if args.diagnose:
+        specs = build_diagnostic_specs(
+            model_path=str(model_path),
+            server_path=str(server_path),
+            free_vram_mib=free_vram,
+            ctx=args.ctx,
+            threads=args.threads,
+            port=args.port,
+            host=args.host,
+        )
+    else:
+        specs = build_profile_specs(
+            model_path=str(model_path),
+            server_path=str(server_path),
+            baseline_server_path=args.baseline_server,
+            dspark_path=dspark_path,
+            free_vram_mib=free_vram,
+            ctx=args.ctx,
+            threads=args.threads,
+            port=args.port,
+            host=args.host,
+        )
     if args.profiles:
         wanted = {s.strip() for s in args.profiles.split(",") if s.strip()}
         specs = [sp for sp in specs if sp.name in wanted]
@@ -1132,7 +1231,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = pathlib.Path(args.out) if args.out else pathlib.Path("benchmark_results") / f"inkling2_lossless_{stamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    active_prompts = PROMPTS[:2] if args.quick else PROMPTS
+    active_prompts = PROMPTS[:1] if args.diagnose else (PROMPTS[:2] if args.quick else PROMPTS)
     baseline_parity_outputs: Dict[str, Dict[str, Any]] = {}
     profile_reports: List[Dict[str, Any]] = []
     any_parity_fail = False

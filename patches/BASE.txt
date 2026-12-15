@@ -102,17 +102,18 @@ Inkling 2 Mini 100%-lossless single-chat decode stack (i9-9900K + 32GB DDR4-3200
       GGML_CUDA_ALLOW_PASCAL_FUSION=1 NVFP4 per-expert F32 scale fold inside ggml_cuda_mul_mat_id.
     - Dual Copy Engine D2H activation prefetch + bounded WDDM spin-poll (ggml/src/ggml-backend*,
       ggml/src/ggml-cuda/common.cuh, ggml-cuda.cu, ggml-cpu.cpp): dedicated non-blocking
-      d2h_copy_stream (Copy Engine #2) for hybrid GPU->CPU activation handoff, host weight
-      prefetch OFF by default on WDDM (GGML_SCHED_HOST_PREFETCH=0), and opt-in bounded
-      cudaEventQuery/cudaStreamQuery spin-poll (GGML_CUDA_WDDM_SPIN_US=2000) falling back to
-      blocking sync with zero idle CPU burn or deadlock risk.
-    - Stock-order 0-ULP bit-exact AVX2+FMA CPU MoE overhaul (ggml/src/ggml-cpu/quants.h,
-      arch/x86/quants.c, ggml-cpu.c, src/llama-graph.cpp): 4x1 GEMV + stripN (T=2..8) GEMM
-      for NVFP4 & Q8_0 and 2x1 GEMV + 2-row-blocked stripN GEMM for Q5_K preserving exact stock
-      per-column FMA order with post-hsum fused scalar/per-expert scale, row-parallel src1
-      quantization fixing cross-core false sharing & skipping -1 ids, zero-atomic static
-      4-row-aligned bands for T=1..8, exact tanhf/expf fused CPU SiTU, and exact non-FMA
-      left-to-right fused CPU MoE weighted-sum (8x smaller CPU->GPU H2D activation transfer).
+      d2h_copy_stream (opt-in via GGML_CUDA_D2H_STREAM=1 on Windows WDDM to avoid cross-stream
+      KMD flushes on tiny 9 KiB transfers; default ON on Linux/POSIX), host weight prefetch OFF
+      by default on WDDM (GGML_SCHED_HOST_PREFETCH=0), and opt-in bounded cudaEventQuery /
+      cudaStreamQuery spin-poll (GGML_CUDA_WDDM_SPIN_US=2000) falling back to blocking sync.
+    - Low-shuffle lossless AVX2+FMA CPU MoE overhaul (ggml/src/ggml-cpu/quants.h,
+      arch/x86/quants.c, ggml-cpu.c, src/llama-graph.cpp): q8-permuted 4x1 GEMV + stripN (T=2..8)
+      GEMM for NVFP4 (zero per-row q4 unpack/permute2x128 Port-5 shuffles, exact int32 subblock
+      sumi_lo+sumi_hi matching scalar reference), 4x1/stripN Q8_0, 2x1/2-row-blocked stripN Q5_K
+      with post-hsum fused scalar/per-expert scale, row-parallel src1 quantization fixing
+      cross-core false sharing & skipping -1 ids, zero-atomic static 4-row-aligned bands for
+      T=1..8, exact tanhf/expf fused CPU SiTU, and exact non-FMA left-to-right fused CPU MoE
+      weighted-sum (8x smaller CPU->GPU H2D activation transfer).
     - Lossless Inkling 2 output & speculative decoding (src/models/inkling2.cpp, common/common.h,
       tools/server/server-context.cpp, common/speculative.cpp, src/models/dspark.cpp): skip
       redundant T=1 ggml_cont on contiguous unpadded output view, bounded lookup_n_rs_seq (<= 3,
