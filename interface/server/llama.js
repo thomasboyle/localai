@@ -1154,7 +1154,7 @@ function evaluateRuntimeHealth(runtime, { isInkling = false, isInkling2Mini = fa
  */
 function buildArgs(settings, modelPath, mmprojPath, inklingInfo, opts = {}) {
   const isTwil = twil.matches(modelPath);
-  const ctx = Number(settings.context_size) || 32768;
+  const ctx = isTwil ? twil.effectiveContextSize(settings) : (Number(settings.context_size) || 32768);
   const info = inklingInfo || detectInklingModel(modelPath);
   const isInkling = Boolean(info.isInkling);
   const isInkling2Mini = Boolean(info.isInkling2Mini);

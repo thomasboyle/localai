@@ -227,6 +227,12 @@ describe('llama launch environment & args', () => {
         assert.equal(args[args.indexOf(flag) + 1], value);
       }
       assert.ok(args.includes('-kvu'));
+      assert.equal(args[args.indexOf('-c') + 1], '8192');
+      // Default batched TwIL (no explicit KV flags) selects lossless Q8_0 KV + 16384 unified KV floor.
+      const defaultTwilArgs = llama.buildArgs({ ...DEFAULTS, context_size: 8192 }, entry.path, null);
+      assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-c') + 1], '16384');
+      assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-ctk') + 1], 'q8_0');
+      assert.equal(defaultTwilArgs[defaultTwilArgs.indexOf('-ctv') + 1], 'q8_0');
       const singleArgs = llama.buildArgs({ ...settings, twil_batch_decode: false }, entry.path, null);
       assert.equal(singleArgs[singleArgs.indexOf('-np') + 1], '1');
       assert.equal(singleArgs[singleArgs.indexOf('-ub') + 1], '512');
@@ -1061,6 +1067,13 @@ describe('TwIL Phase 1 & Phase 2 runtime markers & parallel single-stream orches
     assert.equal(pB24.mode, 'B');
     assert.equal(pB24.twoLevel, true);
     assert.equal(pB24.branches, 24);
+
+    const pBMerge = twilParallel.classifyPrompt({
+      messages: [{ role: 'user', content: 'Implement merge sort in JavaScript and explain its time complexity, space complexity, stability, iterative variant, and practical tradeoffs.' }],
+      max_tokens: 2048,
+    }, { maxSlots: 32 });
+    assert.equal(pBMerge.mode, 'B');
+    assert.equal(pBMerge.branches, 24);
 
     const pC = twilParallel.classifyPrompt({
       messages: [{ role: 'user', content: 'Prove why merge sort has O(n log n) worst-case complexity and verify edge cases.' }],

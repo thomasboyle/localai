@@ -5851,10 +5851,16 @@ index 1b128ae..d04a16d 100644
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index d67475e..52f1980 100644
+index d67475e..8f51aba 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
-@@ -16,3 +16,15 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1,3 +1,5 @@
++#pragma once
++
+ #include "mm.cuh"
+ 
+ #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
+@@ -16,3 +18,15 @@ void ggml_cuda_op_mul_mat_vec_q(
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
      const int64_t src1_padded_row_size, cudaStream_t stream);
@@ -7859,10 +7865,10 @@ index 0000000..852f15b
 +}
 diff --git a/ggml/src/ggml-cuda/twil-decode.cuh b/ggml/src/ggml-cuda/twil-decode.cuh
 new file mode 100644
-index 0000000..c1fbf01
+index 0000000..c5fb651
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-decode.cuh
-@@ -0,0 +1,1657 @@
+@@ -0,0 +1,1660 @@
 +#pragma once
 +
 +// TwIL-8B GP104 (sm_61) high-efficiency single-token decode engine.
@@ -8014,16 +8020,19 @@ index 0000000..c1fbf01
 +    const int half_blk   = lane16 >> 3;
 +    const int qtr        = (lane16 >> 2) & 1;
 +    const int bq8_offset = 4 * half_blk + qtr;
-+    const int iqs8_pair  = lane16 & 3; // int2 index = 2*(lane16 & 3) ints
++    const int iqs8_pair  = lane16 & 3;
 +    twil_q6_act a;
 +#pragma unroll
 +    for (int i = 0; i < 2; ++i) {
 +        const block_q8_1 * act = y + bq8_offset + 2 * i;
-+        const int2 uv = __ldg(reinterpret_cast<const int2 *>(act->qs) + iqs8_pair);
-+        a.u[2 * i + 0] = uv.x;
-+        a.u[2 * i + 1] = uv.y;
++        // block_q8_1 is 36 bytes (4B ds + 32B qs), so act->qs is only 4-byte aligned on even blocks.
++        const int * p = reinterpret_cast<const int *>(act->qs) + 2 * iqs8_pair;
++        const int u0 = __ldg(p);
++        const int u1 = __ldg(p + 1);
++        a.u[2 * i + 0] = u0;
++        a.u[2 * i + 1] = u1;
 +        a.d8[i] = __low2float(__ldg(&act->ds));
-+        a.neg32[i] = ggml_cuda_dp4a(0xE0E0E0E0, uv.y, ggml_cuda_dp4a(0xE0E0E0E0, uv.x, 0));
++        a.neg32[i] = ggml_cuda_dp4a(0xE0E0E0E0, u1, ggml_cuda_dp4a(0xE0E0E0E0, u0, 0));
 +    }
 +    return a;
 +}
@@ -9522,10 +9531,10 @@ index 0000000..c1fbf01
 +}
 diff --git a/ggml/src/ggml-cuda/twil-fattn.cuh b/ggml/src/ggml-cuda/twil-fattn.cuh
 new file mode 100644
-index 0000000..4027dec
+index 0000000..1543c04
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/twil-fattn.cuh
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,765 @@
 +#pragma once
 +
 +// Dedicated GP104 (sm_61 Pascal Double-DP4A) Shared-KV FlashAttention engine for TwIL-8B:
@@ -9631,10 +9640,10 @@ index 0000000..4027dec
 +            d * float(blk->qs[4 * l8 + 2]),
 +            d * float(blk->qs[4 * l8 + 3]));
 +    } else {
-+        const half2 * h2 = reinterpret_cast<const half2 *>(row_ptr) + 2 * lane;
-+        const float2 f0 = __half22float2(h2[0]);
-+        const float2 f1 = __half22float2(h2[1]);
-+        return make_float4(f0.x, f0.y, f1.x, f1.y);
++        const half * h = reinterpret_cast<const half *>(row_ptr) + 4 * lane;
++        return make_float4(
++            __half2float(h[0]), __half2float(h[1]),
++            __half2float(h[2]), __half2float(h[3]));
 +    }
 +}
 +
@@ -9666,17 +9675,19 @@ index 0000000..4027dec
 +        out_d  = __half2float(blk->d);
 +        out_qs = twil_pack_s8x4(blk->qs[4 * l8 + 0], blk->qs[4 * l8 + 1], blk->qs[4 * l8 + 2], blk->qs[4 * l8 + 3]);
 +    } else {
-+        const half2 * h2 = reinterpret_cast<const half2 *>(row_ptr) + 2 * lane;
-+        const float2 f0 = __half22float2(h2[0]);
-+        const float2 f1 = __half22float2(h2[1]);
-+        float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
++        const half * h = reinterpret_cast<const half *>(row_ptr) + 4 * lane;
++        const float f0x = __half2float(h[0]);
++        const float f0y = __half2float(h[1]);
++        const float f1x = __half2float(h[2]);
++        const float f1y = __half2float(h[3]);
++        float amax = fmaxf(fmaxf(fabsf(f0x), fabsf(f0y)), fmaxf(fabsf(f1x), fabsf(f1y)));
 +        amax = twil_subwarp8_max(amax);
 +        const float d   = amax * (1.0f / 127.0f);
 +        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
 +        out_d  = d;
 +        out_qs = twil_pack_s8x4(
-+            __float2int_rn(f0.x * inv), __float2int_rn(f0.y * inv),
-+            __float2int_rn(f1.x * inv), __float2int_rn(f1.y * inv));
++            __float2int_rn(f0x * inv), __float2int_rn(f0y * inv),
++            __float2int_rn(f1x * inv), __float2int_rn(f1y * inv));
 +    }
 +}
 +
@@ -9729,6 +9740,7 @@ index 0000000..4027dec
 +        const int ne01, // B (active queries, <= W_CAP)
 +        const int ne02, // n_q_heads (= 4 * n_kv_heads)
 +        const int n_kv, // number of KV columns (kv_rows->ne[0] or K->ne[1])
++        const int n_kv_phys, // physical row capacity of K/V (K->ne[1])
 +        const int64_t s01, const int64_t s02,
 +        const int64_t nb11, const int64_t nb12,
 +        const int64_t nb21, const int64_t nb22,
@@ -9749,6 +9761,8 @@ index 0000000..4027dec
 +
 +    const char * K_head = K + (int64_t) h_kv * nb12;
 +    const char * V_head = V + (int64_t) h_kv * nb22;
++    const bool q_aligned16   = ((((uintptr_t) Q) & 15) == 0) && ((s01 & 3) == 0) && ((s02 & 3) == 0);
++    const bool dst_aligned16 = ((((uintptr_t) dst) & 15) == 0);
 +
 +    // 1. Load & quantize all N_Q queries for this KV head group into SMEM once.
 +    ggml_cuda_pdl_sync();
@@ -9759,7 +9773,12 @@ index 0000000..4027dec
 +        const int c  = jc & 3;
 +        if (j < ne01) {
 +            const float * q_ptr = Q + (int64_t) (head0 + c) * s02 + (int64_t) j * s01 + 4 * lane;
-+            const float4 q4 = *(const float4 *) q_ptr;
++            float4 q4;
++            if (q_aligned16) {
++                q4 = *(const float4 *) q_ptr;
++            } else {
++                q4 = make_float4(q_ptr[0], q_ptr[1], q_ptr[2], q_ptr[3]);
++            }
 +            const float qx = q4.x * scale;
 +            const float qy = q4.y * scale;
 +            const float qz = q4.z * scale;
@@ -9833,7 +9852,7 @@ index 0000000..4027dec
 +            float kd  = 0.0f;
 +            if (k_col < n_kv) {
 +                const int phys_k = use_kv_rows ? kv_rows_ptr[k_col] : k_col;
-+                if (phys_k >= 0) {
++                if (phys_k >= 0 && phys_k < n_kv_phys) {
 +                    twil_load_k_row_q8<type_KV>(K_head + (int64_t) phys_k * nb11, lane, kqs, kd);
 +                }
 +            }
@@ -9854,7 +9873,7 @@ index 0000000..4027dec
 +                float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 +                if (k_col < n_kv) {
 +                    const int phys_k = use_kv_rows ? kv_rows_ptr[k_col] : k_col;
-+                    if (phys_k >= 0) {
++                    if (phys_k >= 0 && phys_k < n_kv_phys) {
 +                        v4 = twil_load_kv_row_f32x4<type_KV>(V_head + (int64_t) phys_k * nb21, lane);
 +                    }
 +                }
@@ -9970,7 +9989,7 @@ index 0000000..4027dec
 +                    float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 +                    if (k_col < n_kv) {
 +                        const int phys_k = use_kv_rows ? kv_rows_ptr[k_col] : k_col;
-+                        if (phys_k >= 0) {
++                        if (phys_k >= 0 && phys_k < n_kv_phys) {
 +                            v4 = twil_load_kv_row_f32x4<type_KV>(V_head + (int64_t) phys_k * nb21, lane);
 +                        }
 +                    }
@@ -10063,7 +10082,15 @@ index 0000000..4027dec
 +        } else if (lane == 0) {
 +            dst_meta[row_idx] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
 +        }
-+        *(float4 *) &dst[(int64_t) row_idx * TWIL_FA_DV + 4 * lane] = out;
++        float * out_ptr = &dst[(int64_t) row_idx * TWIL_FA_DV + 4 * lane];
++        if (dst_aligned16) {
++            *(float4 *) out_ptr = out;
++        } else {
++            out_ptr[0] = out.x;
++            out_ptr[1] = out.y;
++            out_ptr[2] = out.z;
++            out_ptr[3] = out.w;
++        }
 +    }
 +}
 +
@@ -10119,7 +10146,12 @@ index 0000000..4027dec
 +    if (max_bias != 0.0f || logit_softcap != 0.0f) {
 +        return false;
 +    }
-+    if (Q->nb[0] != sizeof(float) || (Q->nb[1] % 16) != 0 || (Q->nb[2] % 16) != 0) {
++    const ggml_tensor * kv_rows = dst->src[5];
++    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
++    if (mask->ne[1] < Q->ne[1] || mask->ne[0] < n_kv_cols) {
++        return false;
++    }
++    if (Q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
 +        return false;
 +    }
 +    return true;
@@ -10143,6 +10175,7 @@ index 0000000..4027dec
 +    const int ne02 = static_cast<int>(Q->ne[2]);
 +    const int n_kv_heads = static_cast<int>(K->ne[2]);
 +    const int n_kv = static_cast<int>(kv_rows ? kv_rows->ne[0] : K->ne[1]);
++    const int n_kv_phys = static_cast<int>(K->ne[1]);
 +
 +    const int64_t s01 = Q->nb[1] / sizeof(float);
 +    const int64_t s02 = Q->nb[2] / sizeof(float);
@@ -10166,7 +10199,7 @@ index 0000000..4027dec
 +            (const float *) Q->data, (const char *) K->data, (const char *) V->data,
 +            (const half *) mask->data, sinks ? (const float *) sinks->data : nullptr,
 +            (const int32_t *) kv_rows->data, stage_dst, meta_buf,
-+            scale, ne01, ne02, n_kv, s01, s02, K->nb[1], K->nb[2], V->nb[1], V->nb[2], s31);
++            scale, ne01, ne02, n_kv, n_kv_phys, s01, s02, K->nb[1], K->nb[2], V->nb[1], V->nb[2], s31);
 +    } else {
 +        [[maybe_unused]] static const int logged = [ne01]() {
 +            cudaFuncAttributes attr{};
@@ -10179,7 +10212,7 @@ index 0000000..4027dec
 +            (const float *) Q->data, (const char *) K->data, (const char *) V->data,
 +            (const half *) mask->data, sinks ? (const float *) sinks->data : nullptr,
 +            nullptr, stage_dst, meta_buf,
-+            scale, ne01, ne02, n_kv, s01, s02, K->nb[1], K->nb[2], V->nb[1], V->nb[2], s31);
++            scale, ne01, ne02, n_kv, n_kv_phys, s01, s02, K->nb[1], K->nb[2], V->nb[1], V->nb[2], s31);
 +    }
 +
 +    if (pb_cnt > 1) {

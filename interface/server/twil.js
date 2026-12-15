@@ -5,6 +5,39 @@ function matches(modelPath) {
   return path.win32.basename(modelPath || '').toLowerCase() === 'twil-8b-q4_k_m-balanced.gguf';
 }
 
+function hasExplicitKvCache(extras = []) {
+  for (let i = 0; i < extras.length; i++) {
+    if (/^(-ct[kv]|--cache-type-[kv])(?:=|$)/.test(extras[i])) return true;
+  }
+  return false;
+}
+
+function explicitKvIsF16(extras = []) {
+  for (let i = 0; i < extras.length; i++) {
+    const m = /^(-ct[kv]|--cache-type-[kv])(?:=(.*))?$/.exec(extras[i]);
+    if (!m) continue;
+    const val = (m[2] ?? extras[i + 1] ?? '').toLowerCase();
+    if (val === 'f16' || val === 'bf16' || val === 'f32') return true;
+  }
+  return false;
+}
+
+function effectiveContextSize(settings) {
+  const baseCtx = Number(settings.context_size) || 8192;
+  const batchDecode = settings.twil_batch_decode !== false;
+  const rawSlots = settings.twil_batch_slots != null ? Number(settings.twil_batch_slots) : 32;
+  const slots = batchDecode
+    ? Math.max(1, Math.min(32, Number.isInteger(rawSlots) ? rawSlots : 32))
+    : 1;
+  if (batchDecode && slots > 1 && !explicitKvIsF16(settings.extra_args || [])) {
+    // Unified KV (-kvu) across 32 concurrent slots needs >=16384 total cells so Mode A/B
+    // branches never hit context exceeded; with default lossless Q8_0 KV, 16384 cells = ~1,360 MiB
+    // (fits comfortably inside 8 GiB WDDM VRAM alongside TwIL-8B-Q4_K_M weights).
+    return Math.max(baseCtx, 16384);
+  }
+  return baseCtx;
+}
+
 function launchArgs(settings) {
   const batchDecode = settings.twil_batch_decode !== false;
   const rawSlots = settings.twil_batch_slots != null ? Number(settings.twil_batch_slots) : 32;
@@ -14,7 +47,7 @@ function launchArgs(settings) {
   const args = ['-dev', 'CUDA0', '-sm', 'none', '-fit', 'off', '-np', String(slots)];
   if (batchDecode && slots > 1) {
     // Unified KV shares prompt-prefix cells across all 32 concurrent streams on Pascal sm_61
-    // (unlocked via fattn.cu/fattn-tile.cuh kv_rows), and -ub 64 reclaims ~200 MiB compute scratch
+    // (unlocked via fattn.cu/twil-fattn.cuh kv_rows), and -ub 64 reclaims ~200 MiB compute scratch
     // on 8 GiB GP104 cards while covering full B=32 mmq_dec<32> decode steps.
     args.push('-kvu', '-b', '2048', '-ub', '64');
   } else {
@@ -23,12 +56,21 @@ function launchArgs(settings) {
   args.push('--jinja', '--checkpoint-min-step', '512');
   // Keep the user's cache precision, but never import another model's draft or placement plan.
   const extras = settings.extra_args || [];
+  let hasCtk = false;
+  let hasCtv = false;
   for (let i = 0; i < extras.length; i++) {
     const match = /^(-ct[kv]|--cache-type-[kv]|--reasoning-format)(?:=(.*))?$/.exec(extras[i]);
     if (!match) continue;
     const value = match[2] ?? extras[++i];
     if (typeof value !== 'string' || !value || value.startsWith('-')) throw new Error(`Missing value for ${match[1]}`);
+    if (match[1] === '-ctk' || match[1] === '--cache-type-k') hasCtk = true;
+    if (match[1] === '-ctv' || match[1] === '--cache-type-v') hasCtv = true;
     args.push(match[1], value);
+  }
+  // Default batched unified-KV TwIL to lossless Q8_0 KV so -c 16384 fits 8 GiB GP104 WDDM VRAM.
+  if (batchDecode && slots > 1) {
+    if (!hasCtk) args.push('-ctk', 'q8_0');
+    if (!hasCtv) args.push('-ctv', 'q8_0');
   }
   if (!args.includes('--reasoning-format')) args.push('--reasoning-format', 'deepseek');
   return args;
@@ -60,4 +102,4 @@ function offloadError(runtime) {
   return null;
 }
 
-module.exports = { matches, launchArgs, configureEnv, offloadError };
+module.exports = { matches, launchArgs, effectiveContextSize, configureEnv, offloadError };

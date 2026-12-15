@@ -129,9 +129,16 @@ function classifyPrompt(payload, opts = {}) {
     }
   }
 
+  // Mode B: Hierarchical Tree Fork (1->4->16/24 for long-form, 1->8 for medium).
+  // Check structured guide/implementation prompts before Mode C so prompts like
+  // "Implement merge sort and explain its complexity and practical tradeoffs" get full Mode B fan-out.
+  const structuredHint = forceMode === 'tree' || forceMode === 'b' ||
+    /\b(explain|detailed|guide|tutorial|implement|compare|contrast|architecture|how\s+\w+\s+works?|how\s+\w+\s+form|step[- ]by[- ]step|overview|deep dive|essay|report|walkthrough|complexity)\b/i.test(userText);
+
   // Mode C: Role-Locked Collaborative Reasoning (capped at W <= 6 for 8B coherence).
   const collaborativeHint = forceMode === 'collaborative' || forceMode === 'c' ||
-    /\b(prove|proof|debug|root cause|diagnose|audit|security review|trade-?offs|derive|verify)\b/i.test(userText);
+    (!structuredHint && /\b(prove|proof|debug|root cause|diagnose|audit|security review|derive|verify)\b/i.test(userText)) ||
+    /\b(prove\s+why|mathematical\s+proof|debug\s+this|root\s+cause|security\s+audit)\b/i.test(userText);
   if (collaborativeHint && maxTokens >= 512) {
     const workers = Math.min(maxSlots, MAX_MODE_C_WORKERS, 4);
     return {
@@ -147,9 +154,6 @@ function classifyPrompt(payload, opts = {}) {
     };
   }
 
-  // Mode B: Hierarchical Tree Fork (1->4->16/24/32 for long-form, 1->8 for medium).
-  const structuredHint = forceMode === 'tree' || forceMode === 'b' ||
-    /\b(explain|detailed|guide|tutorial|implement|compare|contrast|architecture|how\s+\w+\s+works?|how\s+\w+\s+form|step[- ]by[- ]step|overview|deep dive|essay|report|walkthrough|complexity)\b/i.test(userText);
   if (structuredHint || maxTokens >= 512) {
     // Prefer J_TILE-aligned branch counts (8, 16, 24) to maximize GP104 DP4A efficiency.
     let targetBranches = 8;
