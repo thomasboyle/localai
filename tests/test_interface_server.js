@@ -1097,60 +1097,85 @@ describe('Inkling 2 Mini 100%-lossless profile, VRAM planner & launch integratio
     assert.equal(inkling2.matches({ architecture: 'llama' }, '/models/Generic-8B.gguf'), false);
   });
 
-  it('computes exact hybrid iSWA F16 KV and calibrated compute buffer sizes', () => {
+  it('computes exact hybrid iSWA F16 KV, calibrated compute buffer, and safe WDDM caps', () => {
     // 8*8192 + 40*ceil256(1280) = 65536 + 51200 = 116736; *4096/1048576 = 456 + 15 = 471 MiB
     assert.equal(inkling2.estimateF16KvMib(8192, 256), 471);
     assert.equal(inkling2.estimateF16KvMib(4096, 256), 343);
-    assert.equal(inkling2.estimateF16KvMib(8192, 512), 511);
+    assert.equal(inkling2.estimateF16KvMib(8192, 1024), 591);
     assert.equal(inkling2.estimateF16KvMib(8192, 2048), 751);
 
-    assert.equal(inkling2.estimateComputeMib(256, true), 751);
-    assert.equal(inkling2.estimateComputeMib(256, false), 352);
-    assert.equal(inkling2.estimateComputeMib(2048, true), 1175);
+    assert.equal(inkling2.estimateComputeMib(1024, true, true), 1028);
+    assert.equal(inkling2.estimateComputeMib(2048, true, true), 1228);
+    assert.equal(inkling2.estimateComputeMib(1024, true, false), 928);
+    assert.equal(inkling2.estimateComputeMib(256, false, true), 428);
+    assert.equal(inkling2.estimateComputeMib(256, false, false), 328);
+
+    assert.equal(inkling2.safeWddmCapMib(6300, 8192), 5900);
+    assert.equal(inkling2.safeWddmCapMib(7400, 8192), 7000);
+    assert.equal(inkling2.safeWddmCapMib(8000, 8192), 7208);
+    assert.equal(inkling2.safeWddmCapMib(null, null), 5500);
   });
 
-  it('packs max static coreN with unquantized F16 KV across 6600/7000/7300 MiB and switches --no-op-offload only when coreN grows', () => {
-    const p6600 = inkling2.chooseGpuPlan({ freeVramMib: 6600, ctx: 8192 });
-    assert.equal(p6600.kvType, 'f16');
-    assert.equal(p6600.coreN, 7);
-    assert.equal(p6600.opOffload, true); // both candidates yield core7 -> keeps --op-offload for faster prefill
+  it('covers all 12 core banks in 8 GiB WDDM VRAM via dyn12 with zero spill, plus static fallback & high-VRAM promotion', () => {
+    // Busy Win11 (6,300 MiB free on 8 GiB card): dyn12 covers all 12 core banks safely under free - 400
+    const p6300 = inkling2.chooseGpuPlan({ freeVramMib: 6300, totalVramMib: 8192, ctx: 8192 });
+    assert.equal(p6300.mode, 'dyn12');
+    assert.equal(p6300.kvType, 'f16');
+    assert.equal(p6300.coreN, 0);
+    assert.equal(p6300.opOffload, true);
+    assert.equal(p6300.ubatch, 1024);
+    assert.equal(p6300.batch, 2048);
+    assert.ok(p6300.moeCacheMib >= 2800, `expected >=2800 MiB dedicated cache at 6300 free, got ${p6300.moeCacheMib}`);
+    assert.equal(p6300.moeCacheCpuShare, 0.0);
+    assert.equal(p6300.estBorrowMib, 510);
+    assert.ok(p6300.estSlotsPerBank >= 64);
+    assert.ok(p6300.estCudaMib <= 6300 - 400, `estCudaMib=${p6300.estCudaMib} exceeded safe WDDM cap 5900`);
+    assert.equal(p6300.moeOt, 'blk\\.\\d+\\.ffn_.*_exps\\.=CPU,token_embd\\.weight=CPU');
 
-    const p7000 = inkling2.chooseGpuPlan({ freeVramMib: 7000, ctx: 8192 });
-    assert.equal(p7000.kvType, 'f16');
-    assert.equal(p7000.coreN, 8);
-    assert.equal(p7000.opOffload, false); // --no-op-offload unlocks core8 vs core7!
+    // Clean Win11 (7,400 MiB free on 8 GiB card): >=4000 MiB dedicated cache + borrow
+    const p7400 = inkling2.chooseGpuPlan({ freeVramMib: 7400, totalVramMib: 8192, ctx: 8192 });
+    assert.equal(p7400.mode, 'dyn12');
+    assert.equal(p7400.coreN, 0);
+    assert.ok(p7400.moeCacheMib >= 4000, `expected >=4000 MiB dedicated cache at 7400 free, got ${p7400.moeCacheMib}`);
+    assert.ok(p7400.estSlotsPerBank >= 85);
+    assert.ok(p7400.estCudaMib <= 7400 - 400, `estCudaMib=${p7400.estCudaMib} exceeded safe WDDM cap 7000`);
 
-    const p7300 = inkling2.chooseGpuPlan({ freeVramMib: 7300, ctx: 8192 });
-    assert.equal(p7300.kvType, 'f16');
-    assert.equal(p7300.coreN, 9);
-    assert.equal(p7300.opOffload, false); // --no-op-offload unlocks core9 vs core8!
+    // Explicit static mode packs non-spilling coreN with --op-offload -ub 1024
+    const pStatic6300 = inkling2.chooseGpuPlan({ freeVramMib: 6300, totalVramMib: 8192, ctx: 8192, mode: 'static' });
+    assert.equal(pStatic6300.mode, 'static');
+    assert.equal(pStatic6300.coreN, 5);
+    assert.equal(pStatic6300.moeCacheMib, 0);
+    assert.ok(pStatic6300.estCudaMib <= 5900);
 
-    // High-VRAM GPU clamps cleanly at 12/12 core layers with --op-offload
+    // High-VRAM GPU (16 GiB) auto-promotes cleanly to static 12/12 core layers with --op-offload
     const p16g = inkling2.chooseGpuPlan({ freeVramMib: 15000, ctx: 8192 });
+    assert.equal(p16g.mode, 'static');
     assert.equal(p16g.coreN, 12);
     assert.equal(p16g.opOffload, true);
+    assert.equal(p16g.moeCacheMib, 0);
 
-    // Optional BF16 DSpark (774 MiB) only activates in auto mode when coreN >= 6 remains
-    const pDs7000 = inkling2.chooseGpuPlan({ freeVramMib: 7000, ctx: 8192, dsparkPath: '/m/dspark-inkling2.gguf', specMode: 'auto' });
+    // Optional BF16 DSpark (774 MiB) activates in auto mode when >=2048 MiB dedicated cache remains
+    const pDs7000 = inkling2.chooseGpuPlan({ freeVramMib: 7000, totalVramMib: 8192, ctx: 8192, dsparkPath: '/m/dspark-inkling2.gguf', specMode: 'auto' });
     assert.equal(pDs7000.useDspark, true);
-    assert.equal(pDs7000.coreN, 7);
+    assert.equal(pDs7000.mode, 'dyn12');
     assert.equal(pDs7000.kvType, 'f16');
+    assert.ok(pDs7000.estCudaMib <= 7000 - 400);
 
-    const pDsTight = inkling2.chooseGpuPlan({ freeVramMib: 5800, ctx: 8192, dsparkPath: '/m/dspark-inkling2.gguf', specMode: 'auto' });
+    const pDsTight = inkling2.chooseGpuPlan({ freeVramMib: 5800, totalVramMib: 8192, ctx: 8192, dsparkPath: '/m/dspark-inkling2.gguf', specMode: 'auto' });
     assert.equal(pDsTight.useDspark, false);
     assert.equal(pDsTight.specMode, 'ngram');
 
-    // Verify exact -ot regex keeps [6..6+coreN-1] on GPU and pins prelude/uncached core/epilogue/token_embd to CPU
-    const reCore8 = new RegExp(p7000.moeOt.split(',')[0].replace('=CPU', ''));
-    assert.equal(reCore8.test('blk.5.ffn_gate_exps.weight'), true);
-    assert.equal(reCore8.test('blk.6.ffn_gate_exps.weight'), false);
-    assert.equal(reCore8.test('blk.13.ffn_up_exps.weight'), false);
-    assert.equal(reCore8.test('blk.14.ffn_down_exps.weight'), true);
-    assert.equal(reCore8.test('blk.23.ffn_down_exps.weight'), true);
-    assert.ok(p7000.moeOt.includes('token_embd\\.weight=CPU'));
+    // Verify exact static -ot regex keeps [6..6+coreN-1] on GPU and pins prelude/uncached core/epilogue/token_embd to CPU
+    const reCore5 = new RegExp(pStatic6300.moeOt.split(',')[0].replace('=CPU', ''));
+    assert.equal(reCore5.test('blk.5.ffn_gate_exps.weight'), true);
+    assert.equal(reCore5.test('blk.6.ffn_gate_exps.weight'), false);
+    assert.equal(reCore5.test('blk.10.ffn_up_exps.weight'), false);
+    assert.equal(reCore5.test('blk.11.ffn_down_exps.weight'), true);
+    assert.equal(reCore5.test('blk.23.ffn_down_exps.weight'), true);
+    assert.ok(pStatic6300.moeOt.includes('token_embd\\.weight=CPU'));
   });
 
-  it('emits 100%-lossless args & clean env for all spec modes without any legacy lossy flags or TwIL leakage', () => {
+  it('emits 100%-lossless dyn12 args, clean env, MoE cache VRAM telemetry & skips blind adoption', async () => {
     assert.equal(DEFAULTS.inkling2_spec_mode, 'ngram');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inkling2-'));
     const modelPath = path.join(dir, 'Inkling-2-Mini-UD-Q4_K_M.gguf');
@@ -1159,44 +1184,52 @@ describe('Inkling 2 Mini 100%-lossless profile, VRAM planner & launch integratio
       fs.writeFileSync(modelPath, Buffer.alloc(2 * 1024 * 1024));
       fs.writeFileSync(dsparkPath, Buffer.alloc(2 * 1024 * 1024));
 
+      // llama.adoptIfMatching must NEVER blindly adopt a stale server for Inkling 2 Mini
+      assert.equal(await llama.adoptIfMatching(DEFAULTS, modelPath), null);
+
       // models.scan marks isInkling2Mini, hides DSpark sidecar, and reports lossless F16 KV hint
       const scanned = require('../interface/server/models').scan(dir, { contextSize: 8192, vramMib: 7000 });
       assert.equal(scanned.length, 1);
       assert.equal(scanned[0].isInkling2Mini, true);
       assert.equal(scanned[0].isTwil, false);
       assert.equal(scanned[0].offloadHint.kvType, 'f16');
-      assert.equal(scanned[0].offloadHint.coreN, 8);
 
       const dirtySettings = {
         ...DEFAULTS,
         context_size: 8192,
         threads: 8,
-        extra_args: ['-ctk', 'q4_0', '-ctv', 'q4_0', '--moe-cache-mib', '2048', '-dev', 'none', '--jinja'],
+        extra_args: ['-ctk', 'q4_0', '-ctv', 'q4_0', '--moe-cache-mib', '512', '-dev', 'none', '--jinja'],
       };
 
-      // Default specMode='ngram'
-      const ngramArgs = llama.buildArgs(dirtySettings, modelPath, null, { freeVramMib: 7000 });
+      // Default dyn12 + specMode='ngram'
+      const ngramArgs = llama.buildArgs(dirtySettings, modelPath, null, { freeVramMib: 6300, totalVramMib: 8192 });
       assert.equal(ngramArgs[ngramArgs.indexOf('-ctk') + 1], 'f16');
       assert.equal(ngramArgs[ngramArgs.indexOf('-ctv') + 1], 'f16');
-      assert.equal(ngramArgs[ngramArgs.indexOf('-ub') + 1], '256');
-      assert.equal(ngramArgs[ngramArgs.indexOf('-b') + 1], '256');
+      assert.equal(ngramArgs[ngramArgs.indexOf('-ub') + 1], '1024');
+      assert.equal(ngramArgs[ngramArgs.indexOf('-b') + 1], '2048');
+      assert.equal(ngramArgs[ngramArgs.indexOf('-t') + 1], '8');
+      assert.equal(ngramArgs[ngramArgs.indexOf('-tb') + 1], '16');
+      assert.equal(ngramArgs[ngramArgs.indexOf('--poll') + 1], '100');
       assert.equal(ngramArgs[ngramArgs.indexOf('-ngl') + 1], '99');
       assert.equal(ngramArgs[ngramArgs.indexOf('-fit') + 1], 'off');
       assert.equal(ngramArgs[ngramArgs.indexOf('--load-mode') + 1], 'none');
-      assert.equal(ngramArgs.includes('--no-op-offload'), true);
+      assert.equal(ngramArgs.includes('--op-offload'), true);
+      assert.equal(ngramArgs.includes('--no-op-offload'), false);
+      assert.ok(Number(ngramArgs[ngramArgs.indexOf('--moe-cache-mib') + 1]) >= 2800);
+      assert.equal(ngramArgs[ngramArgs.indexOf('--moe-cache-cpu-share') + 1], '0.0');
       assert.equal(ngramArgs[ngramArgs.indexOf('--spec-type') + 1], 'ngram-mod');
       assert.equal(ngramArgs[ngramArgs.indexOf('--spec-ngram-mod-n-match') + 1], '12');
       assert.equal(ngramArgs[ngramArgs.indexOf('--spec-ngram-mod-n-min') + 1], '3');
       assert.equal(ngramArgs[ngramArgs.indexOf('--spec-ngram-mod-n-max') + 1], '3');
-      assert.doesNotMatch(ngramArgs.join(' '), /q4_0|q8_0|moe-cache|decode-k|shortlist|-dev none/i);
+      assert.doesNotMatch(ngramArgs.join(' '), /q4_0|q8_0|decode-k|shortlist|-dev none/i);
 
       // specMode='off' -> strict T=1 decode (no --spec-type)
-      const offArgs = llama.buildArgs({ ...dirtySettings, inkling2_spec_mode: 'off' }, modelPath, null, { freeVramMib: 7000 });
+      const offArgs = llama.buildArgs({ ...dirtySettings, inkling2_spec_mode: 'off' }, modelPath, null, { freeVramMib: 6300, totalVramMib: 8192 });
       assert.equal(offArgs.includes('--spec-type'), false);
       assert.equal(offArgs[offArgs.indexOf('-ctk') + 1], 'f16');
 
       // specMode='auto' with DSpark sidecar present -> ngram-mod,draft-dspark cascade
-      const autoArgs = llama.buildArgs({ ...dirtySettings, inkling2_spec_mode: 'auto' }, modelPath, null, { freeVramMib: 7000 });
+      const autoArgs = llama.buildArgs({ ...dirtySettings, inkling2_spec_mode: 'auto' }, modelPath, null, { freeVramMib: 7000, totalVramMib: 8192 });
       assert.equal(autoArgs[autoArgs.indexOf('--spec-type') + 1], 'ngram-mod,draft-dspark');
       assert.equal(autoArgs[autoArgs.indexOf('-md') + 1], dsparkPath);
       assert.equal(autoArgs[autoArgs.indexOf('-ngld') + 1], 'all');
@@ -1204,13 +1237,18 @@ describe('Inkling 2 Mini 100%-lossless profile, VRAM planner & launch integratio
       assert.equal(autoArgs[autoArgs.indexOf('--spec-draft-n-max') + 1], '3');
       assert.equal(autoArgs[autoArgs.indexOf('--spec-draft-sampling') + 1], 'greedy');
 
-      // Env configuration strips all TwIL & legacy lossy vars and sets exact Pascal/WDDM lossless flags
+      // Env configuration strips all TwIL & legacy lossy vars (including LLAMA_MOE_DYN_*) and sets lossless dyn12 vars
       const env = llama.buildChildEnv({
         GGML_CUDA_TWIL_MMVQ: '9',
         GGML_CUDA_TWIL_AMBR: '1',
         GGML_CUDA_DISABLE_GRAPHS: '1',
+        GGML_CUDA_DISABLE_FUSION: '1',
         LLAMA_MOE_DECODE_K_CORE: '2',
+        LLAMA_MOE_DYN_TOP_P: '0.65',
+        LLAMA_MOE_DYN_MIN_K: '2',
         LLAMA_MOE_CACHE_AFFINITY_BONUS: '0.06',
+        LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM: '16',
+        LLAMA_MOE_CACHE_FAST_WARM_ROUTE: '1',
         LLAMA_OUTPUT_SHORTLIST_K: '4096',
         LLAMA_INKLING_LOOP_PASSES: '2',
         LLAMA_INKLING_SKIP_MOE_PASS0: '1',
@@ -1218,14 +1256,32 @@ describe('Inkling 2 Mini 100%-lossless profile, VRAM planner & launch integratio
       assert.equal(env.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
       assert.equal(env.GGML_CUDA_ALLOW_PASCAL_FUSION, '1');
       assert.equal(env.GGML_CUDA_WDDM_SPIN_US, '2000');
+      assert.equal(env.GGML_CUDA_D2H_STREAM, '0');
       assert.equal(env.GGML_SCHED_HOST_PREFETCH, '0');
+      assert.equal(env.LLAMA_MOE_CACHE_LOOPED_ONLY, '1');
+      assert.equal(env.LLAMA_MOE_CACHE_SINGLE_PASS, '1');
+      assert.equal(env.GGML_CUDA_CACHE_SAME_STREAM, '1');
+      assert.equal(env.LLAMA_MOE_CACHE_BORROW_TOKENS, '4');
+      assert.equal(env.GGML_CUDA_CACHE_FILL_BLOCKS, '6');
       for (const banned of [
-        'GGML_CUDA_TWIL_MMVQ', 'GGML_CUDA_TWIL_AMBR', 'GGML_CUDA_DISABLE_GRAPHS',
-        'LLAMA_MOE_DECODE_K_CORE', 'LLAMA_MOE_CACHE_AFFINITY_BONUS',
+        'GGML_CUDA_TWIL_MMVQ', 'GGML_CUDA_TWIL_AMBR', 'GGML_CUDA_DISABLE_GRAPHS', 'GGML_CUDA_DISABLE_FUSION',
+        'LLAMA_MOE_DECODE_K_CORE', 'LLAMA_MOE_DYN_TOP_P', 'LLAMA_MOE_DYN_MIN_K',
+        'LLAMA_MOE_CACHE_AFFINITY_BONUS', 'LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM', 'LLAMA_MOE_CACHE_FAST_WARM_ROUTE',
         'LLAMA_OUTPUT_SHORTLIST_K', 'LLAMA_INKLING_LOOP_PASSES', 'LLAMA_INKLING_SKIP_MOE_PASS0',
       ]) {
         assert.equal(env[banned], undefined);
       }
+
+      // Runtime parser tracks MoE cache VRAM and catches WDDM spill when cache pushes CUDA total over free VRAM
+      const rt = llama.createRuntimeState({ freeMib: 6300, totalMib: 8192 });
+      llama.updateRuntimeFromLogLine(rt, 'load_tensors: CUDA0 model buffer size = 1266.30 MiB');
+      llama.updateRuntimeFromLogLine(rt, 'llama_kv_cache: CUDA0 KV buffer size = 591.00 MiB');
+      llama.updateRuntimeFromLogLine(rt, 'llama_context: CUDA0 compute buffer size = 1028.00 MiB');
+      llama.updateRuntimeFromLogLine(rt, 'llama_moe_cache: CUDA0 MoE cache size = 3584.00 MiB for 6561.01 MiB of host experts');
+      assert.equal(rt.moeCacheMib, 3584);
+      const spillHealth = llama.evaluateRuntimeHealth(rt);
+      assert.ok(spillHealth.vramOverflowMib > 0);
+      assert.match(spillHealth.warning, /VRAM overflow/i);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

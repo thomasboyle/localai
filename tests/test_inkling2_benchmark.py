@@ -22,29 +22,41 @@ class TestInkling2LosslessBenchmark(unittest.TestCase):
     def test_vram_formulas_and_gpu_plan_match_js_module(self) -> None:
         self.assertEqual(bench.estimate_f16_kv_mib(8192, 256), 471.0)
         self.assertEqual(bench.estimate_f16_kv_mib(4096, 256), 343.0)
-        self.assertEqual(bench.estimate_compute_mib(256, True), 751)
-        self.assertEqual(bench.estimate_compute_mib(256, False), 352)
+        self.assertEqual(bench.estimate_f16_kv_mib(8192, 1024), 591.0)
+        self.assertEqual(bench.estimate_compute_mib(1024, True, True), 1028)
+        self.assertEqual(bench.estimate_compute_mib(2048, True, True), 1228)
+        self.assertEqual(bench.estimate_compute_mib(256, False, True), 428)
+        self.assertEqual(bench.safe_wddm_cap_mib(6300, 8192), 5900)
+        self.assertEqual(bench.safe_wddm_cap_mib(7400, 8192), 7000)
+        self.assertEqual(bench.safe_wddm_cap_mib(None, None), 5500)
 
-        p6600 = bench.choose_gpu_plan(6600, ctx=8192)
-        self.assertEqual(p6600.kv_type, "f16")
-        self.assertEqual(p6600.core_n, 7)
-        self.assertTrue(p6600.op_offload)
+        p6300 = bench.choose_gpu_plan(6300, ctx=8192, total_vram_mib=8192)
+        self.assertEqual(p6300.mode, "dyn12")
+        self.assertEqual(p6300.kv_type, "f16")
+        self.assertEqual(p6300.core_n, 0)
+        self.assertTrue(p6300.op_offload)
+        self.assertGreaterEqual(p6300.moe_cache_mib, 2800)
+        self.assertEqual(p6300.moe_cache_cpu_share, 0.0)
+        self.assertLessEqual(p6300.est_cuda_mib, 6300 - 400)
 
-        p7000 = bench.choose_gpu_plan(7000, ctx=8192)
-        self.assertEqual(p7000.kv_type, "f16")
-        self.assertEqual(p7000.core_n, 8)
-        self.assertFalse(p7000.op_offload)
+        p7400 = bench.choose_gpu_plan(7400, ctx=8192, total_vram_mib=8192)
+        self.assertEqual(p7400.mode, "dyn12")
+        self.assertEqual(p7400.core_n, 0)
+        self.assertGreaterEqual(p7400.moe_cache_mib, 4000)
+        self.assertLessEqual(p7400.est_cuda_mib, 7400 - 400)
 
-        p7300 = bench.choose_gpu_plan(7300, ctx=8192)
-        self.assertEqual(p7300.core_n, 9)
-        self.assertFalse(p7300.op_offload)
+        p_static = bench.choose_gpu_plan(6300, ctx=8192, mode="static", total_vram_mib=8192)
+        self.assertEqual(p_static.mode, "static")
+        self.assertEqual(p_static.core_n, 5)
+        self.assertEqual(p_static.moe_cache_mib, 0)
+        self.assertLessEqual(p_static.est_cuda_mib, 5900)
 
-        p_ds = bench.choose_gpu_plan(7000, ctx=8192, dspark_path="dspark-inkling2-bf16.gguf", spec_mode="auto")
+        p_ds = bench.choose_gpu_plan(7000, ctx=8192, dspark_path="dspark-inkling2-bf16.gguf", spec_mode="auto", total_vram_mib=8192)
         self.assertTrue(p_ds.use_dspark)
-        self.assertEqual(p_ds.core_n, 7)
+        self.assertEqual(p_ds.mode, "dyn12")
         self.assertEqual(p_ds.spec_mode, "dspark")
 
-        p_ds_tight = bench.choose_gpu_plan(5800, ctx=8192, dspark_path="dspark-inkling2-bf16.gguf", spec_mode="auto")
+        p_ds_tight = bench.choose_gpu_plan(5800, ctx=8192, dspark_path="dspark-inkling2-bf16.gguf", spec_mode="auto", total_vram_mib=8192)
         self.assertFalse(p_ds_tight.use_dspark)
         self.assertEqual(p_ds_tight.spec_mode, "ngram")
 
@@ -55,50 +67,69 @@ class TestInkling2LosslessBenchmark(unittest.TestCase):
             baseline_server_path=None,
             dspark_path="models/dspark-inkling2-bf16.gguf",
             free_vram_mib=7000.0,
+            total_vram_mib=8192.0,
             ctx=8192,
             threads=8,
             port=8091,
         )
         self.assertEqual(
             [p.name for p in profiles],
-            ["baseline_stock_t1", "optimized_strict_t1", "optimized_ngram_spec", "optimized_dspark_spec"],
+            [
+                "baseline_stock_t1",
+                "optimized_static_safe_t1",
+                "optimized_dyn12_t1",
+                "optimized_dyn12_ngram",
+                "optimized_dspark_spec",
+            ],
         )
         for p in profiles:
             self.assertEqual(p.args[p.args.index("-ctk") + 1], "f16")
             self.assertEqual(p.args[p.args.index("-ctv") + 1], "f16")
+            self.assertEqual(p.args[p.args.index("-tb") + 1], "16")
             joined = " ".join(p.args)
-            for forbidden in ("q4_0", "q8_0", "--moe-cache-mib", "decode-k", "shortlist"):
+            for forbidden in ("q4_0", "q8_0", "decode-k", "shortlist"):
                 self.assertNotIn(forbidden, joined)
 
-        # Baseline disables Pascal opts; optimized enables them
+        # Baseline disables Pascal opts; static & dyn12 enable them
         self.assertEqual(profiles[0].env_overrides["GGML_CUDA_ALLOW_PASCAL_GRAPHS"], "0")
-        self.assertEqual(profiles[1].env_overrides["GGML_CUDA_ALLOW_PASCAL_GRAPHS"], "1")
-        self.assertEqual(profiles[1].env_overrides["GGML_CUDA_ALLOW_PASCAL_FUSION"], "1")
-        self.assertEqual(profiles[1].env_overrides["GGML_CUDA_WDDM_SPIN_US"], "2000")
-        self.assertEqual(profiles[1].env_overrides["GGML_SCHED_HOST_PREFETCH"], "0")
-        self.assertNotIn("--spec-type", profiles[1].args)
-        self.assertEqual(profiles[2].args[profiles[2].args.index("--spec-type") + 1], "ngram-mod")
-        self.assertEqual(profiles[3].args[profiles[3].args.index("--spec-type") + 1], "ngram-mod,draft-dspark")
+        self.assertNotIn("--moe-cache-mib", profiles[1].args)
+        self.assertEqual(profiles[2].args[profiles[2].args.index("--poll") + 1], "100")
+        self.assertEqual(profiles[2].args[profiles[2].args.index("-ub") + 1], "1024")
+        self.assertEqual(profiles[2].args[profiles[2].args.index("-b") + 1], "2048")
+        self.assertIn("--op-offload", profiles[2].args)
+        self.assertGreaterEqual(int(profiles[2].args[profiles[2].args.index("--moe-cache-mib") + 1]), 3500)
+        self.assertEqual(profiles[2].args[profiles[2].args.index("--moe-cache-cpu-share") + 1], "0.0")
+        self.assertEqual(profiles[2].env_overrides["LLAMA_MOE_CACHE_LOOPED_ONLY"], "1")
+        self.assertEqual(profiles[2].env_overrides["LLAMA_MOE_CACHE_SINGLE_PASS"], "1")
+        self.assertEqual(profiles[2].env_overrides["GGML_CUDA_CACHE_SAME_STREAM"], "1")
+        self.assertEqual(profiles[2].env_overrides["LLAMA_MOE_CACHE_BORROW_TOKENS"], "4")
+        self.assertEqual(profiles[2].env_overrides["GGML_CUDA_CACHE_FILL_BLOCKS"], "6")
+        self.assertNotIn("--spec-type", profiles[2].args)
+        self.assertEqual(profiles[3].args[profiles[3].args.index("--spec-type") + 1], "ngram-mod")
+        self.assertEqual(profiles[4].args[profiles[4].args.index("--spec-type") + 1], "ngram-mod,draft-dspark")
 
-        # Without DSpark sidecar, only 3 profiles are emitted
+        # Without DSpark sidecar, 4 profiles are emitted
         no_ds = bench.build_profile_specs(
             model_path="models/Inkling-2-Mini-UD-Q4_K_M.gguf",
             server_path="llama-server",
             baseline_server_path=None,
             dspark_path=None,
-            free_vram_mib=7000.0,
+            free_vram_mib=6300.0,
+            total_vram_mib=8192.0,
         )
-        self.assertEqual(len(no_ds), 3)
-        self.assertEqual(profiles[1].args[profiles[1].args.index("--poll") + 1], "100")
+        self.assertEqual(len(no_ds), 4)
 
         diag = bench.build_diagnostic_specs(
             model_path="models/Inkling-2-Mini-UD-Q4_K_M.gguf",
             server_path="llama-server",
-            free_vram_mib=7000.0,
+            free_vram_mib=6300.0,
+            total_vram_mib=8192.0,
         )
-        self.assertEqual(diag[0].name, "diag_opt_t1")
-        self.assertEqual(diag[0].env_overrides["GGML_CUDA_D2H_STREAM"], "0")
-        self.assertEqual(diag[1].env_overrides["GGML_CUDA_D2H_STREAM"], "1")
+        self.assertEqual(diag[0].name, "diag_dyn12_ref")
+        self.assertEqual(diag[0].env_overrides["GGML_CUDA_CACHE_FILL_BLOCKS"], "6")
+        self.assertEqual(diag[1].env_overrides["GGML_CUDA_CACHE_FILL_BLOCKS"], "2")
+        self.assertEqual(diag[2].env_overrides["GGML_CUDA_CACHE_FILL_BLOCKS"], "12")
+        self.assertEqual(diag[3].args[diag[3].args.index("--moe-cache-cpu-share") + 1], "0.72")
 
     def test_clean_env_strips_twil_and_legacy_lossy_vars(self) -> None:
         cleaned = bench.build_clean_env(
@@ -106,18 +137,25 @@ class TestInkling2LosslessBenchmark(unittest.TestCase):
                 "PATH": "/usr/bin",
                 "GGML_CUDA_TWIL_MMVQ": "9",
                 "LLAMA_MOE_DECODE_K_CORE": "2",
+                "LLAMA_MOE_DYN_TOP_P": "0.65",
+                "LLAMA_MOE_CACHE_AFFINITY_BONUS": "0.06",
+                "LLAMA_MOE_CACHE_FAST_WARM_ROUTE": "1",
                 "LLAMA_OUTPUT_SHORTLIST_K": "4096",
                 "LLAMA_INKLING_LOOP_PASSES": "2",
                 "GGML_CUDA_DISABLE_GRAPHS": "1",
             },
-            {"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1"},
+            {"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1", "LLAMA_MOE_CACHE_LOOPED_ONLY": "1"},
             ["GGML_CUDA_DISABLE_GRAPHS"],
         )
         self.assertEqual(cleaned["GGML_CUDA_ALLOW_PASCAL_GRAPHS"], "1")
+        self.assertEqual(cleaned["LLAMA_MOE_CACHE_LOOPED_ONLY"], "1")
         self.assertEqual(cleaned["PATH"], "/usr/bin")
         for key in (
             "GGML_CUDA_TWIL_MMVQ",
             "LLAMA_MOE_DECODE_K_CORE",
+            "LLAMA_MOE_DYN_TOP_P",
+            "LLAMA_MOE_CACHE_AFFINITY_BONUS",
+            "LLAMA_MOE_CACHE_FAST_WARM_ROUTE",
             "LLAMA_OUTPUT_SHORTLIST_K",
             "LLAMA_INKLING_LOOP_PASSES",
             "GGML_CUDA_DISABLE_GRAPHS",
@@ -215,16 +253,17 @@ class TestInkling2LosslessBenchmark(unittest.TestCase):
                     "parity": None,
                 },
                 {
-                    "name": "optimized_strict_t1",
-                    "plan": {"core_n": 8},
-                    "speed": {"server_tps": 25.85, "p50_ms_tok": 38.7, "p95_ms_tok": 44.1, "prefill_tps": 140.0},
-                    "telemetry": {"peak_vram_used_mib": 6650.0, "zero_spill": True},
+                    "name": "optimized_dyn12_t1",
+                    "plan": {"mode": "dyn12", "core_n": 0, "est_slots_per_bank": 73},
+                    "speed": {"server_tps": 25.85, "p50_ms_tok": 38.7, "p95_ms_tok": 44.1, "prefill_tps": 190.0},
+                    "telemetry": {"peak_vram_used_mib": 5850.0, "zero_spill": True},
                     "parity": {"verdict": "PASS", "mean_exact_token_match_pct": 100.0, "earliest_divergence_idx": None, "max_abs_logprob_diff": 0.0001, "mean_kl_divergence": 0.0},
                 },
             ],
         }
         table = bench.render_summary_table(sample_report)
         self.assertIn("2.03x", table)
+        self.assertIn("dyn12(73/b)", table)
         self.assertIn("PASS (100.0%)", table)
         md = bench.render_markdown_report(sample_report)
         self.assertIn("# Inkling 2 Mini 100%-Lossless Benchmark", md)

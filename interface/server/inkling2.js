@@ -5,12 +5,20 @@ const twil = require('./twil');
 
 const DEFAULT_NON_MOE_GPU_MIB = 1266.3;
 const DEFAULT_CORE_LAYER_MIB = 546.75;
+const DEFAULT_SLOT_MIB = 4.2715;
 const DEFAULT_CORE_START = 6;
 const DEFAULT_CORE_END = 18;
 const DEFAULT_TOTAL_LAYERS = 24;
-const DEFAULT_SAFETY_MIB = 250;
+const DEFAULT_WDDM_SAFETY_MIB = 400;
+const DEFAULT_SAFETY_MIB = DEFAULT_WDDM_SAFETY_MIB;
+const DEFAULT_FALLBACK_SAFE_CAP_MIB = 5500;
+const DEFAULT_DYN12_UBATCH = 1024;
+const DEFAULT_DYN12_BATCH = 2048;
+const DEFAULT_DYN12_MIN_CACHE_MIB = 1536;
+const DEFAULT_DYN12_BORROW_MIB = 510;
 const DSPARK_BF16_MIB = 702 + 72; // 702 MiB BF16 weights + 72 MiB hidden-state taps
 const DSPARK_MIN_CORE_N = 6;
+const DSPARK_MIN_CACHE_MIB = 2048;
 const RECURRENT_SNAPSHOT_MIB = 15; // short_conv recurrent state snapshots (incl. n_rs_seq rollback)
 
 const NGRAM_SPEC_ARGS = Object.freeze([
@@ -94,22 +102,43 @@ function matches(meta, modelPath) {
  * Exact hybrid iSWA unquantized F16 KV cache size (MiB) for Inkling 2 Mini:
  * 8 full-attention + 40 SWA virtual layers (4096 B/tok/layer in F16) + 15 MiB recurrent snapshots.
  */
-function estimateF16KvMib(ctx = 8192, ubatch = 256) {
+function estimateF16KvMib(ctx = 8192, ubatch = DEFAULT_DYN12_UBATCH) {
   const c = Math.max(256, Number(ctx) || 8192);
-  const ub = Math.max(1, Number(ubatch) || 256);
+  const ub = Math.max(1, Number(ubatch) || DEFAULT_DYN12_UBATCH);
   const swaCells = ceilTo256(1024 + ub);
   const kvBytes = (8 * c + 40 * swaCells) * 4096;
   return Math.round((kvBytes / 1048576 + RECURRENT_SNAPSHOT_MIB) * 10) / 10;
 }
 
 /**
- * Calibrated GP104 compute + CUDA runtime overhead (MiB) vs ubatch and --op-offload.
- * Derived from measured GTX 1070 Ti WDDM anchors (A5/A6/A8/A19/A21/A28).
+ * Calibrated GP104 WDDM compute + CUDA runtime (+ optional Pascal CUDA graph pool) overhead (MiB).
+ * Anchored directly to measured GTX 1070 Ti Windows 11 WDDM Dedicated telemetry (A6/A8/A18/A19/A21/A38/A39).
  */
-function estimateComputeMib(ubatch = 256, opOffload = true) {
-  const ub = Math.max(1, Number(ubatch) || 256);
-  const base = opOffload ? 690 : 291;
-  return Math.round(base + 0.237 * ub);
+function estimateComputeMib(ubatch = DEFAULT_DYN12_UBATCH, opOffload = true, pascalGraphs = true) {
+  const ub = Math.max(1, Number(ubatch) || DEFAULT_DYN12_UBATCH);
+  const graphMib = pascalGraphs ? 100 : 0;
+  if (opOffload) {
+    return Math.round(727 + 0.196 * ub + graphMib);
+  }
+  return Math.round(300 + 0.11 * ub + graphMib);
+}
+
+/**
+ * Zero-spill Windows 11 WDDM safe process VRAM ceiling (MiB).
+ * Reserves 400 MiB below pre-launch free VRAM (covering desktop/DWM spikes) and caps at 88% of total VRAM.
+ */
+function safeWddmCapMib(freeVramMib = null, totalVramMib = null, safetyMib = DEFAULT_WDDM_SAFETY_MIB) {
+  const free = freeVramMib != null && Number.isFinite(Number(freeVramMib)) && Number(freeVramMib) > 0
+    ? Number(freeVramMib)
+    : null;
+  const total = totalVramMib != null && Number.isFinite(Number(totalVramMib)) && Number(totalVramMib) > 0
+    ? Number(totalVramMib)
+    : null;
+  const byTotal = total != null ? Math.floor(total * 0.88) : Infinity;
+  if (free == null) {
+    return Math.min(DEFAULT_FALLBACK_SAFE_CAP_MIB, byTotal);
+  }
+  return Math.max(0, Math.min(free - safetyMib, byTotal));
 }
 
 /**
@@ -174,64 +203,111 @@ function findDsparkDraft(modelPath) {
 /**
  * Select the 100%-lossless GPU placement plan for Inkling 2 Mini.
  * HARD INVARIANT: `kvType` is always `'f16'` (unquantized). Zero lossy flags are emitted.
+ *
+ * Default `mode: 'dyn12'` covers ALL 12 looped core banks (`blk.6..17`) inside 8 GiB WDDM VRAM via
+ * deduplicated `#33963` in-graph MoE caching + `#33473` borrowed `-ub 1024 --op-offload` prefill scratch
+ * (auto-promoting to static `core12` on >=16 GiB GPUs where all 12 core banks fit statically).
  */
 function chooseGpuPlan({
   freeVramMib = null,
+  totalVramMib = null,
   ctx = 8192,
   layout = null,
   dsparkPath = null,
   specMode = 'ngram',
+  mode = 'dyn12',
 } = {}) {
   const ctxNum = Math.max(256, Number(ctx) || 8192);
-  const ubatch = 256;
-  const batch = 256;
-  const safetyMib = DEFAULT_SAFETY_MIB;
+  const ubatch = DEFAULT_DYN12_UBATCH;
+  const batch = DEFAULT_DYN12_BATCH;
+  const safetyMib = DEFAULT_WDDM_SAFETY_MIB;
   const nonMoeGpuMib = layout && layout.nonMoeGpuMib > 0 ? Number(layout.nonMoeGpuMib) : DEFAULT_NON_MOE_GPU_MIB;
   const coreLayerMib = layout && layout.coreMoeLayerMib > 0 ? Number(layout.coreMoeLayerMib) : DEFAULT_CORE_LAYER_MIB;
+  const slotMib = coreLayerMib > 0 ? (coreLayerMib / 128) : DEFAULT_SLOT_MIB;
   const coreStart = layout && layout.coreStart != null ? Number(layout.coreStart) : DEFAULT_CORE_START;
   const coreEnd = layout && layout.coreEnd != null ? Number(layout.coreEnd) : DEFAULT_CORE_END;
   const maxCore = Math.max(1, layout && layout.coreLayers > 0 ? Number(layout.coreLayers) : (coreEnd - coreStart));
   const kvMib = estimateF16KvMib(ctxNum, ubatch);
+  const computeMib = estimateComputeMib(ubatch, true, true);
   const reqSpec = normalizeSpecMode(specMode);
-
-  const compOn = estimateComputeMib(ubatch, true);
-  const compOff = estimateComputeMib(ubatch, false);
-
-  const evalPair = (availVram, extraReservedMib = 0) => {
-    const budgetOn = availVram - safetyMib - nonMoeGpuMib - kvMib - compOn - extraReservedMib;
-    const budgetOff = availVram - safetyMib - nonMoeGpuMib - kvMib - compOff - extraReservedMib;
-    const coreOn = Math.max(0, Math.min(maxCore, Math.floor(budgetOn / coreLayerMib)));
-    const coreOff = Math.max(0, Math.min(maxCore, Math.floor(budgetOff / coreLayerMib)));
-    // Prefer --no-op-offload only when reclaiming the ~399 MiB #33256 staging buffer unlocks
-    // strictly more static looped-core layers; otherwise keep --op-offload for faster prefill.
-    if (coreOff > coreOn) {
-      return { coreN: coreOff, opOffload: false, computeMib: compOff };
-    }
-    return { coreN: coreOn, opOffload: true, computeMib: compOn };
-  };
+  const reqMode = String(mode || 'dyn12').trim().toLowerCase() === 'static' ? 'static' : 'dyn12';
 
   const free = freeVramMib != null && Number.isFinite(Number(freeVramMib)) && Number(freeVramMib) > 0
     ? Number(freeVramMib)
     : null;
+  const total = totalVramMib != null && Number.isFinite(Number(totalVramMib)) && Number(totalVramMib) > 0
+    ? Number(totalVramMib)
+    : null;
+  const safeCap = safeWddmCapMib(free, total, safetyMib);
 
-  let chosen;
-  let useDspark = false;
   const wantsDspark = (reqSpec === 'auto' || reqSpec === 'dspark') && Boolean(dsparkPath);
+  const calcBudget = (extraReserved = 0) => safeCap - nonMoeGpuMib - kvMib - computeMib - extraReserved;
+  const floor64 = (mib) => Math.max(0, Math.floor(mib / 64) * 64);
 
-  if (free == null) {
-    // Safe fallback when pre-launch VRAM telemetry is unavailable.
-    const fallbackCore = Math.min(maxCore, 6);
-    chosen = { coreN: fallbackCore, opOffload: true, computeMib: compOn };
-  } else {
+  let useDspark = false;
+  let activeMode = reqMode;
+  let coreN = 0;
+  let moeCacheMib = 0;
+  let moeCacheCpuShare = 0.0;
+  let estBorrowMib = 0;
+  let estSlotsPerBank = 0;
+
+  const tryStatic = (extraReserved = 0) => {
+    const budget = calcBudget(extraReserved);
+    return Math.max(0, Math.min(maxCore, Math.floor(budget / coreLayerMib)));
+  };
+
+  if (reqMode === 'static') {
     if (wantsDspark) {
-      const dsPair = evalPair(free, DSPARK_BF16_MIB);
-      if (dsPair.coreN >= DSPARK_MIN_CORE_N) {
-        chosen = dsPair;
+      const dsCore = tryStatic(DSPARK_BF16_MIB);
+      if (dsCore >= DSPARK_MIN_CORE_N) {
         useDspark = true;
+        coreN = dsCore;
       }
     }
-    if (!chosen) {
-      chosen = evalPair(free, 0);
+    if (!useDspark) {
+      coreN = tryStatic(0);
+    }
+    estSlotsPerBank = Math.round((coreN / maxCore) * 128);
+  } else {
+    // High-VRAM auto-promotion: if all 12 core banks fit statically inside safeCap, skip cache overhead.
+    const fullStaticNoDs = tryStatic(0);
+    const fullStaticDs = wantsDspark ? tryStatic(DSPARK_BF16_MIB) : 0;
+    if (wantsDspark && fullStaticDs >= maxCore) {
+      useDspark = true;
+      activeMode = 'static';
+      coreN = maxCore;
+      estSlotsPerBank = 128;
+    } else if (!wantsDspark && fullStaticNoDs >= maxCore) {
+      activeMode = 'static';
+      coreN = maxCore;
+      estSlotsPerBank = 128;
+    } else {
+      let dedCache = 0;
+      if (wantsDspark) {
+        const dsDed = floor64(calcBudget(DSPARK_BF16_MIB));
+        if (dsDed >= DSPARK_MIN_CACHE_MIB) {
+          useDspark = true;
+          dedCache = dsDed;
+        }
+      }
+      if (!useDspark) {
+        dedCache = floor64(calcBudget(0));
+      }
+      if (dedCache >= DEFAULT_DYN12_MIN_CACHE_MIB) {
+        activeMode = 'dyn12';
+        coreN = 0;
+        moeCacheMib = dedCache;
+        moeCacheCpuShare = 0.0;
+        estBorrowMib = DEFAULT_DYN12_BORROW_MIB;
+        estSlotsPerBank = Math.min(128, Math.floor(((dedCache + estBorrowMib) / slotMib) / maxCore));
+      } else {
+        // Tiny-VRAM fallback: safe non-spilling static coreN with --op-offload -ub 1024
+        activeMode = 'static';
+        useDspark = false;
+        coreN = tryStatic(0);
+        estSlotsPerBank = Math.round((coreN / maxCore) * 128);
+      }
     }
   }
 
@@ -239,28 +315,35 @@ function chooseGpuPlan({
     ? 'off'
     : (useDspark ? 'dspark' : 'ngram');
   const dsparkMib = useDspark ? DSPARK_BF16_MIB : 0;
-  const estCudaMib = Math.round(nonMoeGpuMib + chosen.coreN * coreLayerMib + kvMib + chosen.computeMib + dsparkMib);
+  const estCudaMib = Math.round(nonMoeGpuMib + coreN * coreLayerMib + moeCacheMib + kvMib + computeMib + dsparkMib);
 
   return {
+    mode: activeMode,
     kvType: 'f16',
     ubatch,
     batch,
-    opOffload: chosen.opOffload,
-    coreN: chosen.coreN,
+    opOffload: true,
+    coreN,
     maxCore,
     coreStart,
     coreEnd,
+    moeCacheMib,
+    moeCacheCpuShare,
+    estBorrowMib,
+    estSlotsPerBank,
     useDspark,
     specMode: effectiveSpecMode,
     nonMoeGpuMib,
     coreLayerMib,
     kvMib,
-    computeMib: chosen.computeMib,
+    computeMib,
     dsparkMib,
     safetyMib,
+    safeWddmCapMib: safeCap,
     estCudaMib,
     freeVramMib: free,
-    moeOt: buildMoeOt(chosen.coreN, layout),
+    totalVramMib: total,
+    moeOt: buildMoeOt(coreN, layout),
   };
 }
 
@@ -279,6 +362,7 @@ function launchArgs({
 } = {}) {
   const ctx = Math.max(256, Number(settings.context_size) || 8192);
   const threads = Number(settings.threads) > 0 ? Number(settings.threads) : 8;
+  const threadsBatch = Number(settings.threads_batch) > 0 ? Number(settings.threads_batch) : Math.max(16, threads);
   const effectivePort = port != null ? port : (settings.llama_port || 8081);
   const reqSpec = normalizeSpecMode(specMode !== undefined ? specMode : settings.inkling2_spec_mode);
   const activePlan = plan || chooseGpuPlan({ ctx, dsparkPath, specMode: reqSpec });
@@ -290,14 +374,15 @@ function launchArgs({
     '-c', String(ctx),
     '-np', '1',
     '-t', String(threads),
+    '-tb', String(threadsBatch),
     '--poll', '100',
     '-ngl', '99',
     '-fit', 'off',
     '-fa', 'on',
     '-ctk', 'f16',
     '-ctv', 'f16',
-    '-b', String(activePlan.batch || 256),
-    '-ub', String(activePlan.ubatch || 256),
+    '-b', String(activePlan.batch || DEFAULT_DYN12_BATCH),
+    '-ub', String(activePlan.ubatch || DEFAULT_DYN12_UBATCH),
     '--load-mode', 'none',
     activePlan.opOffload ? '--op-offload' : '--no-op-offload',
     '-ot', activePlan.moeOt,
@@ -305,6 +390,14 @@ function launchArgs({
     '--no-ui',
     '--jinja',
   ];
+
+  if (activePlan.mode === 'dyn12' && activePlan.moeCacheMib != null && activePlan.moeCacheMib !== 0) {
+    const share = activePlan.moeCacheCpuShare != null ? Number(activePlan.moeCacheCpuShare) : 0.0;
+    args.push(
+      '--moe-cache-mib', String(activePlan.moeCacheMib),
+      '--moe-cache-cpu-share', share === 0 ? '0.0' : String(share),
+    );
+  }
 
   if (settings.reasoning) {
     args.push('--reasoning', String(settings.reasoning));
@@ -349,13 +442,13 @@ function launchArgs({
 }
 
 /**
- * Configure 100%-lossless GP104 CUDA & WDDM environment variables for Inkling 2 Mini,
- * stripping any inherited TwIL or legacy lossy variables so they can never leak.
+ * Configure 100%-lossless GP104 CUDA, WDDM, and dyn12 #33963/#33473 environment variables
+ * for Inkling 2 Mini, stripping any inherited TwIL or legacy lossy variables so they can never leak.
  */
-function configureEnv(env) {
+function configureEnv(env, _opts = null) {
   for (const key of Object.keys(env)) {
     if (
-      /^(GGML_CUDA_TWIL_|GGML_CUDA_DISABLE_GRAPHS$|GGML_CUDA_DISABLE_FUSION$|GGML_CUDA_CACHE_SAME_STREAM$|LLAMA_MOE_DECODE_K|LLAMA_MOE_CACHE_|LLAMA_OUTPUT_SHORTLIST_K$|LLAMA_INKLING_LOOP_PASSES$|LLAMA_INKLING_SKIP_MOE_PASS0$|LLAMA_ARG_SPEC_TYPE$)/i.test(key)
+      /^(GGML_CUDA_TWIL_|GGML_CUDA_DISABLE_GRAPHS$|GGML_CUDA_DISABLE_FUSION$|LLAMA_MOE_DECODE_K|LLAMA_MOE_DYN_|LLAMA_MOE_CACHE_AFFINITY_BONUS$|LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM$|LLAMA_MOE_CACHE_FAST_WARM_ROUTE$|LLAMA_OUTPUT_SHORTLIST_K$|LLAMA_INKLING_LOOP_PASSES$|LLAMA_INKLING_SKIP_MOE_PASS0$|LLAMA_ARG_SPEC_TYPE$)/i.test(key)
     ) {
       delete env[key];
     }
@@ -363,20 +456,35 @@ function configureEnv(env) {
   env.GGML_CUDA_ALLOW_PASCAL_GRAPHS = '1';
   env.GGML_CUDA_ALLOW_PASCAL_FUSION = '1';
   env.GGML_CUDA_WDDM_SPIN_US = '2000';
+  env.GGML_CUDA_D2H_STREAM = '0';
   env.GGML_SCHED_HOST_PREFETCH = '0';
+  env.LLAMA_MOE_CACHE_LOOPED_ONLY = '1';
+  env.LLAMA_MOE_CACHE_SINGLE_PASS = '1';
+  env.GGML_CUDA_CACHE_SAME_STREAM = '1';
+  env.LLAMA_MOE_CACHE_BORROW_TOKENS = '4';
+  env.GGML_CUDA_CACHE_FILL_BLOCKS = '6';
   return env;
 }
 
 module.exports = {
   DEFAULT_NON_MOE_GPU_MIB,
   DEFAULT_CORE_LAYER_MIB,
+  DEFAULT_SLOT_MIB,
+  DEFAULT_WDDM_SAFETY_MIB,
   DEFAULT_SAFETY_MIB,
+  DEFAULT_FALLBACK_SAFE_CAP_MIB,
+  DEFAULT_DYN12_UBATCH,
+  DEFAULT_DYN12_BATCH,
+  DEFAULT_DYN12_MIN_CACHE_MIB,
+  DEFAULT_DYN12_BORROW_MIB,
   DSPARK_BF16_MIB,
   DSPARK_MIN_CORE_N,
+  DSPARK_MIN_CACHE_MIB,
   matches,
   normalizeSpecMode,
   estimateF16KvMib,
   estimateComputeMib,
+  safeWddmCapMib,
   buildMoeOt,
   findDsparkDraft,
   chooseGpuPlan,

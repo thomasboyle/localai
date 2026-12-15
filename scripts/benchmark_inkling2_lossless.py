@@ -7,13 +7,15 @@ Pure Python 3 stdlib (zero pip dependencies). Ready to run on Windows 11
 
     python scripts/benchmark_inkling2_lossless.py --model models/Inkling-2-Mini-UD-Q4_K_M.gguf
 
-Benchmarks up to 4 strictly 100%-lossless profiles (unquantized F16 KV, k=8, 48 vL):
-  1. baseline_stock_t1     : Stock lossless flags (core4, -ub 2048 --op-offload, F16 KV, no spec)
-  2. optimized_strict_t1   : Optimized lossless T=1 stack (auto coreN @ -ub 256, F16 KV, Pascal
-                             graphs + NVFP4 scale-fold + WDDM spin 2000us + AVX2 MoE + D2H CE#2)
-  3. optimized_ngram_spec  : Optimized stack + bounded ngram-mod (n_match=12, n_min=3, n_max=3)
-  4. optimized_dspark_spec : (Auto-enabled if BF16 DSpark sidecar present & fits coreN >= 6)
-                             Optimized stack + BF16 DSpark (#34340) + ngram-mod cascade
+Benchmarks up to 5 strictly 100%-lossless profiles (unquantized F16 KV, k=8, 48 vL):
+  1. baseline_stock_t1        : Stock lossless flags (core4, -ub 2048 --op-offload, F16 KV, no spec)
+  2. optimized_static_safe_t1 : Non-spilling static coreN (-ub 1024 -b 2048 -tb 16 --op-offload, F16 KV,
+                                Pascal graphs + NVFP4 scale-fold + WDDM spin 2000us + poll 100, T=1)
+  3. optimized_dyn12_t1       : ALL 12 CORE BANKS in 8 GiB WDDM VRAM! Deduplicated #33963 in-graph
+                                MoE cache + #33473 borrowed -ub 1024 prefill scratch (F16 KV, strict T=1)
+  4. optimized_dyn12_ngram    : dyn12 + bounded ngram-mod (n_match=12, n_min=3, n_max=3)
+  5. optimized_dspark_spec    : (Auto-enabled if BF16 DSpark sidecar present & fits)
+                                dyn12 + BF16 DSpark (#34340) + ngram-mod cascade
 """
 from __future__ import annotations
 
@@ -37,12 +39,20 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DEFAULT_NON_MOE_GPU_MIB = 1266.3
 DEFAULT_CORE_LAYER_MIB = 546.75
+DEFAULT_SLOT_MIB = 4.2715
 DEFAULT_CORE_START = 6
 DEFAULT_CORE_END = 18
 DEFAULT_TOTAL_LAYERS = 24
-DEFAULT_SAFETY_MIB = 250.0
+DEFAULT_WDDM_SAFETY_MIB = 400.0
+DEFAULT_SAFETY_MIB = DEFAULT_WDDM_SAFETY_MIB
+DEFAULT_FALLBACK_SAFE_CAP_MIB = 5500.0
+DEFAULT_DYN12_UBATCH = 1024
+DEFAULT_DYN12_BATCH = 2048
+DEFAULT_DYN12_MIN_CACHE_MIB = 1536
+DEFAULT_DYN12_BORROW_MIB = 510
 DSPARK_BF16_MIB = 702.0 + 72.0
 DSPARK_MIN_CORE_N = 6
+DSPARK_MIN_CACHE_MIB = 2048
 RECURRENT_SNAPSHOT_MIB = 15.0
 
 PROMPTS: List[Dict[str, str]] = [
@@ -141,7 +151,7 @@ def ceil_to_256(val: float) -> int:
     return int(math.ceil(v / 256.0) * 256)
 
 
-def estimate_f16_kv_mib(ctx: int = 8192, ubatch: int = 256) -> float:
+def estimate_f16_kv_mib(ctx: int = 8192, ubatch: int = DEFAULT_DYN12_UBATCH) -> float:
     """Exact hybrid iSWA unquantized F16 KV cache MiB (8 full + 40 SWA virtual layers + 15 MiB RS)."""
     c = max(256, int(ctx))
     ub = max(1, int(ubatch))
@@ -150,11 +160,29 @@ def estimate_f16_kv_mib(ctx: int = 8192, ubatch: int = 256) -> float:
     return round(kv_bytes / 1048576.0 + RECURRENT_SNAPSHOT_MIB, 1)
 
 
-def estimate_compute_mib(ubatch: int = 256, op_offload: bool = True) -> int:
-    """Calibrated GP104 compute + CUDA runtime overhead MiB vs ubatch and --op-offload."""
+def estimate_compute_mib(
+    ubatch: int = DEFAULT_DYN12_UBATCH,
+    op_offload: bool = True,
+    pascal_graphs: bool = True,
+) -> int:
+    """Calibrated GP104 WDDM compute + CUDA runtime (+ Pascal graph pool) overhead MiB."""
     ub = max(1, int(ubatch))
-    base = 690.0 if op_offload else 291.0
-    return int(round(base + 0.237 * ub))
+    graph_mib = 100.0 if pascal_graphs else 0.0
+    if op_offload:
+        return int(round(727.0 + 0.196 * ub + graph_mib))
+    return int(round(300.0 + 0.11 * ub + graph_mib))
+
+
+def safe_wddm_cap_mib(
+    free_vram_mib: Optional[float],
+    total_vram_mib: Optional[float] = None,
+    safety_mib: float = DEFAULT_WDDM_SAFETY_MIB,
+) -> int:
+    """Zero-spill Windows 11 WDDM safe process VRAM ceiling (MiB)."""
+    by_total = float(math.floor(float(total_vram_mib) * 0.88)) if (total_vram_mib is not None and float(total_vram_mib) > 0) else float("inf")
+    if free_vram_mib is None or float(free_vram_mib) <= 0:
+        return int(min(DEFAULT_FALLBACK_SAFE_CAP_MIB, by_total))
+    return int(max(0.0, min(float(free_vram_mib) - float(safety_mib), by_total)))
 
 
 def build_moe_ot(
@@ -177,19 +205,26 @@ def build_moe_ot(
 
 @dataclass
 class GpuPlan:
+    mode: str
     kv_type: str
     ubatch: int
     batch: int
     op_offload: bool
     core_n: int
     max_core: int
+    moe_cache_mib: int
+    moe_cache_cpu_share: float
+    est_borrow_mib: int
+    est_slots_per_bank: int
     use_dspark: bool
     spec_mode: str
     kv_mib: float
     compute_mib: int
     dspark_mib: float
+    safe_wddm_cap_mib: int
     est_cuda_mib: int
     free_vram_mib: Optional[float]
+    total_vram_mib: Optional[float]
     moe_ot: str
 
 
@@ -198,61 +233,108 @@ def choose_gpu_plan(
     ctx: int = 8192,
     dspark_path: Optional[str] = None,
     spec_mode: str = "ngram",
+    mode: str = "dyn12",
+    total_vram_mib: Optional[float] = None,
     non_moe_gpu_mib: float = DEFAULT_NON_MOE_GPU_MIB,
     core_layer_mib: float = DEFAULT_CORE_LAYER_MIB,
-    safety_mib: float = DEFAULT_SAFETY_MIB,
+    safety_mib: float = DEFAULT_WDDM_SAFETY_MIB,
 ) -> GpuPlan:
     """Mirror of interface/server/inkling2.js chooseGpuPlan (100% lossless F16 KV invariant)."""
-    ubatch = 256
-    batch = 256
+    ubatch = DEFAULT_DYN12_UBATCH
+    batch = DEFAULT_DYN12_BATCH
     max_core = DEFAULT_CORE_END - DEFAULT_CORE_START
+    slot_mib = core_layer_mib / 128.0 if core_layer_mib > 0 else DEFAULT_SLOT_MIB
     kv_mib = estimate_f16_kv_mib(ctx, ubatch)
-    comp_on = estimate_compute_mib(ubatch, True)
-    comp_off = estimate_compute_mib(ubatch, False)
+    comp_mib = estimate_compute_mib(ubatch, True, True)
     req_spec = (spec_mode or "ngram").strip().lower()
+    req_mode = "static" if (mode or "dyn12").strip().lower() == "static" else "dyn12"
+    safe_cap = safe_wddm_cap_mib(free_vram_mib, total_vram_mib, safety_mib)
 
-    def eval_pair(avail: float, extra_reserved: float = 0.0) -> Tuple[int, bool, int]:
-        budget_on = avail - safety_mib - non_moe_gpu_mib - kv_mib - comp_on - extra_reserved
-        budget_off = avail - safety_mib - non_moe_gpu_mib - kv_mib - comp_off - extra_reserved
-        core_on = max(0, min(max_core, int(math.floor(budget_on / core_layer_mib))))
-        core_off = max(0, min(max_core, int(math.floor(budget_off / core_layer_mib))))
-        if core_off > core_on:
-            return core_off, False, comp_off
-        return core_on, True, comp_on
+    def calc_budget(extra_reserved: float = 0.0) -> float:
+        return float(safe_cap) - non_moe_gpu_mib - kv_mib - comp_mib - extra_reserved
+
+    def floor64(val: float) -> int:
+        return max(0, int(math.floor(val / 64.0)) * 64)
+
+    def try_static(extra_reserved: float = 0.0) -> int:
+        return max(0, min(max_core, int(math.floor(calc_budget(extra_reserved) / core_layer_mib))))
 
     use_dspark = False
     wants_dspark = req_spec in ("auto", "dspark") and bool(dspark_path)
+    active_mode = req_mode
+    core_n = 0
+    moe_cache_mib = 0
+    moe_cache_cpu_share = 0.0
+    est_borrow_mib = 0
+    est_slots_per_bank = 0
 
-    if free_vram_mib is None or free_vram_mib <= 0:
-        core_n, op_offload, comp_mib = min(max_core, 6), True, comp_on
-    else:
-        chosen = None
+    if req_mode == "static":
         if wants_dspark:
-            ds_core, ds_op, ds_comp = eval_pair(float(free_vram_mib), DSPARK_BF16_MIB)
+            ds_core = try_static(DSPARK_BF16_MIB)
             if ds_core >= DSPARK_MIN_CORE_N:
-                chosen = (ds_core, ds_op, ds_comp)
                 use_dspark = True
-        if chosen is None:
-            chosen = eval_pair(float(free_vram_mib), 0.0)
-        core_n, op_offload, comp_mib = chosen
+                core_n = ds_core
+        if not use_dspark:
+            core_n = try_static(0.0)
+        est_slots_per_bank = int(round((core_n / max_core) * 128))
+    else:
+        full_static_no_ds = try_static(0.0)
+        full_static_ds = try_static(DSPARK_BF16_MIB) if wants_dspark else 0
+        if wants_dspark and full_static_ds >= max_core:
+            use_dspark = True
+            active_mode = "static"
+            core_n = max_core
+            est_slots_per_bank = 128
+        elif not wants_dspark and full_static_no_ds >= max_core:
+            active_mode = "static"
+            core_n = max_core
+            est_slots_per_bank = 128
+        else:
+            ded_cache = 0
+            if wants_dspark:
+                ds_ded = floor64(calc_budget(DSPARK_BF16_MIB))
+                if ds_ded >= DSPARK_MIN_CACHE_MIB:
+                    use_dspark = True
+                    ded_cache = ds_ded
+            if not use_dspark:
+                ded_cache = floor64(calc_budget(0.0))
+            if ded_cache >= DEFAULT_DYN12_MIN_CACHE_MIB:
+                active_mode = "dyn12"
+                core_n = 0
+                moe_cache_mib = ded_cache
+                moe_cache_cpu_share = 0.0
+                est_borrow_mib = DEFAULT_DYN12_BORROW_MIB
+                est_slots_per_bank = min(128, int(math.floor(((ded_cache + est_borrow_mib) / slot_mib) / max_core)))
+            else:
+                active_mode = "static"
+                use_dspark = False
+                core_n = try_static(0.0)
+                est_slots_per_bank = int(round((core_n / max_core) * 128))
 
     effective_spec = "off" if req_spec == "off" else ("dspark" if use_dspark else "ngram")
     ds_mib = DSPARK_BF16_MIB if use_dspark else 0.0
-    est_cuda = int(round(non_moe_gpu_mib + core_n * core_layer_mib + kv_mib + comp_mib + ds_mib))
+    est_cuda = int(round(non_moe_gpu_mib + core_n * core_layer_mib + moe_cache_mib + kv_mib + comp_mib + ds_mib))
     return GpuPlan(
+        mode=active_mode,
         kv_type="f16",
         ubatch=ubatch,
         batch=batch,
-        op_offload=op_offload,
+        op_offload=True,
         core_n=core_n,
         max_core=max_core,
+        moe_cache_mib=moe_cache_mib,
+        moe_cache_cpu_share=moe_cache_cpu_share,
+        est_borrow_mib=est_borrow_mib,
+        est_slots_per_bank=est_slots_per_bank,
         use_dspark=use_dspark,
         spec_mode=effective_spec,
         kv_mib=kv_mib,
         compute_mib=comp_mib,
         dspark_mib=ds_mib,
+        safe_wddm_cap_mib=safe_cap,
         est_cuda_mib=est_cuda,
         free_vram_mib=free_vram_mib,
+        total_vram_mib=total_vram_mib,
         moe_ot=build_moe_ot(core_n),
     )
 
@@ -291,12 +373,14 @@ class ProfileSpec:
 LOSSY_OR_TWIL_ENV_PATTERNS = (
     "GGML_CUDA_TWIL_",
     "LLAMA_MOE_DECODE_K",
-    "LLAMA_MOE_CACHE_",
+    "LLAMA_MOE_DYN_",
+    "LLAMA_MOE_CACHE_AFFINITY_BONUS",
+    "LLAMA_MOE_CACHE_HIT_ONLY_MIN_WARM",
+    "LLAMA_MOE_CACHE_FAST_WARM_ROUTE",
     "LLAMA_OUTPUT_SHORTLIST_K",
     "LLAMA_INKLING_LOOP_PASSES",
     "LLAMA_INKLING_SKIP_MOE_PASS0",
     "LLAMA_ARG_SPEC_TYPE",
-    "GGML_CUDA_CACHE_SAME_STREAM",
 )
 
 
@@ -311,6 +395,15 @@ def build_clean_env(base_env: Dict[str, str], overrides: Dict[str, str], strip_k
     return env
 
 
+def _append_plan_cache_args(args: List[str], plan: GpuPlan, cpu_share_override: Optional[float] = None) -> None:
+    if plan.mode == "dyn12" and plan.moe_cache_mib:
+        share = plan.moe_cache_cpu_share if cpu_share_override is None else float(cpu_share_override)
+        args.extend([
+            "--moe-cache-mib", str(plan.moe_cache_mib),
+            "--moe-cache-cpu-share", "0.0" if share == 0.0 else str(share),
+        ])
+
+
 def build_profile_specs(
     model_path: str,
     server_path: str,
@@ -321,9 +414,11 @@ def build_profile_specs(
     threads: int = 8,
     port: int = 8091,
     host: str = "127.0.0.1",
+    total_vram_mib: Optional[float] = None,
 ) -> List[ProfileSpec]:
-    """Construct the 4 strictly 100%-lossless Inkling 2 Mini benchmark profiles (all F16 KV, k=8, 48 vL)."""
+    """Construct up to 5 strictly 100%-lossless Inkling 2 Mini benchmark profiles (all F16 KV, k=8, 48 vL)."""
     base_srv = baseline_server_path or server_path
+    threads_batch = max(16, int(threads))
     common_head = [
         "-m", str(model_path),
         "--host", host,
@@ -331,6 +426,7 @@ def build_profile_specs(
         "-c", str(ctx),
         "-np", "1",
         "-t", str(threads),
+        "-tb", str(threads_batch),
         "-ngl", "99",
         "-fit", "off",
         "-fa", "on",
@@ -360,81 +456,128 @@ def build_profile_specs(
             "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "0",
             "GGML_CUDA_ALLOW_PASCAL_FUSION": "0",
             "GGML_CUDA_WDDM_SPIN_US": "0",
+            "GGML_CUDA_D2H_STREAM": "0",
             "GGML_SCHED_HOST_PREFETCH": "0",
         },
         env_strip=["GGML_CUDA_DISABLE_FUSION"],
-        plan={"core_n": 4, "kv_type": "f16", "ubatch": 2048, "op_offload": True, "spec_mode": "off"},
+        plan={"mode": "static", "core_n": 4, "kv_type": "f16", "ubatch": 2048, "op_offload": True, "spec_mode": "off"},
     )
 
-    opt_env = {
+    static_opt_env = {
         "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
         "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
         "GGML_CUDA_WDDM_SPIN_US": "2000",
+        "GGML_CUDA_D2H_STREAM": "0",
         "GGML_SCHED_HOST_PREFETCH": "0",
+    }
+    dyn12_opt_env = {
+        **static_opt_env,
+        "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+        "LLAMA_MOE_CACHE_SINGLE_PASS": "1",
+        "GGML_CUDA_CACHE_SAME_STREAM": "1",
+        "LLAMA_MOE_CACHE_BORROW_TOKENS": "4",
+        "GGML_CUDA_CACHE_FILL_BLOCKS": "6",
     }
     opt_strip = ["GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION"]
 
-    # 2. optimized_strict_t1
-    plan_t1 = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off")
-    opt_t1_args = common_head + [
+    # 2. optimized_static_safe_t1: non-spilling static coreN + --op-offload -ub 1024 -b 2048 -tb 16
+    plan_static = choose_gpu_plan(
+        free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off", mode="static", total_vram_mib=total_vram_mib
+    )
+    static_args = common_head + [
         "--poll", "100",
-        "-b", str(plan_t1.batch),
-        "-ub", str(plan_t1.ubatch),
-        "--op-offload" if plan_t1.op_offload else "--no-op-offload",
-        "-ot", plan_t1.moe_ot,
+        "-b", str(plan_static.batch),
+        "-ub", str(plan_static.ubatch),
+        "--op-offload",
+        "-ot", plan_static.moe_ot,
     ]
-    opt_t1_spec = ProfileSpec(
-        name="optimized_strict_t1",
+    static_spec = ProfileSpec(
+        name="optimized_static_safe_t1",
         description=(
-            f"Optimized lossless T=1 (core{plan_t1.core_n}, -ub {plan_t1.ubatch} "
-            f"{'--op-offload' if plan_t1.op_offload else '--no-op-offload'}, F16 KV, "
-            "Pascal graphs+scale-fold+WDDM spin+poll100+low-shuffle AVX2)"
+            f"Non-spilling static lossless T=1 (core{plan_static.core_n}, -ub {plan_static.ubatch} "
+            f"--op-offload, F16 KV, Pascal graphs+fusion+spin+poll100)"
         ),
         server_path=str(server_path),
-        args=opt_t1_args,
-        env_overrides=dict(opt_env),
+        args=static_args,
+        env_overrides=dict(static_opt_env),
         env_strip=list(opt_strip),
-        plan=asdict(plan_t1),
+        plan=asdict(plan_static),
     )
 
-    # 3. optimized_ngram_spec
-    plan_ngram = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="ngram")
-    ngram_args = common_head + [
+    # 3. optimized_dyn12_t1: ALL 12 core banks covered in 8 GiB WDDM VRAM (#33963 + #33473), strict T=1
+    plan_dyn12_t1 = choose_gpu_plan(
+        free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off", mode="dyn12", total_vram_mib=total_vram_mib
+    )
+    dyn12_t1_args = common_head + [
         "--poll", "100",
-        "-b", str(plan_ngram.batch),
-        "-ub", str(plan_ngram.ubatch),
-        "--op-offload" if plan_ngram.op_offload else "--no-op-offload",
-        "-ot", plan_ngram.moe_ot,
+        "-b", str(plan_dyn12_t1.batch),
+        "-ub", str(plan_dyn12_t1.ubatch),
+        "--op-offload",
+        "-ot", plan_dyn12_t1.moe_ot,
+    ]
+    _append_plan_cache_args(dyn12_t1_args, plan_dyn12_t1)
+    dyn12_t1_spec = ProfileSpec(
+        name="optimized_dyn12_t1",
+        description=(
+            f"ALL 12 core banks lossless T=1 ({plan_dyn12_t1.mode}, cache={plan_dyn12_t1.moe_cache_mib}M+"
+            f"{plan_dyn12_t1.est_borrow_mib}M brw -> ~{plan_dyn12_t1.est_slots_per_bank}/128 slots/bank, "
+            f"-ub {plan_dyn12_t1.ubatch} --op-offload, F16 KV)"
+        ),
+        server_path=str(server_path),
+        args=dyn12_t1_args,
+        env_overrides=dict(dyn12_opt_env),
+        env_strip=list(opt_strip),
+        plan=asdict(plan_dyn12_t1),
+    )
+
+    # 4. optimized_dyn12_ngram: dyn12 + bounded lossless ngram-mod
+    plan_dyn12_ngram = choose_gpu_plan(
+        free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="ngram", mode="dyn12", total_vram_mib=total_vram_mib
+    )
+    dyn12_ngram_args = common_head + [
+        "--poll", "100",
+        "-b", str(plan_dyn12_ngram.batch),
+        "-ub", str(plan_dyn12_ngram.ubatch),
+        "--op-offload",
+        "-ot", plan_dyn12_ngram.moe_ot,
+    ]
+    _append_plan_cache_args(dyn12_ngram_args, plan_dyn12_ngram)
+    dyn12_ngram_args.extend([
         "--spec-type", "ngram-mod",
         "--spec-ngram-mod-n-match", "12",
         "--spec-ngram-mod-n-min", "3",
         "--spec-ngram-mod-n-max", "3",
-    ]
-    opt_ngram_spec = ProfileSpec(
-        name="optimized_ngram_spec",
+    ])
+    dyn12_ngram_spec = ProfileSpec(
+        name="optimized_dyn12_ngram",
         description=(
-            f"Optimized lossless + bounded ngram-mod (core{plan_ngram.core_n}, F16 KV, "
-            "n_match=12 n_min=3 n_max=3, exact n_rs_seq rollback)"
+            f"ALL 12 core banks lossless + bounded ngram-mod ({plan_dyn12_ngram.mode}, "
+            f"~{plan_dyn12_ngram.est_slots_per_bank}/128 slots/bank, F16 KV, n_match=12 n_min=3 n_max=3)"
         ),
         server_path=str(server_path),
-        args=ngram_args,
-        env_overrides=dict(opt_env),
+        args=dyn12_ngram_args,
+        env_overrides=dict(dyn12_opt_env),
         env_strip=list(opt_strip),
-        plan=asdict(plan_ngram),
+        plan=asdict(plan_dyn12_ngram),
     )
 
-    profiles = [baseline_spec, opt_t1_spec, opt_ngram_spec]
+    profiles = [baseline_spec, static_spec, dyn12_t1_spec, dyn12_ngram_spec]
 
-    # 4. optimized_dspark_spec (auto-included only if sidecar present and fits coreN >= 6)
+    # 5. optimized_dspark_spec (auto-included only if sidecar present and fits)
     if dspark_path:
-        plan_ds = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=dspark_path, spec_mode="auto")
+        plan_ds = choose_gpu_plan(
+            free_vram_mib, ctx=ctx, dspark_path=dspark_path, spec_mode="auto", mode="dyn12", total_vram_mib=total_vram_mib
+        )
         if plan_ds.use_dspark:
             ds_args = common_head + [
                 "--poll", "100",
                 "-b", str(plan_ds.batch),
                 "-ub", str(plan_ds.ubatch),
-                "--op-offload" if plan_ds.op_offload else "--no-op-offload",
+                "--op-offload",
                 "-ot", plan_ds.moe_ot,
+            ]
+            _append_plan_cache_args(ds_args, plan_ds)
+            ds_args.extend([
                 "--spec-type", "ngram-mod,draft-dspark",
                 "-md", str(dspark_path),
                 "-ngld", "all",
@@ -446,15 +589,15 @@ def build_profile_specs(
                 "--spec-ngram-mod-n-match", "12",
                 "--spec-ngram-mod-n-min", "3",
                 "--spec-ngram-mod-n-max", "3",
-            ]
+            ])
             profiles.append(ProfileSpec(
                 name="optimized_dspark_spec",
                 description=(
-                    f"Optimized lossless + BF16 DSpark + ngram-mod cascade (core{plan_ds.core_n}, F16 KV)"
+                    f"Optimized lossless + BF16 DSpark + ngram-mod cascade ({plan_ds.mode}, F16 KV)"
                 ),
                 server_path=str(server_path),
                 args=ds_args,
-                env_overrides=dict(opt_env),
+                env_overrides=dict(dyn12_opt_env),
                 env_strip=list(opt_strip),
                 plan=asdict(plan_ds),
             ))
@@ -469,15 +612,27 @@ def build_diagnostic_specs(
     threads: int = 8,
     port: int = 8091,
     host: str = "127.0.0.1",
+    total_vram_mib: Optional[float] = None,
 ) -> List[ProfileSpec]:
-    """Per-lever lossless ablation suite to isolate every ms/token on Windows WDDM + Coffee Lake."""
-    plan = choose_gpu_plan(free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off")
+    """Per-lever lossless dyn12 ablation suite to isolate every ms/token on Windows WDDM + Coffee Lake."""
+    plan_dyn12 = choose_gpu_plan(
+        free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off", mode="dyn12", total_vram_mib=total_vram_mib
+    )
+    plan_static = choose_gpu_plan(
+        free_vram_mib, ctx=ctx, dspark_path=None, spec_mode="off", mode="static", total_vram_mib=total_vram_mib
+    )
+    threads_batch = max(16, int(threads))
     base_env = {
         "GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1",
         "GGML_CUDA_ALLOW_PASCAL_FUSION": "1",
         "GGML_CUDA_WDDM_SPIN_US": "2000",
         "GGML_CUDA_D2H_STREAM": "0",
         "GGML_SCHED_HOST_PREFETCH": "0",
+        "LLAMA_MOE_CACHE_LOOPED_ONLY": "1",
+        "LLAMA_MOE_CACHE_SINGLE_PASS": "1",
+        "GGML_CUDA_CACHE_SAME_STREAM": "1",
+        "LLAMA_MOE_CACHE_BORROW_TOKENS": "4",
+        "GGML_CUDA_CACHE_FILL_BLOCKS": "6",
     }
     strip = ["GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION"]
 
@@ -485,10 +640,10 @@ def build_diagnostic_specs(
         name: str,
         desc: str,
         *,
+        plan: GpuPlan = plan_dyn12,
         t: int = threads,
         poll: int = 100,
-        core_n: int = plan.core_n,
-        op_offload: bool = plan.op_offload,
+        cpu_share: Optional[float] = None,
         env_patch: Optional[Dict[str, str]] = None,
     ) -> ProfileSpec:
         env = dict(base_env)
@@ -501,6 +656,7 @@ def build_diagnostic_specs(
             "-c", str(ctx),
             "-np", "1",
             "-t", str(t),
+            "-tb", str(threads_batch),
             "--poll", str(poll),
             "-ngl", "99",
             "-fit", "off",
@@ -510,15 +666,16 @@ def build_diagnostic_specs(
             "-b", str(plan.batch),
             "-ub", str(plan.ubatch),
             "--load-mode", "none",
-            "--op-offload" if op_offload else "--no-op-offload",
-            "-ot", build_moe_ot(core_n),
+            "--op-offload" if plan.op_offload else "--no-op-offload",
+            "-ot", plan.moe_ot,
             "--metrics",
             "--no-ui",
             "--jinja",
         ]
+        _append_plan_cache_args(args, plan, cpu_share_override=cpu_share)
         p_dict = asdict(plan)
-        p_dict["core_n"] = core_n
-        p_dict["op_offload"] = op_offload
+        if cpu_share is not None:
+            p_dict["moe_cache_cpu_share"] = float(cpu_share)
         return ProfileSpec(
             name=name,
             description=desc,
@@ -530,14 +687,25 @@ def build_diagnostic_specs(
         )
 
     return [
-        make_spec("diag_opt_t1", f"Reference optimized T=1 (core{plan.core_n}, poll=100, d2h=0, spin=2000, t={threads})"),
-        make_spec("diag_d2h_stream_on", "Ablation: GGML_CUDA_D2H_STREAM=1 (WDDM cross-stream test)", env_patch={"GGML_CUDA_D2H_STREAM": "1"}),
-        make_spec("diag_spin_off", "Ablation: GGML_CUDA_WDDM_SPIN_US=0", env_patch={"GGML_CUDA_WDDM_SPIN_US": "0"}),
-        make_spec("diag_graphs_off", "Ablation: GGML_CUDA_ALLOW_PASCAL_GRAPHS=0", env_patch={"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "0", "GGML_CUDA_DISABLE_GRAPHS": "1"}),
-        make_spec("diag_fusion_off", "Ablation: GGML_CUDA_ALLOW_PASCAL_FUSION=0", env_patch={"GGML_CUDA_ALLOW_PASCAL_FUSION": "0"}),
-        make_spec("diag_poll_50", "Ablation: --poll 50 (default threadpool spin)", poll=50),
-        make_spec("diag_t12", "Ablation: -t 12 (HT test on 9900K)", t=12),
-        make_spec("diag_t16", "Ablation: -t 16 (all logical threads on 9900K)", t=16),
+        make_spec(
+            "diag_dyn12_ref",
+            f"Reference dyn12 T=1 (cache={plan_dyn12.moe_cache_mib}M, fill=6, cpu_share=0.0, graphs=1, spin=2000, poll=100)",
+        ),
+        make_spec("diag_dyn12_fill2", "Ablation: GGML_CUDA_CACHE_FILL_BLOCKS=2", env_patch={"GGML_CUDA_CACHE_FILL_BLOCKS": "2"}),
+        make_spec("diag_dyn12_fill12", "Ablation: GGML_CUDA_CACHE_FILL_BLOCKS=12", env_patch={"GGML_CUDA_CACHE_FILL_BLOCKS": "12"}),
+        make_spec("diag_dyn12_cpu_share_72", "Ablation: --moe-cache-cpu-share 0.72 (hybrid CPU miss)", cpu_share=0.72),
+        make_spec(
+            "diag_dyn12_graphs_off",
+            "Ablation: GGML_CUDA_ALLOW_PASCAL_GRAPHS=0",
+            env_patch={"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "0", "GGML_CUDA_DISABLE_GRAPHS": "1"},
+        ),
+        make_spec("diag_dyn12_spin_off", "Ablation: GGML_CUDA_WDDM_SPIN_US=0", env_patch={"GGML_CUDA_WDDM_SPIN_US": "0"}),
+        make_spec("diag_dyn12_poll_50", "Ablation: --poll 50 (default threadpool spin)", poll=50),
+        make_spec(
+            "diag_static_safe_t1",
+            f"Comparison: non-spilling static core{plan_static.core_n} T=1 (-ub 1024 --op-offload)",
+            plan=plan_static,
+        ),
     ]
 
 
@@ -1083,9 +1251,14 @@ def render_summary_table(report: Dict[str, Any]) -> str:
         verdict = par.get("verdict", "BASE" if p["name"] == "baseline_stock_t1" else "SKIP")
         if par.get("mean_exact_token_match_pct") is not None:
             verdict = f"{verdict} ({par['mean_exact_token_match_pct']:.1f}%)"
+        core_label = (
+            f"dyn12({plan.get('est_slots_per_bank', '?')}/b)"
+            if plan.get("mode") == "dyn12"
+            else f"core{plan.get('core_n', '?')}"
+        )
         rows.append([
             p["name"],
-            f"core{plan.get('core_n', '?')}",
+            core_label,
             f"{tps:.2f}" if tps is not None else "ERR",
             speedup,
             f"{p50}/{p95}",
@@ -1200,12 +1373,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dspark_path = args.dspark or find_dspark_draft(str(model_path))
     initial_gpu = query_nvidia_smi()
     free_vram = initial_gpu["vram_free_mib"] if initial_gpu else None
+    total_vram = initial_gpu["vram_total_mib"] if initial_gpu else None
 
     if args.diagnose:
         specs = build_diagnostic_specs(
             model_path=str(model_path),
             server_path=str(server_path),
             free_vram_mib=free_vram,
+            total_vram_mib=total_vram,
             ctx=args.ctx,
             threads=args.threads,
             port=args.port,
@@ -1218,6 +1393,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             baseline_server_path=args.baseline_server,
             dspark_path=dspark_path,
             free_vram_mib=free_vram,
+            total_vram_mib=total_vram,
             ctx=args.ctx,
             threads=args.threads,
             port=args.port,

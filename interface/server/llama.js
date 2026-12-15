@@ -251,7 +251,7 @@ function samePath(a, b) {
 }
 
 async function adoptIfMatching(settings, modelPath) {
-  if (twil.matches(modelPath)) return null;
+  if (twil.matches(modelPath) || inkling2.matches(null, modelPath)) return null;
 
   const servers = await findRunningServers();
   for (const s of servers) {
@@ -263,7 +263,10 @@ async function adoptIfMatching(settings, modelPath) {
     if (!sameModel && modelPath) continue;
 
     const effectiveModel = model || modelPath || probeResult.props?.model_path;
-    if (twil.matches(effectiveModel) || twil.matches(probeResult.props?.model_path)) continue;
+    if (
+      twil.matches(effectiveModel) || twil.matches(probeResult.props?.model_path) ||
+      inkling2.matches(null, effectiveModel) || inkling2.matches(null, probeResult.props?.model_path)
+    ) continue;
 
     state.serverPath = s.ExecutablePath || settings.llama_server_path;
     state.child = null;
@@ -283,7 +286,7 @@ async function adoptIfMatching(settings, modelPath) {
   if (p.ok) {
     const propsPath = p.props && (p.props.model_path || p.props.model_alias);
     const effectiveModel = modelPath || propsPath || state.modelPath;
-    if (twil.matches(effectiveModel)) {
+    if (twil.matches(effectiveModel) || inkling2.matches(null, effectiveModel)) {
       return null;
     }
     if (!modelPath || (propsPath && samePath(propsPath, modelPath))) {
@@ -504,6 +507,7 @@ function createRuntimeState(preLaunchVram = null) {
     cudaKvMib: 0,
     cudaComputeMib: 0,
     cudaOtherMib: 0,
+    moeCacheMib: 0,
     totalCudaMib: 0,
     freeVramMib: preLaunchVram?.freeMib || null,
     cudaGraphsDisabled: false,
@@ -635,7 +639,7 @@ function updateRuntimeFromLogLine(runtime, line) {
   m = s.match(/\bCUDA0\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.cudaModelMib += Number(m[1]);
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
     return;
   }
 
@@ -648,21 +652,28 @@ function updateRuntimeFromLogLine(runtime, line) {
   m = s.match(/\bCUDA0\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.cudaKvMib += Number(m[1]);
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
     return;
   }
 
   m = s.match(/\bCUDA0\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.cudaComputeMib = Math.max(runtime.cudaComputeMib, Number(m[1]));
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
     return;
   }
 
   m = s.match(/\bCUDA0\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.cudaOtherMib += Number(m[1]);
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib;
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
+    return;
+  }
+
+  m = s.match(/MoE\s+cache[^=\r\n]*=\s*([\d.]+)\s*MiB/i) || s.match(/moe_cache[^\r\n]*?([\d.]+)\s*MiB/i);
+  if (m) {
+    runtime.moeCacheMib = Math.max(runtime.moeCacheMib || 0, Number(m[1]));
+    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + runtime.moeCacheMib;
     return;
   }
 
@@ -673,7 +684,7 @@ function updateRuntimeFromLogLine(runtime, line) {
 
 function evaluateRuntimeHealth(runtime) {
   const totalCudaMib = runtime
-    ? (runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib)
+    ? (runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0))
     : 0;
   const freeMib = runtime ? (runtime.vramFreeMib ?? runtime.preLaunchVramFreeMib) : null;
   if (runtime) {
@@ -759,10 +770,12 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     const specMode = opts && opts.specMode !== undefined ? opts.specMode : settings.inkling2_spec_mode;
     const plan = (opts && opts.plan) || inkling2.chooseGpuPlan({
       freeVramMib: opts && opts.freeVramMib != null ? opts.freeVramMib : null,
+      totalVramMib: opts && opts.totalVramMib != null ? opts.totalVramMib : null,
       ctx: Number(settings.context_size) || 8192,
       layout,
       dsparkPath,
       specMode,
+      mode: opts && opts.mode ? opts.mode : 'dyn12',
     });
     return inkling2.launchArgs({
       modelPath,
@@ -989,10 +1002,18 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
     if (!fs.existsSync(modelPath)) throw new Error(`model not found: ${modelPath}`);
 
     const isTwil = twil.matches(modelPath);
+    let ggufMeta = null;
+    if (!isTwil) {
+      try {
+        ggufMeta = readGgufMeta(modelPath);
+      } catch { /* unreadable header */ }
+    }
+    const isInkling2 = !isTwil && inkling2.matches(ggufMeta, modelPath);
+    const skipBlindAdopt = isTwil || isInkling2;
     const serverPath = settings.llama_server_path;
     state.serverPath = serverPath;
 
-    // Adopt if already serving this model (skipped for TwIL so we never adopt an unverified server).
+    // Adopt if already serving this model (skipped for TwIL and Inkling 2 Mini so we never adopt a stale/wrong-flag server).
     emit({ loadGen: gen, phase: 'starting', percent: 5, message: 'Checking for running llama-server…' });
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
@@ -1001,7 +1022,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
     for (const s of servers) {
       const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
       const model = parseModelFromCmd(s.CommandLine);
-      if (!isTwil && model && samePath(model, modelPath)) {
+      if (!skipBlindAdopt && model && samePath(model, modelPath)) {
         const pr = await probe(port);
         if (pr.ok) {
           if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -1031,7 +1052,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
     // Also adopt via /props on configured port
     const portProbe = await probe(settings.llama_port);
     if (requireIdle && portProbe.status != null) throw new Error(`Tuning port ${settings.llama_port} is in use.`);
-    if (portProbe.ok && !isTwil) {
+    if (portProbe.ok && !skipBlindAdopt) {
       const propsPath = portProbe.props && (portProbe.props.model_path || portProbe.props.model_alias);
       if (propsPath && samePath(propsPath, modelPath)) {
         if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -1048,7 +1069,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       }
     }
 
-    // Different model → stop whatever holds the port, then start
+    // Different model (or unverified TwIL / Inkling 2 Mini server) → stop whatever holds the port, then start
     if (portProbe.ok || servers.length) {
       if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
       await stopServerOnPort(settings.llama_port, gen);
@@ -1073,13 +1094,6 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
     const preLaunchVram = await queryNvidiaFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    let ggufMeta = null;
-    if (!isTwil) {
-      try {
-        ggufMeta = readGgufMeta(modelPath);
-      } catch { /* unreadable header */ }
-    }
-    const isInkling2 = !isTwil && inkling2.matches(ggufMeta, modelPath);
     let inkling2Opts = null;
     if (isInkling2) {
       let layout = ggufMeta && ggufMeta.tensorLayout ? ggufMeta.tensorLayout : null;
@@ -1096,12 +1110,21 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       const specMode = settings.inkling2_spec_mode || 'ngram';
       const plan = inkling2.chooseGpuPlan({
         freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
+        totalVramMib: preLaunchVram ? preLaunchVram.totalMib : null,
         ctx: Number(settings.context_size) || 8192,
         layout,
         dsparkPath,
         specMode,
       });
-      inkling2Opts = { meta: ggufMeta, layout, dsparkPath, specMode, plan, freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null };
+      inkling2Opts = {
+        meta: ggufMeta,
+        layout,
+        dsparkPath,
+        specMode,
+        plan,
+        freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
+        totalVramMib: preLaunchVram ? preLaunchVram.totalMib : null,
+      };
     }
 
     const childEnv = buildChildEnv(process.env, binDir, {
@@ -1119,18 +1142,26 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       runtime.twilMmvq = Number(childEnv.GGML_CUDA_TWIL_MMVQ);
     } else if (isInkling2 && inkling2Opts) {
       runtime.engine = 'inkling2-lossless';
+      runtime.mode = inkling2Opts.plan.mode;
       runtime.kvType = inkling2Opts.plan.kvType;
       runtime.coreN = inkling2Opts.plan.coreN;
+      runtime.moeCachePlanMib = inkling2Opts.plan.moeCacheMib;
+      runtime.estSlotsPerBank = inkling2Opts.plan.estSlotsPerBank;
       runtime.opOffload = inkling2Opts.plan.opOffload;
       runtime.specMode = inkling2Opts.plan.specMode;
       runtime.estCudaMib = inkling2Opts.plan.estCudaMib;
     }
     state.runtime = runtime;
 
+    const inklingPlanTag = isInkling2 && inkling2Opts
+      ? (inkling2Opts.plan.mode === 'dyn12'
+        ? `dyn12 cache=${inkling2Opts.plan.moeCacheMib}M+brw`
+        : `core${inkling2Opts.plan.coreN}`)
+      : '';
     const engineNote = isTwil
       ? ' [twil-gp104]'
       : (isInkling2 && inkling2Opts
-        ? ` [inkling2-lossless core${inkling2Opts.plan.coreN} F16-KV ${inkling2Opts.plan.opOffload ? 'op-offload' : 'no-op-offload'} spec=${inkling2Opts.plan.specMode}]`
+        ? ` [inkling2-lossless ${inklingPlanTag} F16-KV ${inkling2Opts.plan.opOffload ? 'op-offload' : 'no-op-offload'} spec=${inkling2Opts.plan.specMode}]`
         : '');
     const vramNote = preLaunchVram
       ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}]`

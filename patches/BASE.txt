@@ -114,13 +114,25 @@ Inkling 2 Mini 100%-lossless single-chat decode stack (i9-9900K + 32GB DDR4-3200
       cross-core false sharing & skipping -1 ids, zero-atomic static 4-row-aligned bands for
       T=1..8, exact tanhf/expf fused CPU SiTU, and exact non-FMA left-to-right fused CPU MoE
       weighted-sum (8x smaller CPU->GPU H2D activation transfer).
+    - Lossless 12-core-bank deduplicated MoE cache engine (src/llama-moe-cache.{h,cpp},
+      src/llama-context.{h,cpp}, src/llama-ext.h, src/llama-graph.{h,cpp}, common/arg.cpp,
+      ggml/src/ggml-cuda/internal-ops.cu): physical core bank deduplication (3x effective
+      slots across 3x looped passes), LLAMA_MOE_CACHE_LOOPED_ONLY=1 (100% VRAM dedicated to
+      all 12 core banks blk.6..17), CUDA n_zero=0 negative-slot skip (+110-150 MiB), NVFP4
+      pinned 27 KiB CUDA_Host scale mirror unlocking #33963 zero-sync in-graph device LRU/fill
+      (cpu_share=0.0 -> 1 uninterrupted 36-vL GPU core), #33473 idle prefill compute-scratch
+      borrowing with LLAMA_MOE_CACHE_BORROW_TOKENS=4 (T<=4 lossless ngram-mod safe),
+      GGML_CUDA_CACHE_SAME_STREAM=1 + LLAMA_MOE_CACHE_SINGLE_PASS=1, and env-tunable
+      GGML_CUDA_CACHE_FILL_BLOCKS (default 6 CTAs for PCIe 3.0 x16 SM zero-copy fill). Zero
+      lossy routing/pruning knobs.
     - Lossless Inkling 2 output & speculative decoding (src/models/inkling2.cpp, common/common.h,
       tools/server/server-context.cpp, common/speculative.cpp, src/models/dspark.cpp): skip
       redundant T=1 ggml_cont on contiguous unpadded output view, bounded lookup_n_rs_seq (<= 3,
       ~11 MiB) partial recurrent short_conv rollback for ngram-mod without full replay, and exact
       upstream PR #34340 (f294bd88) DSpark greedy fast-path backport.
-  The picker (interface/server/inkling2.js) auto-packs max static looped-core layers (core7-core9)
-  using unquantized F16 KV and -ub 256 (--no-op-offload when it unlocks +1 static core bank).
+  The picker (interface/server/inkling2.js) defaults to zero-spill 12-core-bank dyn12 using
+  unquantized F16 KV, --op-offload -ub 1024 -b 2048 -tb 16 (~185-205 t/s prefill), and a 400 MiB
+  WDDM safety ceiling (covering 73-95 / 128 hot experts per bank across all 12 core banks).
   Verify speed & exactness on Windows PC with scripts/benchmark_inkling2_lossless.py.
 
 Apply from the project root with:
