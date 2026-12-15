@@ -21,12 +21,15 @@ TwIL GP104 single-token decode
   The picker sets it for TwIL only. Rebuild llama-server after applying the updated patch.
 
 TwIL GP104 prefill engine
-  GGML_CUDA_TWIL_PREFILL=1 selects the dedicated sm_61 DP4A prefill engine V2
+  GGML_CUDA_TWIL_PREFILL=1 selects the dedicated sm_61 DP4A prefill engine V3
   (ggml/src/ggml-cuda/twil-prefill.cuh, mmq.cu, fusion.cu, scale.cu, common.cuh, ggml-cuda.cu):
-    - 128x64 CTA (256 threads = 8 warps, 2 blocks/SM = 16 warps/SM, 8x4 register tile per lane,
-      <=128 regs/thread ceiling with 0B local-memory spills) with K_TILE=64 (15.5 KiB smem),
-      1x LDG.128/thread for X and Y, 0-bank-conflict X stores & LDS.128 reads, compact <3 KiB
-      inner loop (fits Pascal's 8 KiB L1I), and bit-exact IEEE-754 0x4B400000 full-rate int->float.
+    - 128x64 CTA (128 threads = 4 warps, 2 blocks/SM -> 255 regs/thread ceiling, 0B spills),
+      8x8 register tile per lane (4 LDS.128 = 16 LSU cycles balanced 1:1 with 64 IDP4A = 16 ALU cycles).
+    - 2-stage double-buffered K_TILE=64 shared memory (30.0 KiB total -> 60 KiB for 2 blocks/SM <= 96 KiB),
+      zero-padding 0-bank-conflict stores & loads, 1x LDG.128 Q4_K/Q5_K header loads, software-pipelined
+      LDG.128 prefetch for tile t+1 overlapped with 1,024 IDP4As (1 __syncthreads() per K=64 tile).
+    - 2x-unrolled register-double-buffered LDS.128 loop (~2 KiB SASS -> 100% L1I hit on Pascal 8 KiB L1I),
+      chunked 4x4 epilogue with bit-exact IEEE-754 0x4B400000 full-rate int->float.
     - Fused gate + up + GLU epilogue in registers for Q4_K/Q5_K/Q6_K with coalesced float4 stores.
     - Unified 160-byte FP32-scale Q8_1 activations (twil_block_q8_1) with safe per-graph reuse
       across Q/K/V projections (even when V is Q6_K and Q/K are Q4_K).
