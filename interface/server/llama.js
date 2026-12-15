@@ -943,6 +943,30 @@ function updateRuntimeFromLogLine(runtime, line) {
     if (twilKernel[3] === '1') runtime.twilPacked = true;
     if (s.includes('warp_row=1')) runtime.twilWarpRow = true;
     if (s.includes('vector_load=1')) runtime.twilVectorLoad = true;
+    if (s.includes('twil_v2=1')) runtime.twilV2 = true;
+    const pcieMatch = s.match(/pcie_pct=(\d+)/);
+    if (pcieMatch) runtime.twilPciePct = Number(pcieMatch[1]);
+    return;
+  }
+
+  const twilGlu = s.match(/TwIL: v2 fused GLU active \(sm_61, (\w+), mode=(\d+), q8_scratch=([01]), pcie_pct=(\d+)\)/);
+  if (twilGlu) {
+    runtime.twilV2 = true;
+    runtime.twilFusedGlu = true;
+    if (twilGlu[3] === '1') runtime.twilGluQ8Scratch = true;
+    runtime.twilPciePct = Number(twilGlu[4]);
+    return;
+  }
+
+  if (s.includes('TwIL: v2 fused QKV active')) {
+    runtime.twilV2 = true;
+    runtime.twilFusedQkv = true;
+    return;
+  }
+
+  const twilShortlist = s.match(/TwIL: SVD-INT8 Q6_K LM-head shortlist active \(sm_61,.*shortlist=(\d+)\)/);
+  if (twilShortlist) {
+    runtime.twilShortlistK = Number(twilShortlist[1]);
     return;
   }
 

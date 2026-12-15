@@ -62,9 +62,9 @@ the interface and stop llama-server. Run the tuner on the GP104:
 node scripts/benchmark_twil.js tune twil-baseline.json
 ```
 
-It launches one server at a time using the picker profile. Mode 2 is the
-default when there is no saved mode. The tuner runs it first, followed by
-the three new variants and the older controls.
+It launches one server at a time using the picker profile. Mode 9 is the
+default when there is no saved mode. The tuner runs modes 9, 10, 7, 8, 2, and 0
+and prints live GDDR5 clock / pin bandwidth telemetry from `nvidia-smi`.
 
 | Mode | Single-token decode |
 | --- | --- |
@@ -75,18 +75,23 @@ the three new variants and the older controls.
 | 4 | Mode 2 with one warp per row, avoiding inter-warp synchronization |
 | 5 | Mode 4 with vector Q4_K weight reads and register exchange |
 | 6 | Mode 2 with the same vector reads, retaining paired rows |
+| 7 | TwIL v2 streaming engine: `ld.global.cs` weight bypass + `__ldg` activations, coalesced 32-bit `Q6_K`, full `K=12800` 50-block tail, fused `QKV`, fused `gate+up+SwiGLU -> Q8_1`, fused Granite `SCALE+ADD+RMS_NORM+MUL -> Q8_1` (2 rows/warp) |
+| 8 | Mode 7 with 1 row/warp for non-fused projections |
+| 9 | Mode 7 + exact-parity 2-stage SVD-INT8 `Q6_K` LM-head shortlist (`337 MB -> ~26 MB`, default) |
+| 10 | Mode 9 + Zero-Copy PCIe 3.0 x16 parallel row split (`~4%` interleaved over first 80% of blocks) |
 
-The new paths require full K iterations; remaining shapes retain the paired
-kernel. The warp-local path computes the two native partial sums separately
-before combining them. The vector path restores the original word order
-before the integer dot products. Neither repacks the GGUF nor changes scales.
+Modes 7–10 cover both `K=4096` (16 blocks) and `K=12800` (50 blocks) while preserving the
+exact 2-partial (`a + b`) reduction order. Neither repacks the GGUF nor changes quantization.
+On Pascal GP104 under Windows, NVIDIA drivers default `"CUDA - Force P2 State"` to ON,
+which downclocks GDDR5 by ~200 MHz (~13 GB/s). Disabling `"CUDA - Force P2 State"` in
+NVIDIA Profile Inspector unlocks full P0 memory clocks during CUDA decode.
 
-The table reports decode latency and estimated weight GB/s from the GGUF
-tensor layout. This assumes one pass over dense weights per token, excluding
-the input embedding when there is a separate output head. It is not measured
-DRAM traffic and excludes KV and scratch buffers.
+The table reports decode latency, estimated weight GB/s from the GGUF tensor layout,
+and % of live pin bandwidth. This assumes one pass over active weights per token
+(with ~310 MB saved on `output.weight` in modes 9–10), excluding the input embedding.
+It is not measured DRAM traffic and excludes KV and scratch buffers.
 
-Modes 1-6 require the server's kernel marker. The tuner rejects token mismatches and repeats
+Modes 1–10 require the server's kernel marker. The tuner rejects token mismatches and repeats
 qualifying candidates in descending speed order. It saves `twil_mmvq` in
 settings only when a mode clears 50 tok/s on both runs. Otherwise it exits
 with an error and leaves the selection unchanged.

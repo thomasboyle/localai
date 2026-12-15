@@ -14,10 +14,25 @@ Upstream master (45ada8cc3, 2026-12-14) already includes:
   - #32218 (Inkling 2 DSpark Markov-RNN speculative decoding)
 
 TwIL GP104 single-token decode
-  GGML_CUDA_TWIL_MMVQ selects sm_61 decode: 0 = stock, 1 = paired Q4_K/Q5_K/Q6_K,
-  2 = paired with packed Q4_K header loads, 3 = packed Q4_K with stock Q5_K/Q6_K.
-  4 = warp-local reduction, 5 = warp-local + vectorized Q4_K reads,
-  6 = paired rows + vectorized Q4_K reads. Modes 4-6 use mode 2 for partial K iterations.
+  GGML_CUDA_TWIL_MMVQ selects sm_61 decode (ggml/src/ggml-cuda/twil-decode.cuh, mmvq.cu,
+  mmvq.cuh, fusion.cu, scale.cu, scale.cuh, common.cuh):
+    - 0 = stock, 1 = paired Q4_K/Q5_K/Q6_K, 2 = paired + packed Q4_K header,
+      3 = mode 2 Q4_K only, 4 = warp-local reduction, 5 = warp-local + vectorized Q4_K,
+      6 = paired + vectorized Q4_K.
+    - 7 = TwIL v2 streaming engine (2 rows/warp, 4 warps/block, __launch_bounds__(128, 8)):
+      ld.global.cs cache-streaming weight loads + __ldg activations, coalesced 32-bit aligned
+      Q6_K unpacking via __shfl_down_sync + __funnelshift_r (3.3 aligned loads/lane vs 11
+      unaligned narrow loads/lane, 0-ULP bit-exact), full K=12800 (50-block) peeled tail
+      preserving exact 2-partial (a+b) reduction order, fused ffn_gate+ffn_up+SwiGLU -> F32 +
+      direct block_q8_1 convert_scratch (-120 kernels/tok), fused Q+K+V single launch (-80
+      kernels/tok), and fused Granite SCALE+ADD+RMS_NORM+MUL -> Q8_1 (-80 kernels/tok).
+    - 8 = mode 7 with 1 row/warp for non-fused projections.
+    - 9 = mode 7 + exact-parity 2-stage SVD-INT8 Q6_K LM-head shortlist (D=128, K=4096 via
+      GGML_CUDA_TWIL_SHORTLIST; cuts output.weight from 337 MB -> ~26 MB with exact Q6_K
+      candidate dot products and full CUDA-graph safety). Default for TwIL.
+    - 10 = mode 9 + Zero-Copy PCIe 3.0 x16 parallel row split (GGML_CUDA_TWIL_PCIE_PCT,
+      default 4%, interleaved over first 80% of grid blocks for zero tail latency, adding
+      ~10-12 GB/s parallel to GDDR5 inside the same CUDA graph).
   The picker sets it for TwIL only. Rebuild llama-server after applying the updated patch.
 
 TwIL GP104 prefill engine

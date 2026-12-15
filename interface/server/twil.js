@@ -21,16 +21,18 @@ function launchArgs(settings) {
   return args;
 }
 
-function configureEnv(env, mode = 2) {
-  if (![0, 1, 2, 3, 4, 5, 6].includes(mode)) throw new Error(`Invalid TwIL MMVQ mode: ${mode}`);
+function configureEnv(env, mode = 9, opts = {}) {
+  if (![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].includes(mode)) throw new Error(`Invalid TwIL MMVQ mode: ${mode}`);
   for (const key of Object.keys(env)) {
-    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ|TWIL_PREFILL)$)/i.test(key)) {
+    if (/^(LLAMA_ARG_|LLAMA_MOE_|LLAMA_INKLING_|LLAMA_OUTPUT_SHORTLIST_K$|GGML_CUDA_(DISABLE_GRAPHS|ALLOW_PASCAL_FUSION|TWIL_MMVQ|TWIL_PREFILL|TWIL_SHORTLIST|TWIL_PCIE_PCT)$)/i.test(key)) {
       delete env[key];
     }
   }
   env.GGML_CUDA_ALLOW_PASCAL_GRAPHS = '1';
   env.GGML_CUDA_TWIL_MMVQ = String(mode);
   env.GGML_CUDA_TWIL_PREFILL = '1';
+  if (opts.shortlistK != null) env.GGML_CUDA_TWIL_SHORTLIST = String(opts.shortlistK);
+  if (opts.pciePct != null) env.GGML_CUDA_TWIL_PCIE_PCT = String(opts.pciePct);
 }
 
 function offloadError(runtime) {

@@ -236,11 +236,11 @@ describe('llama launch environment & args', () => {
 
   it('isolates TwIL graph replay and refuses unverified, partial or spilling offload', () => {
     const base = { GGML_CUDA_DISABLE_GRAPHS: '1', GGML_CUDA_ALLOW_PASCAL_FUSION: '1',
-      GGML_CUDA_TWIL_PREFILL: '0',
+      GGML_CUDA_TWIL_PREFILL: '0', GGML_CUDA_TWIL_SHORTLIST: '128', GGML_CUDA_TWIL_PCIE_PCT: '9',
       LLAMA_ARG_SPEC_TYPE: 'draft-mtp', LLAMA_OUTPUT_SHORTLIST_K: '512' };
     const env = llama.buildChildEnv(base, 'bin', { isTwil: true, cudaDirs: [] });
     assert.equal(env.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
-    assert.equal(env.GGML_CUDA_TWIL_MMVQ, '2');
+    assert.equal(env.GGML_CUDA_TWIL_MMVQ, '9');
     assert.equal(env.GGML_CUDA_TWIL_PREFILL, '1');
     assert.equal(llama.buildChildEnv(base, 'bin', { cudaDirs: [] }).GGML_CUDA_TWIL_MMVQ, undefined);
     for (const key of Object.keys(base)) {
@@ -271,10 +271,10 @@ describe('llama launch environment & args', () => {
     assert.equal(rt.twilPrefillFusedGlu, true);
     assert.equal(rt.twilPrefillRegs, 96);
     assert.equal(rt.twilPrefillLocalBytes, 0);
-    assert.throws(() => llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 7 }), /Invalid TwIL/);
+    assert.throws(() => llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 11 }), /Invalid TwIL/);
   });
 
-  it('reports warp-local reductions and vector reads only when dispatched', () => {
+  it('reports warp-local reductions, vector reads, and v2 streaming/shortlist markers only when dispatched', () => {
     for (const [mode, warp, vector] of [[4, 1, 0], [5, 1, 1], [6, 0, 1]]) {
       const env = llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: mode, cudaDirs: [] });
       const rt = llama.createRuntimeState();
@@ -282,7 +282,22 @@ describe('llama launch environment & args', () => {
       assert.equal(rt.twilKernelMode, mode);
       assert.equal(Boolean(rt.twilWarpRow), Boolean(warp));
       assert.equal(Boolean(rt.twilVectorLoad), Boolean(vector));
+      assert.equal(Boolean(rt.twilV2), false);
     }
+    const env10 = llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 10, cudaDirs: [] });
+    assert.equal(env10.GGML_CUDA_TWIL_MMVQ, '10');
+    const rt10 = llama.createRuntimeState();
+    llama.updateRuntimeFromLogLine(rt10, 'TwIL: paired MMVQ active (sm_61, q6_K, mode=10, packed=1) warp_row=1 vector_load=1 twil_v2=1 rpw=2 pcie_pct=4');
+    llama.updateRuntimeFromLogLine(rt10, 'TwIL: v2 fused GLU active (sm_61, q4_K, mode=10, q8_scratch=1, pcie_pct=4)');
+    llama.updateRuntimeFromLogLine(rt10, 'TwIL: v2 fused QKV active (sm_61, Q=q4_K, K=q4_K, V=q6_K, rows=4096+1024+1024)');
+    llama.updateRuntimeFromLogLine(rt10, 'TwIL: SVD-INT8 Q6_K LM-head shortlist active (sm_61, V=100352, K=4096, D=128, shortlist=4096)');
+    assert.equal(rt10.twilKernelMode, 10);
+    assert.equal(rt10.twilV2, true);
+    assert.equal(rt10.twilFusedGlu, true);
+    assert.equal(rt10.twilGluQ8Scratch, true);
+    assert.equal(rt10.twilFusedQkv, true);
+    assert.equal(rt10.twilShortlistK, 4096);
+    assert.equal(rt10.twilPciePct, 4);
   });
 
   it('handles CUDA graph/fusion env vars for Pascal vs Volta+ and preserves Windows Path', () => {
