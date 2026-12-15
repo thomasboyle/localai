@@ -264,11 +264,13 @@ describe('llama launch environment & args', () => {
     const rt = llama.createRuntimeState();
     llama.updateRuntimeFromLogLine(rt, 'TwIL: paired MMVQ active (sm_61, q4_K, mode=2, packed=1)');
     llama.updateRuntimeFromLogLine(rt, 'TwIL: paired MMVQ active (sm_61, q6_K, mode=2, packed=0)');
-    llama.updateRuntimeFromLogLine(rt, 'TwIL: DP4A prefill active (sm_61, q4_K, fused_glu=1)');
+    llama.updateRuntimeFromLogLine(rt, 'TwIL: DP4A prefill active (sm_61, q4_K, fused_glu=1, regs=96, local=0B, smem=15872B)');
     assert.equal(rt.twilKernelMode, 2);
     assert.equal(rt.twilPacked, true);
     assert.equal(rt.twilPrefillActive, true);
     assert.equal(rt.twilPrefillFusedGlu, true);
+    assert.equal(rt.twilPrefillRegs, 96);
+    assert.equal(rt.twilPrefillLocalBytes, 0);
     assert.throws(() => llama.buildChildEnv({}, 'bin', { isTwil: true, twilMmvq: 7 }), /Invalid TwIL/);
   });
 

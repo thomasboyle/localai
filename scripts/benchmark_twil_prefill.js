@@ -79,6 +79,18 @@ async function main() {
   const medianPrefill = results.map(r => r.prefill_tps).sort((a, b) => a - b)[1];
   console.log(`Median uncached prefill: ${medianPrefill.toFixed(1)} tok/s`);
 
+  const logPath = require('node:path').join(__dirname, '..', 'interface', 'data', 'server.log');
+  if (fs.existsSync(logPath)) {
+    const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/)
+      .filter(l => /TwIL: DP4A prefill/.test(l))
+      .slice(-8);
+    if (lines.length) {
+      console.log('Server prefill kernel markers:\n  ' + lines.join('\n  '));
+    } else {
+      console.log('Warning: no "TwIL: DP4A prefill active" marker found in interface/data/server.log');
+    }
+  }
+
   const samples = results.map(({ name, prompt_n, tokens }) => ({ name, prompt_n, tokens }));
   if (mode === 'baseline') {
     fs.writeFileSync(file, JSON.stringify(samples, null, 2), { flag: 'wx' });

@@ -946,10 +946,12 @@ function updateRuntimeFromLogLine(runtime, line) {
     return;
   }
 
-  const twilPrefill = s.match(/TwIL: DP4A prefill active \(sm_61, (\w+), fused_glu=([01])\)/);
+  const twilPrefill = s.match(/TwIL: DP4A prefill active \(sm_61, (\w+), fused_glu=([01])(?:, regs=(\d+), local=(\d+)B, smem=(\d+)B)?\)/);
   if (twilPrefill) {
     runtime.twilPrefillActive = true;
     if (twilPrefill[2] === '1') runtime.twilPrefillFusedGlu = true;
+    if (twilPrefill[3]) runtime.twilPrefillRegs = Number(twilPrefill[3]);
+    if (twilPrefill[4]) runtime.twilPrefillLocalBytes = Number(twilPrefill[4]);
     return;
   }
 

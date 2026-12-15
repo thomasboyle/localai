@@ -21,11 +21,12 @@ TwIL GP104 single-token decode
   The picker sets it for TwIL only. Rebuild llama-server after applying the updated patch.
 
 TwIL GP104 prefill engine
-  GGML_CUDA_TWIL_PREFILL=1 selects the dedicated sm_61 DP4A prefill engine
+  GGML_CUDA_TWIL_PREFILL=1 selects the dedicated sm_61 DP4A prefill engine V2
   (ggml/src/ggml-cuda/twil-prefill.cuh, mmq.cu, fusion.cu, scale.cu, common.cuh, ggml-cuda.cu):
-    - 128x64 CTA (128 threads, 2 blocks/SM, 8x8 register tile per lane) with bank-conflict-free
-      K-major shared tiles, register-double-buffered LDS.128 loads, one-time nibble unpacking &
-      FP32 d*sc / -dmin*m pre-scaling, and bit-exact IEEE-754 0x4B400000 full-rate int->float.
+    - 128x64 CTA (256 threads = 8 warps, 2 blocks/SM = 16 warps/SM, 8x4 register tile per lane,
+      <=128 regs/thread ceiling with 0B local-memory spills) with K_TILE=64 (15.5 KiB smem),
+      1x LDG.128/thread for X and Y, 0-bank-conflict X stores & LDS.128 reads, compact <3 KiB
+      inner loop (fits Pascal's 8 KiB L1I), and bit-exact IEEE-754 0x4B400000 full-rate int->float.
     - Fused gate + up + GLU epilogue in registers for Q4_K/Q5_K/Q6_K with coalesced float4 stores.
     - Unified 160-byte FP32-scale Q8_1 activations (twil_block_q8_1) with safe per-graph reuse
       across Q/K/V projections (even when V is Q6_K and Q/K are Q4_K).
