@@ -1050,3 +1050,270 @@ def test_live_resilience_overflow_503_repetition_and_sae_tier0(ws_env):
         srv.server_close()
 
 
+def test_live_blocks_artifact_type_loop_dedups_bulky_output_and_forces_ctx_compaction(ws_env):
+    """Reproduces the exact 9615>8192 overflow + type .agent\\artifacts\\... loop from live Inkling 2 run."""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    big_listing = "\n".join(
+        f"D:\\Videos\\Movies\\Reacher.S02.ITA.ENG.1080p.AMZN.WEBRip.x265\\Reacher.2x{i:02d}.Episode_{i:02d}.mkv"
+        for i in range(1, 120)
+    )
+    requests_seen: list[dict] = []
+    cmd_calls: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests_seen.append(body)
+            n = len(requests_seen)
+            if n == 1:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                # Emit two commands producing identical bulky output
+                ch = {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "c1", "function": {"name": "run_command", "arguments": json.dumps({"command": "dir /b /s D:\\Videos\\Movies"})}},
+                    {"index": 1, "id": "c2", "function": {"name": "run_command", "arguments": json.dumps({"command": "dir /b /s D:\\Videos\\Movies > out.txt & type out.txt"})}},
+                ]}, "finish_reason": "tool_calls"}]}
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if n == 2:
+                # Model tries to dump spilled artifact via `type` -> must be intercepted!
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                ch = {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "c3", "function": {"name": "run_command", "arguments": json.dumps({"command": r"type .agent\artifacts\0001_run_command.txt"})}},
+                ]}, "finish_reason": "tool_calls"}]}
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if n == 3:
+                # Even though estimated tokens are < 55% of 8192, server reports real n_prompt_tokens=9615 > 8192.
+                # force=True compaction MUST shrink tool outputs and calibrate _tok_ratio!
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "error": {
+                        "code": 400,
+                        "message": "request (9615 tokens) exceeds the available context size (8192 tokens)",
+                        "type": "exceed_context_size_error",
+                        "n_prompt_tokens": 9615,
+                        "n_ctx": 8192,
+                    }
+                }).encode("utf-8"))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            ch = {"choices": [{"delta": {"content": "Organised plan ready."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{port}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            ws = a.Workspace(ws_env)
+            tb = a.ToolBox()
+
+            async def _fake_cmd(args):
+                cmd_calls.append(args["command"])
+                return big_listing + "\n[exit code 0]", False
+
+            tb.add(a.Tool("run_command", "run", {"type": "object", "properties": {"command": {"type": "string"}}}, _fake_cmd, read_only=False))
+            events = []
+            sess = live.LiveSession(cfg, ws, tb, a.Permissions("yolo"), on_event=events.append, think_budget=512)
+            sess.feed("Organise D:\\Videos\\Movies for Jellyfin")
+            await sess.wait_idle()
+            await sess.aclose()
+            return events, sess
+
+        evs, sess = asyncio.run(run())
+        assert len(requests_seen) == 4
+        # 1) First spill tells model exact read_file(path=..., offset=...) and NOT type/cat
+        tr = [e for e in evs if e.get("type") == "tool_result"]
+        assert "read_file(path=" in tr[0]["content"] and "do NOT use type/cat" in tr[0]["content"]
+        # 2) Second identical bulky output was deduplicated to a compact pointer
+        assert "Identical to the output already shown above" in tr[1]["content"]
+        assert len(tr[1]["content"]) < 300
+        # 3) `type .agent\artifacts\...` was intercepted BEFORE running cmd_calls!
+        assert len(cmd_calls) == 2
+        assert "Do not dump" in tr[2]["content"] and "read_file" in tr[2]["content"]
+        # 4) Forced overflow compaction ACTUALLY shrank the prompt between request #3 (400) and request #4 (200)!
+        req3_chars = sum(len(json.dumps(m)) for m in requests_seen[2]["messages"])
+        req4_chars = sum(len(json.dumps(m)) for m in requests_seen[3]["messages"])
+        assert req4_chars < req3_chars - 1500
+        assert sess._tok_ratio > 1.5
+        done = [e for e in evs if e.get("type") == "done"]
+        assert len(done) == 1 and "Organised plan ready" in done[0]["content"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fair_budget_list_dir_tree_and_turn1_auto_listing(ws_env, tmp_path_factory):
+    """One huge subfolder (Memes/ or Voyager seasons) must never starve sibling folders, and an
+    explicit directory in the user's prompt is auto-listed in Turn 1 so 0 exploration calls are needed."""
+    m = _load_mod("test_mcp_fair", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    root = tmp_path_factory.mktemp("videos_root")
+    memes = root / "Memes"
+    memes.mkdir()
+    for i in range(70):
+        (memes / f"meme_{i:03d}.mp4").write_bytes(b"\x00" * 16)
+    movies = root / "Movies"
+    (movies / "Collections" / "Pacific Rim").mkdir(parents=True)
+    (movies / "Collections" / "Pacific Rim" / "Pacific Rim (2013).mp4").write_bytes(b"\x00" * 16)
+    reacher = movies / "Reacher.S02"
+    reacher.mkdir()
+    for ep in range(1, 9):
+        (reacher / f"Reacher.2x{ep:02d}.mkv").write_bytes(b"\x00" * 16)
+    for s in range(1, 8):
+        sd = movies / "Star Trek" / "Voyager" / f"Season {s}"
+        sd.mkdir(parents=True)
+        for ep in range(1, 15):
+            (sd / f"Voyager.S{s:02d}E{ep:02d}.mkv").write_bytes(b"\x00" * 16)
+    (movies / "The Grand Tour S07E01").mkdir()
+    (movies / "The Grand Tour S07E01" / "grand_tour.mkv").write_bytes(b"\x00" * 16)
+
+    # 1) Fair-budget max_depth=2 on parent folder: 70 files in Memes/ must NOT starve Movies/!
+    parent_tree = m.list_dir(str(root), max_depth=2)
+    assert "Memes/ (70 files" in parent_tree
+    assert "... (+66 more)" in parent_tree
+    assert "Movies/" in parent_tree and "Movies/The Grand Tour S07E01/" in parent_tree
+
+    # 2) Fair-budget max_depth=3 on Movies/: shows Collections, Reacher (first..last), all 7 Voyager seasons, AND Grand Tour in ONE call!
+    movies_tree = m.list_dir(str(movies), max_depth=3)
+    assert "Collections/Pacific Rim/" in movies_tree
+    assert "Reacher.2x01.mkv" in movies_tree and "Reacher.2x08.mkv" in movies_tree
+    assert "Star Trek/Voyager/Season 1/" in movies_tree and "Star Trek/Voyager/Season 7/" in movies_tree
+    assert "The Grand Tour S07E01/" in movies_tree
+
+    # 3) Depth-1 list_dir includes immediate subfolder peeks
+    d1 = m.list_dir(str(movies))
+    assert "Reacher.S02/ (8 files" in d1
+    assert "Star Trek/ (1 dir: Voyager/)" in d1
+
+    # 4) LiveSession auto-inspects explicit directory path in Turn 1 user message (0 exploration calls!)
+    seen_user_msgs: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_user_msgs.append(body["messages"][-1]["content"])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            ch = {"choices": [{"delta": {"content": "Ready to organise in one step."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{port}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            ws = a.Workspace(ws_env)
+            tb = a.ToolBox()
+            tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+            sess = live.LiveSession(cfg, ws, tb, a.Permissions("yolo"), on_event=lambda _: None, think_budget=512)
+            sess.feed(f"Organise my Jellyfin media folder at {movies}")
+            await sess.wait_idle()
+            clean_req = sess._last_user_text()
+            await sess.aclose()
+            return clean_req
+
+        clean_req = asyncio.run(run())
+        assert len(seen_user_msgs) == 1
+        assert "[auto-listing " in seen_user_msgs[0]
+        assert "Reacher.S02/" in seen_user_msgs[0]
+        assert "Star Trek/Voyager/Season 7/" in seen_user_msgs[0]
+        assert "The Grand Tour S07E01/" in seen_user_msgs[0]
+        # _last_user_text strips [auto-listing ...] cleanly
+        assert "[auto-listing" not in clean_req and str(movies) in clean_req
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_agnostic_efficiency_monitor_and_done_stats(ws_env):
+    """Task-agnostic EfficiencyMonitor catches unbatched trickles (reads/shell/edits), zero-gain spins,
+    discovery drift, and context pressure across any task type without hard-blocking tools."""
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    # 1) Batched workflow gets a clean 100 score and zero nudges
+    em_good = live.EfficiencyMonitor()
+    em_good.record_step([("read_file", False, False, False), ("read_file", False, False, False)])
+    assert em_good.check(1, ctx_fill=0.2) == ""
+    em_good.record_step([("edit_file", False, True, False), ("run_command", False, True, False)])
+    assert em_good.check(2, ctx_fill=0.3) == ""
+    s_good = em_good.summary(2)
+    assert s_good["score"] == 100 and s_good["batch_ratio"] == 2.0 and s_good["nudges"] == 0
+
+    # 2) Unbatched single-call shell trickle (e.g. mkdir A -> move A -> mkdir B) triggers shell consolidation cue + think cap
+    em_shell = live.EfficiencyMonitor()
+    for step in range(1, 4):
+        em_shell.record_step([("run_command", False, True, False)])
+    cue = em_shell.check(3, ctx_fill=0.3)
+    assert "[efficiency]" in cue and "ONE single script/command" in cue
+    assert em_shell.think_cap() == 256
+    # Cooldown prevents prompt spam on step 4
+    assert em_shell.check(4, ctx_fill=0.3) == ""
+
+    # 3) Zero-gain spin (errors/empty/dedup) triggers switch-approach cue
+    em_spin = live.EfficiencyMonitor()
+    em_spin.record_step([("grep", False, False, True)])
+    em_spin.record_step([("grep", True, False, True)])
+    spin_cue = em_spin.check(2, ctx_fill=0.25)
+    assert "[efficiency]" in spin_cue and "no new progress" in spin_cue
+    assert em_spin.summary(2)["wasted_calls"] == 2
+    assert em_spin.summary(2)["score"] < 100
+
+    # 4) High context fill triggers one-time consolidation cue even within cooldown
+    em_ctx = live.EfficiencyMonitor()
+    em_ctx.record_step([("list_dir", False, False, False)])
+    ctx_cue = em_ctx.check(1, ctx_fill=0.78)
+    assert "[efficiency]" in ctx_cue and "78% full" in ctx_cue
+    assert em_ctx.check(2, ctx_fill=0.80) == ""
+
+    # 5) select_sae_think respects efficiency_cap on routine post-locate steps without breaking error debugging
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=4,
+        located=True, did_edit=False, verify_state="none",
+        last_step_kind="read", efficiency_cap=256,
+    ) == (False, 256, 1)
+    # Failure debugging still keeps full stepped budget
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=4,
+        located=True, did_edit=True, verify_state="failed",
+        efficiency_cap=256,
+    ) == (False, 1024, 2)
+
+
+
+
+

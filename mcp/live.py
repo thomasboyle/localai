@@ -135,17 +135,17 @@ LIVE_PROMPT = f"""Fast, hands-on local agent beside the user in real time. Briti
 
 Tools:
 - Workspace: glob/grep/read_file/edit_file/write_file/run_command (prefer file tools).
-- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (pass max_depth=2 or 3 to inspect subfolders in one call) and run_command. Never call read_file on binary/media files (.mkv, .mp4, images, archives).
+- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (use exact user path, never its parent; pass max_depth=2 or 3 for a full tree in 1 call) and run_command. Never call read_file on binary/media files (.mkv, .mp4, images, archives).
 - Live host (OS/CPU/RAM/net/procs): system_info; report measured facts + unknowns, never "best possible".
 - Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
 - <4 words with no action verb: ask one clarifying question; no workspace tools.
 
-Speed (each step = one full model round-trip):
-- Think briefly. Batch independent calls in one reply (list_dir, read_file, grep, edit_file).
-- Locate once: layout is below and <findings> tracks calls. Avoid repeating identical searches.
-- Edit tightly: use edit_file with start_line/end_line (after read_file) or short old_string (never full file); write_file supports <<COPY:path:L1-L2>>. Update companion files/manifests; skip redundant grep verification.
-- Fast finish: batch edits + build/test (cd <project> && ...) as the LAST call with a short summary; if it passes, that ends the turn.
-- Failures: fix the top error's root cause and re-run. Confirm before irreversible/destructive bulk moves if the target layout is ambiguous; otherwise execute directly.
+Speed (minimise tool calls — each step is a full model round-trip):
+- Think briefly. If [auto-listing] is already in the user message, act directly — do NOT re-list or run overlapping dir commands.
+- Bulk file moves/renames/organisation: do EVERYTHING in ONE run_command (a single short python -c or PowerShell script that creates folders, moves files safely, and prints the final layout) instead of one call per folder.
+- Batch independent calls in one reply (list_dir, read_file, grep, edit_file). Never repeat identical searches.
+- Edit tightly: edit_file with start_line/end_line (after read_file) or short old_string; write_file supports <<COPY:path:L1-L2>>. Batch edits + build/test as the LAST call with a short summary; passing ends the turn.
+- Failures: fix the top error's root cause and re-run. Confirm only if a destructive/bulk layout is genuinely ambiguous; otherwise execute directly.
 
 Runtime:
 - {_SHELL_HINT}
@@ -194,7 +194,11 @@ _STOPWORDS = frozenset(
 
 # Tool-call text fallback (Granite / TwIL write <tool_call>{...}</tool_call> if the server
 # does not parse it into structured tool_calls).
-_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+_ARTIFACT_DUMP_RE = re.compile(
+    r'(?i)^\s*(?:type|cat|Get-Content|gc|more)\s+["\']?([^\s"\'|&><;]*\.agent[\\/]+artifacts[\\/]+[^\s"\'|&><;]+)["\']?\s*$'
+)
+_CTX_ERR_TOKENS_RE = re.compile(r'"n_prompt_tokens"\s*:\s*(\d+)')
+_CTX_ERR_LIMIT_RE = re.compile(r'"n_ctx"\s*:\s*(\d+)')
 
 _NARRATED_RE = re.compile(
     r"(?i)(\blet me\b(?! know)|\bi'?ll\b|\bi will\b|\bi'?m going to\b|\bnow,? (?:let me|i)\b|"
@@ -313,6 +317,7 @@ def select_sae_think(
     enabled: bool = SAE_THINK_ENABLED,
     last_finish: str = "",
     last_step_kind: str = "",
+    efficiency_cap: int | None = None,
 ) -> tuple[bool, int | None, int]:
     """Step-Aware 3-Tier Thinking controller (SAE-Think): returns (effective_no_think, budget, tier).
 
@@ -341,8 +346,123 @@ def select_sae_think(
         return False, min(stepped, 256), 1
     # Routine read/inspection step after locating (not editing yet, no failures): stay crisp.
     if not did_edit and last_step_kind in ("read", "web") and steps_done >= 2:
-        return False, min(stepped, 512), 1
+        cap = min(stepped, 512)
+        if efficiency_cap is not None and efficiency_cap > 0:
+            cap = min(cap, efficiency_cap)
+        return False, cap, 1
+    if efficiency_cap is not None and efficiency_cap > 0:
+        return False, min(stepped, efficiency_cap), 1
     return False, stepped, 2
+
+
+class EfficiencyMonitor:
+    """Task-agnostic runtime efficiency controller for any agent burst (coding, filesystem, shell,
+    web research, diagnostics). Never hard-blocks tools; detects universal waste patterns (unbatched
+    single-call trickles, discovery drift, zero-gain spin loops, context pressure), emits rate-limited
+    append-only 1-line cues, gently caps redundant think tokens, and reports burst efficiency stats."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.tool_steps = 0
+        self.tool_calls = 0
+        self.parallel_batches = 0
+        self.wasted_calls = 0
+        self.readonly_streak = 0
+        self.zero_gain_streak = 0
+        self._single_streak = 0
+        self._last_single_cat = ""
+        self._trickle_events = 0
+        self._last_nudge_step = -10
+        self._nudges_sent = 0
+        self._ctx_nudged = False
+
+    def record_step(self, step_records: list[tuple[str, bool, bool, bool]]) -> None:
+        """Record one completed tool step: list of (tool_name, is_err, is_effectful, is_low_gain)."""
+        if not step_records:
+            return
+        self.tool_steps += 1
+        self.tool_calls += len(step_records)
+        if len(step_records) >= 2:
+            self.parallel_batches += 1
+            self._single_streak = 0
+            self._last_single_cat = ""
+        else:
+            tname, _, is_eff, _ = step_records[0]
+            if tname == "run_command" and is_eff:
+                cat = "shell"
+            elif tname in ("edit_file", "write_file"):
+                cat = "edit"
+            else:
+                cat = "read"
+            if cat == self._last_single_cat:
+                self._single_streak += 1
+            else:
+                self._last_single_cat = cat
+                self._single_streak = 1
+            if self._single_streak == 3:
+                self._trickle_events += 1
+
+        self.wasted_calls += sum(1 for _, err, _, lg in step_records if err or lg)
+        any_effect = any(eff and not err for _, err, eff, _ in step_records)
+        any_gain = any(not err and not lg for _, err, _, lg in step_records)
+        self.readonly_streak = 0 if any_effect else self.readonly_streak + 1
+        self.zero_gain_streak = 0 if any_gain else self.zero_gain_streak + 1
+
+    def think_cap(self) -> int | None:
+        """Suggest a tighter thinking budget during routine trickles, drift, or zero-gain spins."""
+        if self.zero_gain_streak >= 2 or self.readonly_streak >= 3 or self._single_streak >= 3:
+            return 256
+        return None
+
+    def check(self, step_num: int, ctx_fill: float = 0.0) -> str:
+        """Return at most one short, rate-limited, task-agnostic [efficiency] cue (or '')."""
+        if ctx_fill >= 0.72 and not self._ctx_nudged:
+            self._ctx_nudged = True
+            self._last_nudge_step = step_num
+            self._nudges_sent += 1
+            return (f"[efficiency] Context is ~{min(99, int(ctx_fill * 100))}% full. "
+                    "Consolidate remaining work into one batched step or finish now.")
+        if step_num - self._last_nudge_step < 3:
+            return ""
+        msg = ""
+        if self.zero_gain_streak >= 2:
+            msg = ("[efficiency] Last 2 steps made no new progress. "
+                   "Switch approach, combine what you need, or answer plainly with what is known.")
+        elif self._single_streak >= 3:
+            if self._last_single_cat == "shell":
+                msg = ("[efficiency] 3 single shell calls in a row. "
+                       "Combine remaining operations into ONE single script/command.")
+            elif self._last_single_cat == "edit":
+                msg = ("[efficiency] 3 single edits in a row. "
+                       "Batch all remaining file edits and verification in ONE reply.")
+            else:
+                msg = ("[efficiency] 3 single lookups in a row. "
+                       "Batch remaining reads/listings in ONE reply, or act/answer now.")
+        elif self.readonly_streak >= 4:
+            msg = (f"[efficiency] {self.readonly_streak} read-only steps completed. "
+                   "Act now in one batched step, or answer the user with what you found.")
+        if msg:
+            self._last_nudge_step = step_num
+            self._nudges_sent += 1
+        return msg
+
+    def summary(self, total_steps: int) -> dict[str, Any]:
+        batch_ratio = round(self.tool_calls / self.tool_steps, 2) if self.tool_steps else 1.0
+        score = 100
+        score -= min(45, self.wasted_calls * 15)
+        score -= min(25, self._trickle_events * 10)
+        score -= min(20, max(0, total_steps - 6) * 4)
+        return {
+            "tool_calls": self.tool_calls,
+            "tool_steps": self.tool_steps,
+            "parallel_batches": self.parallel_batches,
+            "batch_ratio": batch_ratio,
+            "wasted_calls": self.wasted_calls,
+            "nudges": self._nudges_sent,
+            "score": max(0, min(100, score)),
+        }
 
 
 def think_head(text: str, n: int = 15) -> list[str]:
@@ -557,6 +677,173 @@ def matching_workspace_folders(root: Path | None, text: str) -> list[str]:
         if any(k in nm or nm in k for k in keys):
             hits.append(p.name)
     return hits[:8]
+
+
+_PROMPT_QUOTED_PATH_RE = re.compile(r'["\']((?:[A-Za-z]:[\\/]|~/|/)[^"\'\r\n<>|*?;]+)["\']')
+_PROMPT_BARE_PATH_RE = re.compile(r'(?:^|[\s(])((?:[A-Za-z]:[\\/]|~/|/)[^\r\n"\'<>|*?;,]+)')
+
+
+def _human_size_short(n: int) -> str:
+    v = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if v < 1024 or unit == "TB":
+            return f"{v:.1f} {unit}" if unit != "B" else f"{int(v)} B"
+        v /= 1024.0
+    return f"{v:.1f} TB"
+
+
+def _extract_prompt_dirs(text: str, max_dirs: int = 2) -> list[Path]:
+    """Find up to `max_dirs` explicit existing host directories named in the user prompt
+    (e.g. D:\\Videos\\Movies, ~/Downloads, /tmp/media), skipping bare drive/filesystem roots."""
+    if not text:
+        return []
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _try_dir(raw: str) -> Path | None:
+        cand = raw.strip().rstrip(".,;:!?)]}")
+        if not cand or cand in ("/", "\\", "~", "~/") or re.match(r"^[A-Za-z]:[\\/]?$", cand):
+            return None
+        parts = cand.split(" ")
+        for k in range(len(parts), 0, -1):
+            sub = " ".join(parts[:k]).rstrip(".,;:!?)]}")
+            if not sub or re.match(r"^[A-Za-z]:[\\/]?$", sub) or sub in ("/", "~", "~/"):
+                continue
+            try:
+                p = Path(os.path.expanduser(sub)).resolve()
+                if p.is_dir() and p != p.parent:
+                    return p
+            except OSError:
+                continue
+        return None
+
+    for rx in (_PROMPT_QUOTED_PATH_RE, _PROMPT_BARE_PATH_RE):
+        for m in rx.finditer(text):
+            p = _try_dir(m.group(1))
+            if p is None:
+                continue
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(p)
+                if len(found) >= max_dirs:
+                    return found
+    return found
+
+
+def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> str:
+    """Fast (~3-8 ms) fair-budget tree snapshot of an explicitly named directory so Turn 1 can act
+    immediately with zero exploratory round-trips."""
+    visited = 0
+    total_files = 0
+    total_dirs = 0
+    total_bytes = 0
+    skip_ws = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+
+    def scan(cur: str, prefix: str, depth: int) -> dict:
+        nonlocal visited, total_files, total_dirs, total_bytes
+        subdirs: list[tuple[str, str]] = []
+        files: list[tuple[str, int]] = []
+        dir_bytes = 0
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    visited += 1
+                    name = entry.name
+                    try:
+                        is_d = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_d and name in skip_ws:
+                        continue
+                    if is_d:
+                        total_dirs += 1
+                        subdirs.append((name, entry.path))
+                    else:
+                        total_files += 1
+                        try:
+                            sz = entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            sz = 0
+                        total_bytes += sz
+                        dir_bytes += sz
+                        files.append((name, sz))
+                    if visited > 3000:
+                        break
+        except OSError:
+            pass
+        subdirs.sort(key=lambda x: x[0].lower())
+        files.sort(key=lambda x: x[0].lower())
+        children: list[dict] = []
+        if depth < max_depth and visited <= 3000:
+            for dname, dpath in subdirs:
+                children.append(scan(dpath, prefix + dname + "/", depth + 1))
+        return {
+            "prefix": prefix,
+            "depth": depth,
+            "subdirs": subdirs,
+            "files": files,
+            "dir_bytes": dir_bytes,
+            "children": children,
+        }
+
+    root_node = scan(str(base), "", 1)
+    per_dir = 6 if total_dirs <= 5 else 3
+    lines = [f"{base}/ ({total_files} files, {total_dirs} dirs, {_human_size_short(total_bytes)}, depth<={max_depth})"]
+    used = len(lines[0])
+    truncated = False
+
+    def emit(ln: str) -> bool:
+        nonlocal used, truncated
+        if used + len(ln) + 1 > max_chars:
+            truncated = True
+            return False
+        lines.append(ln)
+        used += len(ln) + 1
+        return True
+
+    def render(node: dict) -> None:
+        indent = "  " * (node["depth"] - 1)
+        flist = node["files"]
+        cap = 12 if node["depth"] == 1 else per_dir
+        if len(flist) <= cap:
+            for fn, fsz in flist:
+                if not emit(f"{indent}{_human_size_short(fsz)}  {fn}"):
+                    return
+        else:
+            head_n = max(1, cap - 1)
+            for fn, fsz in flist[:head_n]:
+                if not emit(f"{indent}{_human_size_short(fsz)}  {fn}"):
+                    return
+            if not emit(f"{indent}... (+{len(flist) - head_n - 1} more)"):
+                return
+            ln_n, ln_sz = flist[-1]
+            if not emit(f"{indent}{_human_size_short(ln_sz)}  {ln_n}"):
+                return
+        cmap = {c["prefix"]: c for c in node["children"]}
+        for dname, _ in node["subdirs"]:
+            rel_d = node["prefix"] + dname + "/"
+            cn = cmap.get(rel_d)
+            if cn is not None:
+                parts = []
+                if cn["subdirs"]:
+                    parts.append(f"{len(cn['subdirs'])} dirs")
+                if cn["files"]:
+                    parts.append(f"{len(cn['files'])} files")
+                    if cn["dir_bytes"]:
+                        parts.append(_human_size_short(cn["dir_bytes"]))
+                suf = f" ({', '.join(parts)})" if parts else " (empty)"
+                if not emit(f"{indent}{rel_d}{suf}"):
+                    return
+                render(cn)
+            else:
+                if not emit(f"{indent}{rel_d}"):
+                    return
+
+    render(root_node)
+    if truncated:
+        lines.append("... [preview capped; call list_dir on a specific subfolder only if needed]")
+    return "\n".join(lines)
 
 
 def _resolve_under(root: Path | None, raw: str) -> Path | None:
@@ -1675,6 +1962,7 @@ class LiveSession:
 
     def _new_burst_state(self) -> None:
         self._idle_read_steps = 0
+        self.efficiency = EfficiencyMonitor()
         if getattr(self, "detector", None) is not None:
             self.detector = ERRFEED.RepeatDetector()
         self._orig_text = {}
@@ -2277,6 +2565,22 @@ class LiveSession:
                 self._low_signal = is_low_signal(it.get("text") or "")
         text_out = "\n".join(lines)
         user_bits = [it["text"] for it in items if it["kind"] != "observed"]
+        # Auto-inspect explicit existing directories named in the user prompt (~3-8 ms) so Turn 1
+        # already has the full fair-budget tree and needs zero exploratory list_dir/dir round-trips.
+        if (user_bits and not self._low_signal and "list_dir" in self.toolbox.tools
+                and not _CONTINUE_RE.match(user_bits[-1] or "")):
+            prompt_dirs = _extract_prompt_dirs(" ".join(user_bits))
+            if prompt_dirs:
+                per_cap = max(800, 1800 // len(prompt_dirs))
+                previews: list[str] = []
+                for pdir in prompt_dirs:
+                    try:
+                        depth = 1 if pdir == Path.home().resolve() else 3
+                        previews.append(f"[auto-listing {pdir}]\n{_preview_dir_tree(pdir, max_depth=depth, max_chars=per_cap)}\n[/auto-listing]")
+                    except OSError:
+                        pass
+                if previews:
+                    text_out += "\n\n" + "\n\n".join(previews)
         if user_bits and not self._burst_user_seen:
             # Datetime goes ONCE into the first user message of the burst (second precision);
             # later freshness comes from stamps inside new tool results, never by rewriting.
@@ -2384,7 +2688,7 @@ class LiveSession:
             return view
         return self._view_compacted()
 
-    def _compact_events_once(self, keep: int = 5, min_clear: int = 300) -> None:
+    def _compact_events_once(self, keep: int = 5, min_clear: int = 300, *, force: bool = False) -> None:
         """Replace older bulky tool results IN THE LOG with their one-line digest. Costs one cache miss
         now; later steps are append-only on the new base (the old fallback re-cleared every step)."""
         # 1) old reasoning first: biggest block, and the model does not need to re-read anything after.
@@ -2416,9 +2720,10 @@ class LiveSession:
             if changed:
                 self.events[i] = {**m, "tool_calls": new_calls}
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
-        _, post_est = self._build_clean_view()
-        if post_est * getattr(self, "_tok_ratio", 1.0) <= int(ctx * 0.55):
-            return
+        if not force:
+            _, post_est = self._build_clean_view()
+            if post_est * getattr(self, "_tok_ratio", 1.0) <= int(ctx * 0.55):
+                return
         tool_idx = [i for i, m in enumerate(self.events) if m.get("role") == "tool"]
         for i in tool_idx[:-keep] if keep else tool_idx:
             m = self.events[i]
@@ -2428,6 +2733,19 @@ class LiveSession:
             meta = m.get("_meta") or {}
             digest = meta.get("digest") or f"{meta.get('name', 'tool')} result ({len(c)} chars)"
             self.events[i] = {**m, "content": f"[cleared] {digest}. Re-read a file if you need its text again."}
+        if force and keep > 0:
+            # If even the kept tail is still over budget, trim oversized kept tool results to fit n_ctx.
+            ratio = max(float(getattr(self, "_tok_ratio", 1.0)), 1.0)
+            _, cur_est = self._build_clean_view()
+            if cur_est * ratio > int(ctx * 0.78):
+                max_tool_chars = max(600, int((ctx * 0.30) * 3.2 / ratio))
+                for i in tool_idx[-keep:]:
+                    m = self.events[i]
+                    c = str(m.get("content") or "")
+                    if len(c) > max_tool_chars:
+                        cut = c.rfind("\n", 0, max_tool_chars)
+                        head = c[:cut] if cut > 200 else c[:max_tool_chars]
+                        self.events[i] = {**m, "content": head + "\n[trimmed to fit context window]"}
         # pc3u: the file being edited most recently is almost always re-read right after a compaction
         # (iter_pc3s/t: 15-20 s per re-read step). Put its CURRENT text into its newest cleared read result
         # instead, so the re-read step is not needed. Generic: any file, any language; small files only.
@@ -2546,6 +2864,7 @@ class LiveSession:
             t = (m.get("content") or "").strip()
             if t.startswith(("<session_context>", "[harness]", "[System:")):
                 continue
+            t = t.split("\n\n[auto-listing ", 1)[0].strip()
             t = t.split("\n\n[now: ", 1)[0].strip()   # drop the datetime stamp and any preload attachment
             if "<request>" in t:
                 t = t.split("<request>", 1)[1].split("</request>", 1)[0].strip()
@@ -2679,6 +2998,16 @@ class LiveSession:
             self._call_digests[call_id] = self.ledger.record(name, args, hold, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": hold, "status": "error", "ms": 0})
             return hold, True
+        # Prevent recursive artifact re-spilling when a model runs `type/cat .agent/artifacts/...` via run_command.
+        if name == "run_command":
+            m_art = _ARTIFACT_DUMP_RE.match(str(args.get("command") or ""))
+            if m_art:
+                art_path = m_art.group(1).replace("\\", "/")
+                msg = (f"[harness] Do not dump {art_path} with type/cat (run_command truncates from line 1 again). "
+                       f"Call read_file(path={art_path!r}, offset=35, limit=150) to page through the remaining lines.")
+                self._call_digests[call_id] = self.ledger.record(name, args, msg, True, ran=False)
+                self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
+                return msg, True
         self._recent_calls.append(sig)
         nudge = getattr(self.ledger, "search_nudge", "") or ""
         self.ledger.search_nudge = ""
@@ -2740,17 +3069,62 @@ class LiveSession:
             min(4500, max(self.cfg.inline_limit, int(getattr(self.cfg, "ctx", 8192) * 0.45)))
             if name in ("list_dir", "run_command") else self.cfg.inline_limit
         )
+        spilled_handle = ""
+        spilled_next_offset = 1
         if name != "read_file" and len(text) > eff_limit and not (name == "web_fetch" and len(text) <= 6400):
             handle = self.ws.spill(name, text)
-            cut = text.rfind("\n", 0, eff_limit)
-            head = text[:cut] if cut > 0 else text[:eff_limit]
-            if name == "grep":
-                text = head + (
-                    f"\n[truncated at a line boundary; full output saved at {handle}. "
-                    "Call grep with a specific subdirectory or read_file on one of the paths above.]"
+            spilled_handle = handle
+            total_lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+            if name == "run_command" and total_lines > 12:
+                # Head + tail preview so large command outputs immediately expose both start and end.
+                head_cap = int(eff_limit * 0.65)
+                tail_cap = int(eff_limit * 0.25)
+                h_cut = text.rfind("\n", 0, head_cap)
+                head = text[:h_cut] if h_cut > 0 else text[:head_cap]
+                t_start = text.find("\n", max(0, len(text) - tail_cap))
+                tail = text[t_start + 1:] if t_start >= 0 else text[-tail_cap:]
+                head_lines = head.count("\n") + (1 if head else 0)
+                tail_lines = tail.count("\n") + (1 if tail else 0)
+                omitted_n = max(0, total_lines - head_lines - tail_lines)
+                spilled_next_offset = head_lines + 1
+                text = (
+                    head
+                    + f"\n... [{omitted_n} middle lines omitted; full {total_lines} lines saved at {handle}. "
+                    + f"Call read_file(path={handle!r}, offset={spilled_next_offset}) for middle — do NOT use type/cat.] ...\n"
+                    + tail
                 )
             else:
-                text = head + f"\n[truncated; full output saved at {handle}]"
+                cut = text.rfind("\n", 0, eff_limit)
+                head = text[:cut] if cut > 0 else text[:eff_limit]
+                shown_lines = head.count("\n") + (1 if head else 0)
+                spilled_next_offset = shown_lines + 1
+                if name == "grep":
+                    text = head + (
+                        f"\n[truncated: showed lines 1-{shown_lines} of {total_lines}; full output saved at {handle}. "
+                        f"Call grep with a narrower path, or read_file(path={handle!r}, offset={spilled_next_offset}) for more.]"
+                    )
+                else:
+                    text = head + (
+                        f"\n[truncated: showed lines 1-{shown_lines} of {total_lines}; full output saved at {handle}. "
+                        f"Call read_file(path={handle!r}, offset={spilled_next_offset}) to see the rest — do NOT use type/cat.]"
+                    )
+        # Append-only duplicate large-output guard: if this bulky output starts identically to an earlier
+        # tool result still in context, emit a compact pointer instead of duplicating thousands of tokens.
+        deduped_out = False
+        if not is_err and len(text) > 800 and name in ("run_command", "list_dir", "glob", "grep"):
+            sig_head = text[:400]
+            for prev_ev in reversed(self.events[-12:]):
+                if prev_ev.get("role") != "tool":
+                    continue
+                prev_c = str(prev_ev.get("content") or "")
+                if len(prev_c) > 800 and prev_c.startswith(sig_head):
+                    deduped_out = True
+                    if spilled_handle:
+                        text = (f"[harness] Identical to the output already shown above. Full output is at {spilled_handle}; "
+                                f"call read_file(path={spilled_handle!r}, offset={spilled_next_offset}) to read the remaining lines.")
+                    else:
+                        text = "[harness] Identical to the output already shown above (omitted to save context)."
+                    break
         self._call_digests[call_id] = self.ledger.record(name, args, text, is_err)
         root = getattr(self.ws, "root", None)
         request = self._last_user_text()
@@ -2762,11 +3136,11 @@ class LiveSession:
                 self.ledger.note_project(project_root_of(root, raw_path))
         if name in ("edit_file", "write_file") and not is_err:
             self.ledger.note_project(project_root_of(root, str(args.get("path") or "")))
-        if name in ("grep", "glob") and not is_err and _is_empty_search(name, text):
+        if not deduped_out and name in ("grep", "glob") and not is_err and _is_empty_search(name, text):
             where = str(args.get("path") or ".")
             text = (text + f"\n[harness] Nothing matching exists yet under {where}. If the request needs it, "
                     "create it now (write_file/edit_file) instead of searching again.")
-        if name == "run_command" and is_explore_command(str(args.get("command") or "")) and _is_empty_cmd_search(text):
+        if not deduped_out and name == "run_command" and is_explore_command(str(args.get("command") or "")) and _is_empty_cmd_search(text):
             text = (text + "\n[harness] The search found nothing: it does not exist yet. "
                     "If the request needs it, create it now instead of searching again.")
         if name in ("edit_file", "write_file") and not is_err:
@@ -2846,6 +3220,7 @@ class LiveSession:
                     verify_state=str(self._verify_state or "none"),
                     last_finish=self._last_finish,
                     last_step_kind=self._last_step_kind,
+                    efficiency_cap=self.efficiency.think_cap(),
                 )
                 self._last_finish = ""
                 # MSTD-KV: dispatch safe non-search read-only tool calls the millisecond their JSON closes
@@ -2920,9 +3295,11 @@ class LiveSession:
                     _real = int(tm.get("prompt_n") or 0) + int(tm.get("cache_n") or 0)
                     _le = int(getattr(self, "_last_view_est", 0) or 0)
                     if _real > 500 and _le > 500:
-                        measured = min(1.5, max(0.65, _real / _le))
+                        measured = min(2.2, max(0.65, _real / _le))
                         prev_ratio = float(getattr(self, "_tok_ratio", 1.0))
-                        self._tok_ratio = 0.7 * prev_ratio + 0.3 * measured
+                        # Adapt quickly upward (prevents context overflow on dense paths/code), gently downward.
+                        alpha = 0.6 if measured > prev_ratio else 0.25
+                        self._tok_ratio = (1.0 - alpha) * prev_ratio + alpha * measured
                 except Exception:
                     pass
                 self.emit({"type": "step_stats", "n": self._steps_done, "content_chars": len(result.content),
@@ -2939,11 +3316,26 @@ class LiveSession:
                     err_low = str(result.error).lower()
                     # Auto-recover from context-window overflow (HTTP 400 n_ctx / context exceeded)
                     if ("http 400" in err_low and any(k in err_low for k in ("context", "n_ctx", "exceed", "too long", "prompt is too long"))
-                            and self._ctx_recoveries < 2 and len(self.events) > 2):
+                            and self._ctx_recoveries < 2 and len(self.events) > 1):
                         self._ctx_recoveries += 1
-                        self._tok_ratio = min(1.8, float(getattr(self, "_tok_ratio", 1.0)) * 1.25)
-                        self._compact_events_once(keep=2, min_clear=120)
-                        self._log({"type": "ctx_overflow_recovery", "attempt": self._ctx_recoveries, "error": result.error})
+                        # Calibrate exact _tok_ratio & n_ctx directly from llama-server's error payload if present.
+                        m_pt = _CTX_ERR_TOKENS_RE.search(str(result.error))
+                        m_nc = _CTX_ERR_LIMIT_RE.search(str(result.error))
+                        if m_nc:
+                            err_ctx = int(m_nc.group(1))
+                            if 512 <= err_ctx < int(getattr(self.cfg, "ctx", 8192) or 8192):
+                                self.cfg.ctx = err_ctx
+                        le = int(getattr(self, "_last_view_est", 0) or 0)
+                        if m_pt and le > 100:
+                            exact_ratio = min(2.5, max(1.0, int(m_pt.group(1)) / le))
+                            self._tok_ratio = max(float(getattr(self, "_tok_ratio", 1.0)), exact_ratio)
+                        else:
+                            self._tok_ratio = min(2.5, float(getattr(self, "_tok_ratio", 1.0)) * 1.35)
+                        keep_after = 2 if self._ctx_recoveries == 1 else 1
+                        self._compact_events_once(keep=keep_after, min_clear=100, force=True)
+                        self._post_compact_est = 0
+                        self._log({"type": "ctx_overflow_recovery", "attempt": self._ctx_recoveries,
+                                   "tok_ratio": round(self._tok_ratio, 3), "error": result.error})
                         self._steps_done = max(0, self._steps_done - 1)
                         continue
                     # Auto-retry transient server startup / slot busy / connection drops (before any text streamed)
@@ -3037,6 +3429,7 @@ class LiveSession:
                 step_err = False
                 bad_calls = getattr(self, "_bad_calls", set())
                 answered_ids: set[str] = set()
+                step_eff_records: list[tuple[str, bool, bool, bool]] = []
 
                 def _can_parallel_ro(call_obj: dict) -> bool:
                     if call_obj["id"] in bad_calls:
@@ -3078,6 +3471,20 @@ class LiveSession:
                             _pth = None
                     dig = self._call_digests.pop(call_obj["id"], text[:160])
                     answered_ids.add(call_obj["id"])
+                    is_eff = name in ("edit_file", "write_file")
+                    if name == "run_command":
+                        try:
+                            _ca = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
+                            _cs = str(_ca.get("command") or "")
+                        except (json.JSONDecodeError, TypeError, AttributeError):
+                            _cs = ""
+                        is_eff = bool(_cs) and not A.command_is_safe(_cs)
+                    low_gain = (
+                        bool(is_err)
+                        or str(text).startswith("[harness] Identical to the output")
+                        or (name in ("grep", "glob") and _is_empty_search(name, text))
+                    )
+                    step_eff_records.append((name, bool(is_err), is_eff, low_gain))
                     self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
                                         "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
 
@@ -3140,6 +3547,7 @@ class LiveSession:
                                 "were complete, so nothing was run or written. Write less per call: keep the code "
                                 "compact, or write the core of the file first and add the rest with edit_file.")
                         answered_ids.add(c["id"])
+                        step_eff_records.append((name, True, False, True))
                         self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
                                             "_meta": {"name": name, "digest": "cut-off call"}})
                         self.emit({"type": "tool_result", "id": c["id"], "name": name, "content": text, "status": "error", "ms": 0})
@@ -3155,16 +3563,14 @@ class LiveSession:
                     if c["id"] not in answered_ids:
                         self.events.append({"role": "tool", "tool_call_id": c["id"], "content": "Not run: the user interrupted.",
                                             "_meta": {"name": c["function"]["name"]}})
-                # Freshness without rewriting: stamp the time only when >= 60s elapsed since last stamp.
+                # Task-agnostic efficiency check + throttled freshness stamp (append-only, KV-cache safe).
+                self.efficiency.record_step(step_eff_records)
                 if self.events and self.events[-1].get("role") == "tool":
                     last = self.events[-1]
-                    nudge = ""
-                    if self.ledger.located and not self.ledger.did_edit:
-                        self._idle_read_steps = getattr(self, "_idle_read_steps", 0) + 1
-                        k = self._idle_read_steps
-                        if k == 5 or (k > 5 and (k - 5) % 4 == 0):
-                            nudge = ("\n[harness] You have read the project. Make the change now: put every file edit "
-                                     "(write_file/edit_file) in ONE reply, then run the project's build as the last call.")
+                    ctx_sz = max(1, int(getattr(self.cfg, "ctx", 8192) or 8192))
+                    ctx_fill = (float(getattr(self, "_last_view_est", 0) or 0) * float(getattr(self, "_tok_ratio", 1.0))) / ctx_sz
+                    eff_cue = self.efficiency.check(self._steps_done, ctx_fill=ctx_fill)
+                    nudge = ("\n" + eff_cue) if eff_cue else ""
                     now_m = time.monotonic()
                     stamp = ""
                     if now_m - getattr(self, "_last_stamp_ts", 0.0) >= 60.0:
@@ -3219,7 +3625,12 @@ class LiveSession:
             self.set_state("idle")
             self.emit({"type": "done", "turn_id": self._burst_id, "content": final_text,
                        "simulate": self.simulate,
-                       "stats": {"steps": self._steps_done, "seconds": round(time.monotonic() - t_start, 1), "stalls": self._stalls}})
+                       "stats": {
+                           "steps": self._steps_done,
+                           "seconds": round(time.monotonic() - t_start, 1),
+                           "stalls": self._stalls,
+                           "efficiency": self.efficiency.summary(self._steps_done),
+                       }})
             # Input that landed in the final instant starts the next burst instead of being lost.
             if self.pending and not self._stop:
                 loop = asyncio.get_running_loop()

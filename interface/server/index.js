@@ -297,6 +297,17 @@ async function handleApi(req, res, url) {
       const thinkBudget = payload.thinking_level != null && String(payload.thinking_level) !== ''
         ? budgetFor(payload.thinking_level)
         : undefined;
+      let emittedDone = false;
+      let emittedError = false;
+      const emitOnce = (ev) => {
+        if (ev && ev.type === 'done') {
+          if (emittedDone) return;
+          emittedDone = true;
+        } else if (ev && ev.type === 'error') {
+          emittedError = true;
+        }
+        write(ev);
+      };
       const result = await agentBridge.runTurn({
         text: textMsg,
         datetime: buildDatetimeBlock(),
@@ -304,12 +315,16 @@ async function handleApi(req, res, url) {
         thinkBudget,
         chatId,
         history: chatId ? historyBeforeLastUser(messages) : undefined,
-        emit: write,
+        emit: emitOnce,
         signal: ac.signal,
       });
-      write({ type: 'done', content: (result && result.content) || '', simulate: Boolean(result && result.simulate) });
+      if (!emittedDone) {
+        write({ type: 'done', content: (result && result.content) || '', simulate: Boolean(result && result.simulate) });
+      }
     } catch (e) {
-      write({ type: 'error', error: String(e.message || e) });
+      if (!emittedError) {
+        write({ type: 'error', error: String(e.message || e) });
+      }
     }
     res.end();
     return;

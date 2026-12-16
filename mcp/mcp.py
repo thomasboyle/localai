@@ -588,6 +588,204 @@ def _human_size(n: int) -> str:
     return f"{n:.1f} TB"
 
 
+def _peek_subdir(dir_path: str, max_scan: int = 400) -> str:
+    """Fast O(1-scandir) 1-line summary of immediate children for depth-1 list_dir."""
+    nf = 0
+    nd = 0
+    sz = 0
+    capped = False
+    sample_dirs: list[str] = []
+    sample_files: list[str] = []
+    try:
+        with os.scandir(dir_path) as it:
+            for i, entry in enumerate(it):
+                if i >= max_scan:
+                    capped = True
+                    break
+                try:
+                    is_d = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_d:
+                    nd += 1
+                    if len(sample_dirs) < 4:
+                        sample_dirs.append(entry.name + "/")
+                else:
+                    nf += 1
+                    try:
+                        sz += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+                    if len(sample_files) < 3:
+                        sample_files.append(entry.name)
+    except OSError:
+        return ""
+    if nf == 0 and nd == 0:
+        return " (empty)"
+    plus = "+" if capped else ""
+    parts: list[str] = []
+    if nd:
+        parts.append(f"{nd}{plus} dir{'s' if nd != 1 else ''}")
+    if nf:
+        parts.append(f"{nf}{plus} file{'s' if nf != 1 else ''}")
+        if sz:
+            parts.append(_human_size(sz))
+    summary = ", ".join(parts)
+    if nd and not nf and nd <= 4 and not capped:
+        sample_dirs.sort(key=str.lower)
+        return f" ({summary}: {', '.join(sample_dirs)})"
+    if nf and not nd and nf <= 2 and not capped:
+        sample_files.sort(key=str.lower)
+        return f" ({summary}: {', '.join(sample_files)})"
+    return f" ({summary})"
+
+
+def _list_dir_tree(base: Path, depth_limit: int, limit: int, active_skip: set[str]) -> str:
+    """Fair-budget multi-depth tree so one huge subfolder (e.g. Memes/ or Season 1..7/) never
+    starves sibling folders or blows past the inline context budget."""
+    visited = 0
+    total_files = 0
+    total_dirs = 0
+    total_bytes = 0
+
+    def scan(cur: str, prefix: str, depth: int) -> dict:
+        nonlocal visited, total_files, total_dirs, total_bytes
+        subdirs: list[tuple[str, str]] = []
+        files: list[tuple[str, int]] = []
+        dir_bytes = 0
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    visited += 1
+                    name = entry.name
+                    try:
+                        is_d = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_d and active_skip and name in active_skip:
+                        continue
+                    if is_d:
+                        total_dirs += 1
+                        subdirs.append((name, entry.path))
+                    else:
+                        total_files += 1
+                        try:
+                            sz = entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            sz = 0
+                        total_bytes += sz
+                        dir_bytes += sz
+                        files.append((name, sz))
+                    if visited > 15000:
+                        break
+        except PermissionError:
+            if depth == 1:
+                raise
+        except OSError:
+            pass
+        subdirs.sort(key=lambda x: x[0].lower())
+        files.sort(key=lambda x: x[0].lower())
+        children: list[dict] = []
+        if depth < depth_limit and visited <= 15000:
+            for dname, dpath in subdirs:
+                children.append(scan(dpath, prefix + dname + "/", depth + 1))
+        return {
+            "prefix": prefix,
+            "path": cur,
+            "depth": depth,
+            "subdirs": subdirs,
+            "files": files,
+            "dir_bytes": dir_bytes,
+            "children": children,
+        }
+
+    root_node = scan(str(base), "", 1)
+    per_dir_files = 8 if total_dirs <= 5 else 4
+    lines = [
+        f"{_disp(base)}/ ({total_files} files, {total_dirs} dirs, {_human_size(total_bytes)}, depth<={depth_limit})"
+    ]
+    max_lines = max(10, min(int(limit or 80), 500))
+    omitted = 0
+
+    def emit(line: str) -> bool:
+        nonlocal omitted
+        if len(lines) - 1 >= max_lines:
+            omitted += 1
+            return False
+        lines.append(line)
+        return True
+
+    def render(node: dict) -> None:
+        indent = "  " * (node["depth"] - 1)
+        # Interleave root-level entries alphabetically; inside subdirs show files (fair-sampled) then child dirs.
+        if node["depth"] == 1:
+            child_map = {c["prefix"]: c for c in node["children"]}
+            entries: list[tuple[str, bool, object]] = []
+            for dname, dpath in node["subdirs"]:
+                entries.append((dname, True, (dname + "/", dpath, child_map.get(dname + "/"))))
+            for fname, fsz in node["files"]:
+                entries.append((fname, False, (fname, fsz)))
+            entries.sort(key=lambda e: e[0].lower())
+            for _, is_d, payload in entries:
+                if is_d:
+                    rel_d, dpath, cnode = payload  # type: ignore[misc]
+                    if cnode is not None:
+                        meta_parts = []
+                        if cnode["subdirs"]:
+                            meta_parts.append(f"{len(cnode['subdirs'])} dir{'s' if len(cnode['subdirs']) != 1 else ''}")
+                        if cnode["files"]:
+                            meta_parts.append(f"{len(cnode['files'])} file{'s' if len(cnode['files']) != 1 else ''}")
+                            if cnode["dir_bytes"]:
+                                meta_parts.append(_human_size(cnode["dir_bytes"]))
+                        suffix = f" ({', '.join(meta_parts)})" if meta_parts else " (empty)"
+                        emit(f"{rel_d}{suffix}")
+                        render(cnode)
+                    else:
+                        emit(f"{rel_d}{_peek_subdir(dpath)}")
+                else:
+                    fname, fsz = payload  # type: ignore[misc]
+                    emit(f"{_human_size(fsz)}  {fname}")
+            return
+
+        # Subfolder files (fairly sampled so one 100-file folder never starves siblings)
+        flist = node["files"]
+        if len(flist) <= per_dir_files:
+            for fname, fsz in flist:
+                emit(f"{indent}{_human_size(fsz)}  {fname}")
+        else:
+            head_n = max(1, per_dir_files - 1)
+            for fname, fsz in flist[:head_n]:
+                emit(f"{indent}{_human_size(fsz)}  {fname}")
+            emit(f"{indent}... (+{len(flist) - head_n - 1} more)")
+            last_name, last_sz = flist[-1]
+            emit(f"{indent}{_human_size(last_sz)}  {last_name}")
+
+        child_map = {c["prefix"]: c for c in node["children"]}
+        for dname, dpath in node["subdirs"]:
+            rel_d = node["prefix"] + dname + "/"
+            cnode = child_map.get(rel_d)
+            if cnode is not None:
+                meta_parts = []
+                if cnode["subdirs"]:
+                    meta_parts.append(f"{len(cnode['subdirs'])} dir{'s' if len(cnode['subdirs']) != 1 else ''}")
+                if cnode["files"]:
+                    meta_parts.append(f"{len(cnode['files'])} file{'s' if len(cnode['files']) != 1 else ''}")
+                    if cnode["dir_bytes"]:
+                        meta_parts.append(_human_size(cnode["dir_bytes"]))
+                suffix = f" ({', '.join(meta_parts)})" if meta_parts else " (empty)"
+                emit(f"{indent}{rel_d}{suffix}")
+                render(cnode)
+            else:
+                emit(f"{indent}{rel_d}{_peek_subdir(dpath)}")
+
+    render(root_node)
+    if len(lines) == 1:
+        lines.append("(empty)")
+    elif omitted:
+        lines.append(f"... and {omitted} more lines (raise limit or list a specific subfolder)")
+    return "\n".join(lines)
+
+
 @_read_tool(READ_ONLY)
 def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str = "",
              recursive: bool = False, max_depth: int = 0) -> str:
@@ -618,7 +816,14 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
     else:
         active_skip = set()
 
-    rows: list[tuple[int, float, str, bool]] = []
+    # Fair-budget indented tree for multi-depth exploration (prevents one big subfolder starving siblings).
+    if md >= 2 and rx is None and order == "name":
+        try:
+            return _list_dir_tree(base, depth_limit, limit, active_skip)
+        except PermissionError:
+            raise ToolError(f"Permission denied reading '{path}'. Try a folder you own.")
+
+    rows: list[tuple[int, float, str, bool, str]] = []
     n_files = 0
     n_dirs = 0
     total = 0
@@ -657,7 +862,7 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
                                     mtime = entry.stat(follow_symlinks=False).st_mtime
                                 except OSError:
                                     pass
-                            rows.append((0, mtime, rel + "/", True))
+                            rows.append((0, mtime, rel + "/", True, entry.path))
                         else:
                             n_files += 1
                             try:
@@ -666,7 +871,7 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
                             except OSError:
                                 sz, mtime = 0, 0.0
                             total += sz
-                            rows.append((sz, mtime, rel, False))
+                            rows.append((sz, mtime, rel, False, entry.path))
                     if depth_limit > 1 and visited > 20000:
                         stack.clear()
                         break
@@ -682,14 +887,17 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
 
     shown = rows[: max(1, min(int(limit or 80), 500))]
     show_mtime = order == "mtime"
+    peek_dirs = depth_limit == 1 and rx is None and order == "name" and n_dirs <= 30
     lines = [
         f"{_disp(base)}/ ({n_files} files, {n_dirs} dirs, {_human_size(total)}, by {order})"
     ]
-    for size, mtime, name, is_dir in shown:
+    for size, mtime, name, is_dir, full_path in shown:
         if is_dir:
             if show_mtime and mtime:
                 ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
                 lines.append(f"{ts}  {name}")
+            elif peek_dirs:
+                lines.append(f"{name}{_peek_subdir(full_path)}")
             else:
                 lines.append(name)
         else:
