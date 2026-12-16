@@ -8,7 +8,7 @@
 *.ckpt
 *.onnx
 
-# Upstream checkout. Has its own .git. Local diff is in /patches.
+# Upstream checkout. Has its own .git.
 /llama.cpp/
 
 # Dependencies and build output

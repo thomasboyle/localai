@@ -1,12 +1,10 @@
-﻿'use strict';
+'use strict';
 const { spawn, execFile } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { DATA } = require('./paths');
 const { readGgufMeta } = require('./ggufMeta');
-const twil = require('./twil');
-const inkling2 = require('./inkling2');
 
 const state = {
   child: null,
@@ -251,8 +249,6 @@ function samePath(a, b) {
 }
 
 async function adoptIfMatching(settings, modelPath) {
-  if (twil.matches(modelPath) || inkling2.matches(null, modelPath)) return null;
-
   const servers = await findRunningServers();
   for (const s of servers) {
     const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
@@ -263,11 +259,6 @@ async function adoptIfMatching(settings, modelPath) {
     if (!sameModel && modelPath) continue;
 
     const effectiveModel = model || modelPath || probeResult.props?.model_path;
-    if (
-      twil.matches(effectiveModel) || twil.matches(probeResult.props?.model_path) ||
-      inkling2.matches(null, effectiveModel) || inkling2.matches(null, probeResult.props?.model_path)
-    ) continue;
-
     state.serverPath = s.ExecutablePath || settings.llama_server_path;
     state.child = null;
     state.adopted = true;
@@ -286,9 +277,6 @@ async function adoptIfMatching(settings, modelPath) {
   if (p.ok) {
     const propsPath = p.props && (p.props.model_path || p.props.model_alias);
     const effectiveModel = modelPath || propsPath || state.modelPath;
-    if (twil.matches(effectiveModel) || inkling2.matches(null, effectiveModel)) {
-      return null;
-    }
     if (!modelPath || (propsPath && samePath(propsPath, modelPath))) {
       const listening = await findListeningPidsOnPort(settings.llama_port);
       state.adopted = true;
@@ -319,11 +307,15 @@ function isGpuLayersAuto(v) {
 
 function extrasHasFlag(extras, names) {
   const set = new Set(names);
-  return extras.some((a) => set.has(String(a)));
+  return extras.some((a) => {
+    const s = String(a);
+    if (set.has(s)) return true;
+    const eq = s.indexOf('=');
+    return eq > 0 && set.has(s.slice(0, eq));
+  });
 }
 
 const BOOLEAN_EXTRA_FLAGS = new Set([
-  '--no-cuda-graph',
   '--no-op-offload',
   '--op-offload',
   '-cmoe',
@@ -355,7 +347,7 @@ function stripExtrasFlags(extras, names, { stripValues = true, dropCpuExpsOt = f
   return out;
 }
 
-function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform) {
+function discoverVulkanBinDirs(baseEnv = process.env, platform = process.platform) {
   const dirs = [];
   const seen = new Set();
   const pushIfDir = (p) => {
@@ -372,64 +364,24 @@ function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform)
 
   if (platform !== 'win32') return dirs;
 
-  const envEntries = Object.entries(baseEnv || {});
-  const cudaEnvDirs = [];
-  for (const [k, v] of envEntries) {
-    if (!v) continue;
-    if (/^CUDA_PATH$/i.test(k)) {
-      cudaEnvDirs.unshift(path.win32.join(String(v), 'bin'));
-    } else if (/^CUDA_PATH_V/i.test(k)) {
-      cudaEnvDirs.push(path.win32.join(String(v), 'bin'));
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (v && /^VULKAN_SDK$/i.test(k)) {
+      pushIfDir(path.win32.join(String(v), 'Bin'));
     }
-  }
-  for (const d of cudaEnvDirs) pushIfDir(d);
-
-  const cudaRoot = 'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA';
-  try {
-    if (fs.existsSync(cudaRoot)) {
-      const vers = fs.readdirSync(cudaRoot)
-        .filter((name) => /^v\d+(?:\.\d+)?/i.test(name))
-        .sort((a, b) => {
-          const pa = a.slice(1).split('.').map(Number);
-          const pb = b.slice(1).split('.').map(Number);
-          for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-            const diff = (pb[i] || 0) - (pa[i] || 0);
-            if (diff !== 0) return diff;
-          }
-          return 0;
-        });
-      for (const v of vers) pushIfDir(path.win32.join(cudaRoot, v, 'bin'));
-    }
-  } catch { /* ignore */ }
-
-  for (const c of [
-    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin',
-    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin',
-    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4\\bin',
-    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.1\\bin',
-  ]) {
-    pushIfDir(c);
   }
   return dirs;
 }
 
 /**
- * Build the child process environment for llama-server.
+ * Build the child process environment for the Vulkan llama-server.
  * - Preserves existing Windows `Path` case-insensitively without creating duplicate `PATH` keys
- *   that shadow system directories or CUDA toolkit DLLs.
+ *   that shadow system directories or Vulkan runtime DLLs.
  */
 function buildChildEnv(baseEnv, binDir, {
-  isTwil = false,
-  isInkling2 = false,
-  twilMmvq,
-  twilBatchDecode,
-  twilAmbr,
   platform = process.platform,
-  cudaDirs = null,
+  vulkanDirs = null,
 } = {}) {
   const childEnv = { ...(baseEnv || {}) };
-  if (isTwil) twil.configureEnv(childEnv, twilMmvq, { batchDecode: twilBatchDecode, ambrLevel: twilAmbr });
-  else if (isInkling2) inkling2.configureEnv(childEnv);
   const sep = platform === 'win32' ? ';' : ':';
 
   let pathKey = platform === 'win32' ? 'Path' : 'PATH';
@@ -442,10 +394,10 @@ function buildChildEnv(baseEnv, binDir, {
     }
   }
 
-  const extraCuda = Array.isArray(cudaDirs) ? cudaDirs : discoverCudaBinDirs(baseEnv, platform);
+  const extraVulkan = Array.isArray(vulkanDirs) ? vulkanDirs : discoverVulkanBinDirs(baseEnv, platform);
   const prepend = [];
   if (binDir) prepend.push(binDir);
-  for (const d of extraCuda) {
+  for (const d of extraVulkan) {
     if (d) prepend.push(d);
   }
   const merged = [];
@@ -464,12 +416,12 @@ function buildChildEnv(baseEnv, binDir, {
   return childEnv;
 }
 
-function queryNvidiaFreeVramMib() {
+function queryGpuFreeVramMib() {
   return new Promise((resolve) => {
     const exe = process.platform === 'win32' ? 'nvidia-smi.exe' : 'nvidia-smi';
     execFile(
       exe,
-      ['--query-gpu=memory.free,memory.total,compute_cap,name', '--format=csv,noheader,nounits'],
+      ['--query-gpu=memory.free,memory.total,name', '--format=csv,noheader,nounits'],
       { timeout: 2500, windowsHide: true },
       (err, stdout) => {
         if (err || !stdout) return resolve(null);
@@ -478,13 +430,11 @@ function queryNvidiaFreeVramMib() {
         const parts = first.split(',').map((s) => s.trim());
         const freeMib = Number(parts[0]);
         const totalMib = Number(parts[1]);
-        const computeCap = Number(parts[2]);
-        const name = parts.slice(3).join(', ') || null;
+        const name = parts.slice(2).join(', ') || null;
         if (!Number.isFinite(freeMib) || freeMib <= 0) return resolve(null);
         resolve({
           freeMib,
           totalMib: Number.isFinite(totalMib) && totalMib > 0 ? totalMib : null,
-          computeCap: Number.isFinite(computeCap) ? computeCap : null,
           name,
         });
       }
@@ -494,23 +444,21 @@ function queryNvidiaFreeVramMib() {
 
 function createRuntimeState(preLaunchVram = null) {
   return {
-    cudaDevices: null,
-    cudaDeviceName: preLaunchVram?.name || null,
-    computeCap: preLaunchVram?.computeCap ?? null,
+    backend: 'vulkan',
+    gpuDevices: null,
+    gpuDeviceName: preLaunchVram?.name || null,
     vramTotalMib: preLaunchVram?.totalMib || null,
     vramFreeMib: null,
     preLaunchVramFreeMib: preLaunchVram?.freeMib || null,
     offloadedLayers: null,
     totalLayers: null,
-    cudaModelMib: 0,
+    gpuModelMib: 0,
     cpuModelMib: 0,
-    cudaKvMib: 0,
-    cudaComputeMib: 0,
-    cudaOtherMib: 0,
-    moeCacheMib: 0,
-    totalCudaMib: 0,
+    gpuKvMib: 0,
+    gpuComputeMib: 0,
+    gpuOtherMib: 0,
+    totalGpuMib: 0,
     freeVramMib: preLaunchVram?.freeMib || null,
-    cudaGraphsDisabled: false,
     warning: null,
   };
 }
@@ -520,108 +468,27 @@ function updateRuntimeFromLogLine(runtime, line) {
   const s = String(line).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
   if (!s) return;
 
-  const twilKernel = s.match(/TwIL: paired MMVQ active \(sm_61, (\w+), mode=(\d+), packed=([01])\)/);
-  if (twilKernel) {
-    runtime.twilKernelMode = Number(twilKernel[2]);
-    if (twilKernel[3] === '1') runtime.twilPacked = true;
-    if (s.includes('warp_row=1')) runtime.twilWarpRow = true;
-    if (s.includes('vector_load=1')) runtime.twilVectorLoad = true;
-    if (s.includes('twil_v2=1')) runtime.twilV2 = true;
-    const pcieMatch = s.match(/pcie_pct=(\d+)/);
-    if (pcieMatch) runtime.twilPciePct = Number(pcieMatch[1]);
-    return;
-  }
-
-  const twilGlu = s.match(/TwIL: v2 fused GLU active \(sm_61, (\w+), mode=(\d+), q8_scratch=([01]), pcie_pct=(\d+)\)/);
-  if (twilGlu) {
-    runtime.twilV2 = true;
-    runtime.twilFusedGlu = true;
-    if (twilGlu[3] === '1') runtime.twilGluQ8Scratch = true;
-    runtime.twilPciePct = Number(twilGlu[4]);
-    return;
-  }
-
-  if (s.includes('TwIL: v2 fused QKV active')) {
-    runtime.twilV2 = true;
-    runtime.twilFusedQkv = true;
-    return;
-  }
-
-  const twilShortlist = s.match(/TwIL: SVD-INT8 Q6_K LM-head shortlist active \(sm_61,.*shortlist=(\d+)\)/);
-  if (twilShortlist) {
-    runtime.twilShortlistK = Number(twilShortlist[1]);
-    const bmaxMatch = s.match(/B_max=(\d+)/);
-    if (bmaxMatch) runtime.twilShortlistMaxB = Number(bmaxMatch[1]);
-    const unionMatch = s.match(/union_cap=(\d+)/);
-    if (unionMatch) runtime.twilShortlistUnionCap = Number(unionMatch[1]);
-    return;
-  }
-
-  const twilAmbr = s.match(/TwIL: AMBR-Hybrid bitplane Q4_K active \(sm_61, level=(\d+), lambda=([\d.]+)/);
-  if (twilAmbr) {
-    runtime.twilAmbrActive = true;
-    runtime.twilAmbrLevel = Number(twilAmbr[1]);
-    runtime.twilAmbrLambda = Number(twilAmbr[2]);
-    return;
-  }
-
-  const twilSharedFattn = s.match(/TwIL: Double-DP4A shared-KV FlashAttention active \(sm_61, kv=(\w+), W_cap=(\d+), ncols1=(\d+), ncols2=(\d+), kv_rows=([01]), regs=(\d+), local=(\d+)B, smem=(\d+)B\)/);
-  if (twilSharedFattn) {
-    runtime.twilSharedKvFattn = true;
-    runtime.twilSharedKvType = twilSharedFattn[1];
-    runtime.twilSharedKvWCap = Math.max(runtime.twilSharedKvWCap || 0, Number(twilSharedFattn[2]));
-    runtime.twilSharedKvRegs = Number(twilSharedFattn[6]);
-    runtime.twilSharedKvLocalBytes = Number(twilSharedFattn[7]);
-    runtime.twilSharedKvSmemBytes = Number(twilSharedFattn[8]);
-    return;
-  }
-
-  if (s.includes('TwIL: SoA32 in-place repack active')) {
-    runtime.twilSoa32 = true;
-    return;
-  }
-
-  const twilBatched = s.match(/TwIL: DP4A batched decode active \(sm_61, (\w+), J=(\d+), fused_glu=([01]), soa32=([01]), split_k=(\d+), regs=(\d+), local=(\d+)B, smem=(\d+)B\)/);
-  if (twilBatched) {
-    runtime.twilBatchDecodeActive = true;
-    runtime.twilBatchJ = Math.max(runtime.twilBatchJ || 0, Number(twilBatched[2]));
-    if (twilBatched[3] === '1') runtime.twilBatchFusedGlu = true;
-    if (twilBatched[4] === '1') runtime.twilSoa32 = true;
-    runtime.twilBatchSplitK = Math.max(runtime.twilBatchSplitK || 1, Number(twilBatched[5]));
-    runtime.twilBatchRegs = Number(twilBatched[6]);
-    runtime.twilBatchLocalBytes = Number(twilBatched[7]);
-    runtime.twilBatchSmemBytes = Number(twilBatched[8]);
-    return;
-  }
-
-  const twilPrefill = s.match(/TwIL: DP4A prefill active \(sm_61, (\w+), fused_glu=([01])(?:, regs=(\d+), local=(\d+)B, smem=(\d+)B(?:, soa32=([01]))?)?\)/);
-  if (twilPrefill) {
-    runtime.twilPrefillActive = true;
-    if (twilPrefill[2] === '1') runtime.twilPrefillFusedGlu = true;
-    if (twilPrefill[3]) runtime.twilPrefillRegs = Number(twilPrefill[3]);
-    if (twilPrefill[4]) runtime.twilPrefillLocalBytes = Number(twilPrefill[4]);
-    if (twilPrefill[6] === '1') runtime.twilSoa32 = true;
-    return;
-  }
-
-  let m = s.match(/ggml_cuda_init:\s+found\s+(\d+)\s+CUDA\s+devices?/i);
+  let m = s.match(/ggml_vulkan:\s+found\s+(\d+)\s+Vulkan\s+devices?/i);
   if (m) {
-    runtime.cudaDevices = Number(m[1]);
+    runtime.gpuDevices = Number(m[1]);
     return;
   }
 
-  m = s.match(/Device\s+0:\s+([^,(]+?)(?:,\s*compute capability|\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB\s+free\))/i);
+  m = s.match(/ggml_vulkan:\s+0\s*=\s*([^|]+?)(?:\s*\||$)/i);
   if (m) {
-    runtime.cudaDeviceName = m[1].trim();
-    if (m[2]) runtime.vramTotalMib = Number(m[2]);
-    if (m[3]) {
-      runtime.vramFreeMib = Number(m[3]);
-      runtime.freeVramMib = runtime.vramFreeMib;
-    }
+    runtime.gpuDeviceName = m[1].trim();
     return;
   }
 
-  m = s.match(/CUDA0\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free/i);
+  m = s.match(/using\s+device\s+Vulkan\d+\s*\(([^)]+)\).*?(\d+)\s*MiB\s+free/i);
+  if (m) {
+    runtime.gpuDeviceName = m[1].trim();
+    runtime.vramFreeMib = Number(m[2]);
+    runtime.freeVramMib = runtime.vramFreeMib;
+    return;
+  }
+
+  m = s.match(/\bVulkan\d+\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free/i);
   if (m) {
     runtime.vramTotalMib = Number(m[1]);
     runtime.vramFreeMib = Number(m[2]);
@@ -636,85 +503,73 @@ function updateRuntimeFromLogLine(runtime, line) {
     return;
   }
 
-  m = s.match(/\bCUDA0\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\bVulkan\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.cudaModelMib += Number(m[1]);
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
+    runtime.gpuModelMib += Number(m[1]);
+    runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
     return;
   }
 
-  m = s.match(/\bCPU(?:_Mapped)?\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(?:CPU(?:_Mapped)?|Vulkan_Host)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.cpuModelMib += Number(m[1]);
     return;
   }
 
-  m = s.match(/\bCUDA0\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\bVulkan\d+\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.cudaKvMib += Number(m[1]);
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
+    runtime.gpuKvMib += Number(m[1]);
+    runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
     return;
   }
 
-  m = s.match(/\bCUDA0\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\bVulkan\d+\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.cudaComputeMib = Math.max(runtime.cudaComputeMib, Number(m[1]));
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
+    runtime.gpuComputeMib = Math.max(runtime.gpuComputeMib, Number(m[1]));
+    runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
     return;
   }
 
-  m = s.match(/\bCUDA0\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\bVulkan\d+\s+(?:output|layer input)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.cudaOtherMib += Number(m[1]);
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0);
-    return;
-  }
-
-  m = s.match(/MoE\s+cache[^=\r\n]*=\s*([\d.]+)\s*MiB/i) || s.match(/moe_cache[^\r\n]*?([\d.]+)\s*MiB/i);
-  if (m) {
-    runtime.moeCacheMib = Math.max(runtime.moeCacheMib || 0, Number(m[1]));
-    runtime.totalCudaMib = runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + runtime.moeCacheMib;
-    return;
-  }
-
-  if (/disabling\s+CUDA\s+graphs/i.test(s)) {
-    runtime.cudaGraphsDisabled = true;
+    runtime.gpuOtherMib += Number(m[1]);
+    runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
   }
 }
 
 function evaluateRuntimeHealth(runtime) {
-  const totalCudaMib = runtime
-    ? (runtime.cudaModelMib + runtime.cudaKvMib + runtime.cudaComputeMib + runtime.cudaOtherMib + (runtime.moeCacheMib || 0))
+  const totalGpuMib = runtime
+    ? (runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib)
     : 0;
   const freeMib = runtime ? (runtime.vramFreeMib ?? runtime.preLaunchVramFreeMib) : null;
   if (runtime) {
-    runtime.totalCudaMib = totalCudaMib;
+    runtime.totalGpuMib = totalGpuMib;
     runtime.freeVramMib = freeMib;
   }
 
   const cpuFallback = Boolean(
     runtime && (
-      runtime.cudaDevices === 0 ||
+      runtime.gpuDevices === 0 ||
       runtime.offloadedLayers === 0 ||
-      (runtime.totalLayers != null && runtime.totalLayers > 0 && runtime.cudaModelMib === 0)
+      (runtime.totalLayers != null && runtime.totalLayers > 0 && runtime.gpuModelMib === 0)
     )
   );
 
   let vramOverflowMib = 0;
-  if (freeMib != null && totalCudaMib > 0 && totalCudaMib > freeMib - 128) {
-    vramOverflowMib = Math.round(totalCudaMib - (freeMib - 256));
+  if (freeMib != null && totalGpuMib > 0 && totalGpuMib > freeMib - 128) {
+    vramOverflowMib = Math.round(totalGpuMib - (freeMib - 256));
   }
 
   let warning = null;
   if (cpuFallback) {
-    warning = 'GPU offload failed (0 layers on CUDA — running on CPU). Verify ggml-cuda.dll and CUDA toolkit DLLs in data/server.log.';
+    warning = 'GPU offload failed (0 layers on Vulkan — running on CPU). Verify ggml-vulkan.dll and Vulkan drivers in data/server.log.';
   } else if (vramOverflowMib > 0) {
-    warning = `VRAM overflow: CUDA0 allocated ${Math.round(totalCudaMib)} MiB vs ${Math.round(freeMib)} MiB free VRAM (Windows WDDM spills over PCIe, collapsing prefill/decode). Reduce context_size or GPU layers.`;
+    warning = `VRAM overflow: Vulkan0 allocated ${Math.round(totalGpuMib)} MiB vs ${Math.round(freeMib)} MiB free VRAM (Windows WDDM spills over PCIe, collapsing prefill/decode). Reduce context_size or GPU layers.`;
   }
 
   return {
     cpuFallback,
-    totalCudaMib,
+    totalGpuMib,
     freeMib,
     vramOverflowMib,
     warning,
@@ -722,14 +577,15 @@ function evaluateRuntimeHealth(runtime) {
 }
 
 /**
- * Auto GPU offload policy:
+ * Uniform Vulkan auto-offload policy for all models:
  * - Default gpu_layers=auto → pass -ngl auto and keep -fit on so llama.cpp packs
  *   dense tensors first, then WHOLE MoE expert layers into remaining VRAM.
  * - Manual numeric gpu_layers: pass -ngl N and turn fit off (fit aborts when ngl is set).
+ * - Uses Vulkan via `--device <vulkan_device>` (default `Vulkan0`, unless overridden in extra_args
+ *   or set to empty/'auto').
  */
 function buildArgs(settings, modelPath, mmprojPath, opts = null) {
-  const isTwil = twil.matches(modelPath);
-  const ctx = isTwil ? twil.effectiveContextSize(settings) : (Number(settings.context_size) || 32768);
+  const ctx = Number(settings.context_size) || 32768;
   const autoNgl = isGpuLayersAuto(settings.gpu_layers);
   const nglArg = autoNgl ? 'auto' : String(settings.gpu_layers);
 
@@ -738,17 +594,17 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     '--host', '127.0.0.1',
     '--port', String(settings.llama_port),
     '-c', String(ctx),
-    '-ngl', isTwil ? 'all' : nglArg,
+    '-ngl', nglArg,
     '-t', String(settings.threads),
     '--metrics',
     '--no-ui',
   ];
-  if (isTwil || settings.flash_attn) args.push('-fa', 'on');
-  if (isTwil) {
-    if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
-    if (mmprojPath) args.push('--mmproj', mmprojPath);
-    else args.push('--cache-reuse', '256');
-    return args.concat(twil.launchArgs(settings));
+  if (settings.flash_attn) args.push('-fa', 'on');
+
+  let extrasRaw = Array.isArray(settings.extra_args) ? settings.extra_args.slice() : [];
+  const vulkanDevice = settings.vulkan_device == null ? 'Vulkan0' : String(settings.vulkan_device).trim();
+  if (vulkanDevice && vulkanDevice.toLowerCase() !== 'auto' && !extrasHasFlag(extrasRaw, ['-dev', '--device'])) {
+    args.push('--device', vulkanDevice);
   }
 
   let ggufInfo = opts && opts.meta !== undefined ? opts.meta : null;
@@ -758,66 +614,18 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     } catch (e) { /* unreadable header */ }
   }
 
-  if (inkling2.matches(ggufInfo, modelPath)) {
-    let layout = (opts && opts.layout) || (ggufInfo && ggufInfo.tensorLayout) || null;
-    if (!layout) {
-      try {
-        const fullMeta = readGgufMeta(modelPath, 64 * 1024 * 1024, { includeTensorLayout: true });
-        if (fullMeta && fullMeta.tensorLayout) layout = fullMeta.tensorLayout;
-      } catch (e) { /* use calibrated default layout */ }
-    }
-    const dsparkPath = opts && opts.dsparkPath !== undefined ? opts.dsparkPath : inkling2.findDsparkDraft(modelPath);
-    const specMode = opts && opts.specMode !== undefined ? opts.specMode : settings.inkling2_spec_mode;
-    const plan = (opts && opts.plan) || inkling2.chooseGpuPlan({
-      freeVramMib: opts && opts.freeVramMib != null ? opts.freeVramMib : null,
-      totalVramMib: opts && opts.totalVramMib != null ? opts.totalVramMib : null,
-      ctx: Number(settings.context_size) || 8192,
-      layout,
-      dsparkPath,
-      specMode,
-      mode: opts && opts.mode ? opts.mode : 'dyn12',
-    });
-    return inkling2.launchArgs({
-      modelPath,
-      mmprojPath,
-      settings,
-      port: settings.llama_port,
-      host: '127.0.0.1',
-      plan,
-      dsparkPath,
-      specMode,
-    });
-  }
-
   if (settings.parallel_slots) args.push('-np', String(settings.parallel_slots));
   if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
   // Extract <think>/channel thought into reasoning_content for every thinking model.
   // Skip if the user already set --reasoning-format in extra_args.
-  const extrasHasReasonFmt = Array.isArray(settings.extra_args) && settings.extra_args.some((a) => a === '--reasoning-format');
+  const extrasHasReasonFmt = extrasHasFlag(extrasRaw, ['--reasoning-format']);
   if (!extrasHasReasonFmt) args.push('--reasoning-format', 'deepseek');
   if (mmprojPath) args.push('--mmproj', mmprojPath);
-  // Pioneer: MTP pairing. Prefer the MTP head embedded in the main GGUF (blk.N.nextn.*):
-  // it shares the main output head + embeddings (no duplicate 1.3 GB sidecar in VRAM), and
-  // -fit fills back-to-front (output head, then the MTP block) so the MTP lands on the GPU first.
-  // Fall back to a sidecar mtp-<model>.gguf only when the main file has no embedded head.
-  try {
-    const embedded = Boolean(ggufInfo && ggufInfo.hasEmbeddedMtp);
-    if (embedded) {
-      args.push('--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'); // Pioneer 2026-11-04: measured best on 27B
-    } else {
-      const mtpPath = path.join(path.dirname(modelPath), 'mtp-' + path.basename(modelPath));
-      if (fs.existsSync(mtpPath)) {
-        args.push('-md', mtpPath, '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1', '-ngld', 'all');
-      }
-    }
-  } catch (e) { /* no MTP pairing */ }
 
-  let extrasRaw = Array.isArray(settings.extra_args) ? settings.extra_args.slice() : [];
   if (autoNgl) {
     // Auto mode: let fit pack whole MoE experts into VRAM.
     extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe'], { dropCpuExpsOt: true });
     // Fit installs tensor overrides for partial MoE offload; mmap+overrides is slower.
-    // load-mode none for MoE auto path.
     if (ggufInfo && ggufInfo.isMoE && !extrasHasFlag(extrasRaw, ['-lm', '--load-mode'])) {
       extrasRaw.push('--load-mode', 'none');
     }
@@ -826,11 +634,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   // Ensure jinja
   const extras = extrasRaw.includes('--jinja') ? extrasRaw.slice() : extrasRaw.concat(['--jinja']);
 
-  // Maximize prompt/KV-cache reuse across turns and chat switches:
-  // - --checkpoint-min-step 512: llama.cpp's 8192 default skips intermediate turn checkpoints
-  //   inside an 8K context on hybrid/recurrent/SWA models.
-  // - --cache-reuse 256: reuse surviving KV chunks via KV shifting after mid-prompt edits
-  //   (e.g., stripped <think> blocks or compaction) on shiftable non-multimodal models.
+  // Maximize prompt/KV-cache reuse across turns and chat switches.
   if (!extrasHasFlag(extras, ['-cms', '--checkpoint-min-step'])) {
     extras.push('--checkpoint-min-step', '512');
   }
@@ -839,20 +643,16 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   }
 
   // Inject / normalize fit policy for auto offload.
-  // -fit on + -ngl auto: llama.cpp fills dense, then converts dense-only layers into full
-  // MoE layers (whole experts) until VRAM is used, reserving KV for -c.
   if (autoNgl) {
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'on');
     } else {
-      // Force on if user left a stale "off"
       for (let i = 0; i < extras.length; i++) {
         if ((extras[i] === '-fit' || extras[i] === '--fit') && i + 1 < extras.length) {
           extras[i + 1] = 'on';
         }
       }
     }
-    // Keep context at Thomas's size — fit must not shrink below -c.
     if (!extrasHasFlag(extras, ['-fitc', '--fit-ctx'])) {
       extras.push('-fitc', String(ctx));
     } else {
@@ -863,12 +663,10 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         }
       }
     }
-    // Small compute/fragmentation margin only. 32k KV is covered by -c / -fitc, not -fitt.
     if (!extrasHasFlag(extras, ['-fitt', '--fit-target'])) {
       extras.push('-fitt', '256');
     }
   } else {
-    // Manual -ngl: fit cannot adjust n_gpu_layers (aborts). Prefer fit off unless user set it.
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'off');
     }
@@ -954,7 +752,7 @@ async function stopOwned() {
 
 async function stopServerOnPort(port, gen) {
   if (gen !== state.loadGen) return;
-  emit({ loadGen: gen, phase: 'stopping_old', message: `Stopping process on port ${port}Ã¢â‚¬Â¦` });
+  emit({ loadGen: gen, phase: 'stopping_old', message: `Stopping process on port ${port}…` });
   if (gen !== state.loadGen) return;
   await stopOwned();
   if (gen !== state.loadGen) return;
@@ -987,7 +785,7 @@ async function stopServerOnPort(port, gen) {
  * Begin a model select/load. Returns loadGen immediately semantics via emit.
  * Stale gens are ignored.
  */
-async function selectModel(settings, modelPath, mmprojPath, { requireIdle = false } = {}) {
+async function selectModel(settings, modelPath, mmprojPath) {
   const gen = ++state.loadGen;
   state.starting = true;
   state.lastError = null;
@@ -995,34 +793,24 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
   state.modelPath = modelPath;
   state.mmprojPath = mmprojPath || null;
   state.port = settings.llama_port;
-  emit({ loadGen: gen, phase: 'queued', percent: 0, message: 'QueuedÃ¢â‚¬Â¦' });
+  emit({ loadGen: gen, phase: 'queued', percent: 0, message: 'Queued…' });
 
   try {
     if (!modelPath) throw new Error('No model path');
     if (!fs.existsSync(modelPath)) throw new Error(`model not found: ${modelPath}`);
 
-    const isTwil = twil.matches(modelPath);
-    let ggufMeta = null;
-    if (!isTwil) {
-      try {
-        ggufMeta = readGgufMeta(modelPath);
-      } catch { /* unreadable header */ }
-    }
-    const isInkling2 = !isTwil && inkling2.matches(ggufMeta, modelPath);
-    const skipBlindAdopt = isTwil || isInkling2;
     const serverPath = settings.llama_server_path;
     state.serverPath = serverPath;
 
-    // Adopt if already serving this model (skipped for TwIL and Inkling 2 Mini so we never adopt a stale/wrong-flag server).
+    // Adopt if already serving this model
     emit({ loadGen: gen, phase: 'starting', percent: 5, message: 'Checking for running llama-server…' });
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
     const servers = await findRunningServers();
-    if (requireIdle && servers.length) throw new Error('Close running llama-server processes before tuning TwIL.');
     for (const s of servers) {
       const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
       const model = parseModelFromCmd(s.CommandLine);
-      if (!skipBlindAdopt && model && samePath(model, modelPath)) {
+      if (model && samePath(model, modelPath)) {
         const pr = await probe(port);
         if (pr.ok) {
           if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -1051,8 +839,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
 
     // Also adopt via /props on configured port
     const portProbe = await probe(settings.llama_port);
-    if (requireIdle && portProbe.status != null) throw new Error(`Tuning port ${settings.llama_port} is in use.`);
-    if (portProbe.ok && !skipBlindAdopt) {
+    if (portProbe.ok) {
       const propsPath = portProbe.props && (portProbe.props.model_path || portProbe.props.model_alias);
       if (propsPath && samePath(propsPath, modelPath)) {
         if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
@@ -1069,7 +856,7 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       }
     }
 
-    // Different model (or unverified TwIL / Inkling 2 Mini server) → stop whatever holds the port, then start
+    // Different model → stop whatever holds the port, then start fresh
     if (portProbe.ok || servers.length) {
       if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
       await stopServerOnPort(settings.llama_port, gen);
@@ -1086,87 +873,23 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       loadGen: gen,
       phase: 'starting',
       percent: 10,
-      message: isTwil ? 'Starting TwIL GP104 CUDA engine…' : 'Starting llama-server…',
+      message: 'Starting Vulkan llama-server…',
     });
     const binDir = path.dirname(serverPath);
     fs.mkdirSync(DATA, { recursive: true });
     const logPath = state.logPath;
-    const preLaunchVram = await queryNvidiaFreeVramMib();
+    const preLaunchVram = await queryGpuFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    let inkling2Opts = null;
-    if (isInkling2) {
-      let layout = ggufMeta && ggufMeta.tensorLayout ? ggufMeta.tensorLayout : null;
-      if (!layout) {
-        try {
-          const fullMeta = readGgufMeta(modelPath, 64 * 1024 * 1024, { includeTensorLayout: true });
-          if (fullMeta) {
-            ggufMeta = fullMeta;
-            layout = fullMeta.tensorLayout || null;
-          }
-        } catch { /* use calibrated default layout */ }
-      }
-      const dsparkPath = inkling2.findDsparkDraft(modelPath);
-      const specMode = settings.inkling2_spec_mode || 'ngram';
-      const plan = inkling2.chooseGpuPlan({
-        freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
-        totalVramMib: preLaunchVram ? preLaunchVram.totalMib : null,
-        ctx: Number(settings.context_size) || 8192,
-        layout,
-        dsparkPath,
-        specMode,
-      });
-      inkling2Opts = {
-        meta: ggufMeta,
-        layout,
-        dsparkPath,
-        specMode,
-        plan,
-        freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
-        totalVramMib: preLaunchVram ? preLaunchVram.totalMib : null,
-      };
-    }
-
-    const childEnv = buildChildEnv(process.env, binDir, {
-      isTwil,
-      isInkling2,
-      twilMmvq: settings.twil_mmvq,
-      twilBatchDecode: settings.twil_batch_decode,
-      twilAmbr: settings.twil_ambr,
-    });
-
-    const args = buildArgs(settings, modelPath, mmprojPath, inkling2Opts);
+    const childEnv = buildChildEnv(process.env, binDir);
+    const args = buildArgs(settings, modelPath, mmprojPath);
     const runtime = createRuntimeState(preLaunchVram);
-    if (isTwil) {
-      runtime.engine = 'twil-gp104';
-      runtime.twilMmvq = Number(childEnv.GGML_CUDA_TWIL_MMVQ);
-    } else if (isInkling2 && inkling2Opts) {
-      runtime.engine = 'inkling2-lossless';
-      runtime.mode = inkling2Opts.plan.mode;
-      runtime.kvType = inkling2Opts.plan.kvType;
-      runtime.coreN = inkling2Opts.plan.coreN;
-      runtime.moeCachePlanMib = inkling2Opts.plan.moeCacheMib;
-      runtime.estSlotsPerBank = inkling2Opts.plan.estSlotsPerBank;
-      runtime.opOffload = inkling2Opts.plan.opOffload;
-      runtime.specMode = inkling2Opts.plan.specMode;
-      runtime.estCudaMib = inkling2Opts.plan.estCudaMib;
-    }
     state.runtime = runtime;
 
-    const inklingPlanTag = isInkling2 && inkling2Opts
-      ? (inkling2Opts.plan.mode === 'dyn12'
-        ? `dyn12 cache=${inkling2Opts.plan.moeCacheMib}M+brw`
-        : `core${inkling2Opts.plan.coreN}`)
-      : '';
-    const engineNote = isTwil
-      ? ' [twil-gp104]'
-      : (isInkling2 && inkling2Opts
-        ? ` [inkling2-lossless ${inklingPlanTag} F16-KV ${inkling2Opts.plan.opOffload ? 'op-offload' : 'no-op-offload'} spec=${inkling2Opts.plan.specMode}]`
-        : '');
     const vramNote = preLaunchVram
-      ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB cc=${preLaunchVram.computeCap ?? '?'}]`
+      ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB]`
       : '';
-    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()}${engineNote}${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
+    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()} [vulkan]${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
@@ -1259,17 +982,6 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
       return { cancelled: true, loadGen: gen };
     }
 
-    if (isTwil) {
-      // llama-server's async common_log thread on Windows can flush model-load/offload lines
-      // slightly after /health first returns 200; wait up to 1.5s for pipe flush.
-      const drainDeadline = Date.now() + 1500;
-      while ((!runtime.totalLayers || !runtime.cudaModelMib) && Date.now() < drainDeadline) {
-        if (stdoutBuf.trim()) { parseServerLine(stdoutBuf, gen, runtime); stdoutBuf = ''; }
-        if (stderrBuf.trim()) { parseServerLine(stderrBuf, gen, runtime); stderrBuf = ''; }
-        if (runtime.totalLayers && runtime.cudaModelMib) break;
-        await sleep(50);
-      }
-    }
     if (stdoutBuf.trim()) {
       parseServerLine(stdoutBuf, gen, runtime);
       stdoutBuf = '';
@@ -1280,14 +992,6 @@ async function selectModel(settings, modelPath, mmprojPath, { requireIdle = fals
     }
 
     const health = evaluateRuntimeHealth(runtime);
-
-    const twilError = isTwil && twil.offloadError(runtime);
-    if (twilError) {
-      intentionalStop = true;
-      await stopOwned();
-      if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
-      throw new Error(twilError);
-    }
 
     if (health.warning) {
       runtime.warning = health.warning;
@@ -1482,9 +1186,9 @@ module.exports = {
   findListeningPidsOnPort,
   parsePortFromCmd,
   parsePosixPsOutput,
-  discoverCudaBinDirs,
+  discoverVulkanBinDirs,
   buildChildEnv,
-  queryNvidiaFreeVramMib,
+  queryGpuFreeVramMib,
   createRuntimeState,
   updateRuntimeFromLogLine,
   evaluateRuntimeHealth,

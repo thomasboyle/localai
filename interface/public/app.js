@@ -2188,7 +2188,6 @@ function parseModelLabel(fileOrPath) {
 function describeOffloadHint(m, mode) {
   const modeLabel = mode === 'manual' ? 'Manual -ngl' : 'Auto';
   if (!m) return modeLabel + ': select a model to see layers / MoE experts / VRAM fit.';
-  if (m.isTwil) return m.offloadHint.note + ' · ' + m.sizeGB + ' GB';
   const bits = [];
   if (m.layers != null) bits.push(m.layers + ' layers');
   if (m.isMoE) bits.push('MoE ' + m.expertCount + ' experts (' + m.expertUsed + ' active)');
@@ -2258,18 +2257,17 @@ function updateModelPickerTooltip({ file, port, health, phase, percent, adopted,
   if (health) tip.push('Health: ' + health);
   if (phase) tip.push('Phase: ' + phase + (percent != null ? ' ' + percent + '%' : ''));
   if (adopted) tip.push('Adopted');
-  if (runtime && (runtime.offloadedLayers != null || runtime.totalCudaMib > 0)) {
+  if (runtime && (runtime.offloadedLayers != null || runtime.totalGpuMib > 0)) {
     const parts = [];
     if (runtime.offloadedLayers != null && runtime.totalLayers != null) {
       parts.push(`${runtime.offloadedLayers}/${runtime.totalLayers} GPU layers`);
     }
-    const usedMib = runtime.totalCudaMib > 0 ? runtime.totalCudaMib : runtime.estCudaMib;
+    const usedMib = runtime.totalGpuMib || 0;
     if (usedMib > 0) {
-      const prefix = runtime.totalCudaMib > 0 ? '' : '~';
-      const freePart = runtime.freeVramMib != null ? `/${Math.round(runtime.freeVramMib)} MiB free` : ' MiB CUDA';
-      parts.push(`${prefix}${Math.round(usedMib)}${freePart}`);
+      const freePart = runtime.freeVramMib != null ? `/${Math.round(runtime.freeVramMib)} MiB free` : ' MiB Vulkan';
+      parts.push(`${Math.round(usedMib)}${freePart}`);
     }
-    if (parts.length) tip.push('GPU: ' + parts.join(' · '));
+    if (parts.length) tip.push('Vulkan: ' + parts.join(' · '));
   }
   const text = tip.join(' · ') || 'No model loaded';
   const root = $('model-picker');
@@ -2318,6 +2316,7 @@ const SETTINGS_FIELDS = [
   ['max_tokens', 'number', 'Max tokens'],
   ['context_size', 'number', 'Context size'],
   ['gpu_layers', 'gpu-offload', 'GPU offload'],
+  ['vulkan_device', 'text', 'Vulkan device (e.g. Vulkan0, auto, none)'],
   ['threads', 'number', 'Threads'],
   ['llama_server_path', 'text', 'llama-server path'],
   ['llama_port', 'number', 'llama-server port'],

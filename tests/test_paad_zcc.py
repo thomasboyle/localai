@@ -85,16 +85,16 @@ def test_paad_suffix_automaton_forces_unique_lines():
 
 def test_paad_workspace_path_trie_forces_unambiguous_suffix():
     trie = paad.WorkspacePathTrie([
-        "interface/server/twil.js",
-        "interface/server/twilParallel.js",
+        "interface/server/llama.js",
+        "interface/server/models.js",
         "mcp/paad.py",
         "mcp/live.py",
     ])
     assert trie.forced_suffix("mcp/p") == "aad.py"
-    assert trie.forced_suffix("interface/server/twilP") == "arallel.js"
+    assert trie.forced_suffix("interface/server/ll") == "ama.js"
     # Ambiguous prefix stops at branch point (never guesses).
     assert trie.forced_suffix("mcp/") == ""
-    assert trie.forced_suffix("interface/server/twil") == ""
+    assert trie.forced_suffix("interface/server/") == ""
 
 
 def test_paad_anchor_and_copy_in_mcp_tools(tmp_path, monkeypatch):
