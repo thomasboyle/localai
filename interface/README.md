@@ -54,6 +54,10 @@ or set **Customize > llama-server path** to `llama.cpp\build-vulkan\bin\Release\
 - **Migrating from an older CUDA settings file**: If `interface/data/settings.json` already
   exists from an earlier CUDA setup, update **Customize > llama-server path** to your
   `build-vulkan` binary and save.
+- **Decode roofline & A/B profiler**: Run `python scripts/profile_vulkan_decode.py` (or
+  `--quick` / `--full` / `--live-only`) to collect hardware/Vulkan capabilities, GGUF active
+  bytes/token, live GPU clocks/utilization, controlled A/B launch variants, and context-depth
+  scaling into `interface/data/vulkan_decode_profile.md` and `.json`.
 
 ## Notes
 
