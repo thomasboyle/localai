@@ -532,9 +532,12 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
 
     # Active weights read per decoded token (B=1):
     # - Token embedding is a single-row lookup, not a full matrix scan.
+    # - Output head (LM head) runs once per token (NOT loop_count times).
     # - MTP head only runs when draft-mtp is active.
-    # - Routed MoE experts read expert_used / expert_count per token.
+    # - Routed MoE experts read expert_used / expert_count per pass; looped core layers run loop_count times.
+    out_head_bytes = role_bytes.get("output_head", 0)
     non_emb_dense_bytes = max(0, total_tensor_bytes - emb_bytes - mtp_bytes - routed_exps_bytes)
+    per_layer_dense_bytes = max(0, non_emb_dense_bytes - out_head_bytes)
     if is_moe and expert_count > 0:
         eff_used = expert_used if expert_used > 0 else 1
         active_exps_bytes = routed_exps_bytes * (eff_used / expert_count)
@@ -546,8 +549,9 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
         looped_frac = max(0.0, min(1.0, (loop_end - loop_start) / layers))
         loop_multiplier_extra = (loop_count - 1.0) * looped_frac
 
-    base_active_bytes = non_emb_dense_bytes + active_exps_bytes
-    active_weight_bytes_per_token = int(round(base_active_bytes * (1.0 + loop_multiplier_extra)))
+    active_weight_bytes_per_token = int(round(
+        out_head_bytes + (per_layer_dense_bytes + active_exps_bytes) * (1.0 + loop_multiplier_extra)
+    ))
 
     is_hybrid_recurrent = bool(
         ssm_state_size
@@ -579,6 +583,8 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
         "expert_count": expert_count,
         "expert_used": expert_used,
         "has_embedded_mtp": has_embedded_mtp,
+        "loop_start": int(loop_start) if loop_start is not None else None,
+        "loop_end": int(loop_end) if loop_end is not None else None,
         "loop_count": int(loop_count) if loop_count else None,
         "role_mib": {k: round(v / (1024 ** 2), 2) for k, v in sorted(role_bytes.items())},
         "quant_mib": {k: round(v / (1024 ** 2), 2) for k, v in sorted(quant_bytes.items(), key=lambda item: -item[1])},
@@ -1084,9 +1090,16 @@ def compute_roofline(
     ctk: str,
     ctv: str,
     measured_tok_s: float | None = None,
+    gpu_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute exact all-GPU and actual-split hardware decode ceilings (tok/s)."""
     gpu_bw_gbs = hw.get("gpu_peak_bw_gbs")
+    # Adjust theoretical GPU VRAM bandwidth upward if live memory clock is overclocked above stock.
+    if gpu_bw_gbs and gpu_telemetry:
+        live_mem = (gpu_telemetry.get("mem_clock_mhz") or {}).get("median")
+        stock_mem = (hw.get("nvidia_smi") or {}).get("max_mem_clock_mhz")
+        if live_mem and stock_mem and live_mem > stock_mem * 1.02:
+            gpu_bw_gbs = round(gpu_bw_gbs * (live_mem / stock_mem), 1)
     ram_bw_gbs = hw.get("ram_peak_bw_gbs") or 51.2
     ram_bw_estimated = hw.get("ram_peak_bw_gbs") is None
 
@@ -1096,6 +1109,19 @@ def compute_roofline(
     gpu_m = float(log_rt.get("gpu_model_mib") or 0.0)
     cpu_m = float(log_rt.get("cpu_model_mib") or 0.0)
     total_m = gpu_m + cpu_m
+
+    # Fallback when llama-server hid load_tensors lines: infer GPU/CPU weight split from nvidia-smi VRAM delta.
+    inferred_split = False
+    if total_m <= 0 and model_info.get("tensor_bytes"):
+        model_total_mib = float(model_info["tensor_bytes"]) / (1024 ** 2)
+        vram_used = (gpu_telemetry or {}).get("vram_used_mib", {}).get("median") if isinstance(gpu_telemetry, dict) else None
+        idle_vram = (hw.get("nvidia_smi") or {}).get("vram_used_mib") or 0.0
+        if vram_used is not None and model_total_mib > max(0.0, vram_used - idle_vram):
+            est_gpu_weights = max(0.0, (vram_used - idle_vram) - 900.0)
+            gpu_m = min(model_total_mib, est_gpu_weights)
+            cpu_m = max(0.0, model_total_mib - gpu_m)
+            total_m = gpu_m + cpu_m
+            inferred_split = True
 
     if total_m <= 0:
         gpu_active_w = active_w_bytes
@@ -1112,13 +1138,18 @@ def compute_roofline(
         eff_used = max(1, int(model_info.get("expert_used") or 1))
         exp_cnt = max(1, int(model_info.get("expert_count") or 1))
         active_exp_frac = eff_used / exp_cnt
+        loop_c = int(model_info.get("loop_count") or 1)
+        layers = int(model_info.get("layers") or 1)
+        l_start = model_info.get("loop_start")
+        l_end = model_info.get("loop_end")
+        loop_mult = 1.0 + ((loop_c - 1.0) * max(0.0, min(1.0, (l_end - l_start) / layers)) if (loop_c > 1 and l_start is not None and l_end is not None and layers > 0) else 0.0)
         # Under -fit on, dense tensors pack onto GPU first and leftover VRAM holds whole MoE experts.
         gpu_dense_mib = min(dense_mib, gpu_m)
         cpu_dense_mib = max(0.0, dense_mib - gpu_dense_mib)
         gpu_exps_mib = min(exps_mib, max(0.0, gpu_m - gpu_dense_mib))
         cpu_exps_mib = max(0.0, exps_mib - gpu_exps_mib)
-        gpu_active_w = (gpu_dense_mib + gpu_exps_mib * active_exp_frac) * (1024 ** 2)
-        cpu_active_w = (cpu_dense_mib + cpu_exps_mib * active_exp_frac) * (1024 ** 2)
+        gpu_active_w = (gpu_dense_mib + gpu_exps_mib * active_exp_frac) * loop_mult * (1024 ** 2)
+        cpu_active_w = (cpu_dense_mib + cpu_exps_mib * active_exp_frac) * loop_mult * (1024 ** 2)
     else:
         gpu_frac = gpu_m / total_m
         gpu_active_w = active_w_bytes * gpu_frac
@@ -1132,6 +1163,7 @@ def compute_roofline(
 
     result: dict[str, Any] = {
         "ctx_pos": ctx_pos,
+        "inferred_split": inferred_split,
         "active_weight_mib": round(active_w_bytes / (1024 ** 2), 2),
         "kv_read_mib": round(kv_bytes / (1024 ** 2), 2),
         "gpu_read_mib_per_tok": round(gpu_bytes / (1024 ** 2), 2),
@@ -1360,17 +1392,20 @@ def run_decode_probe(
 
 
 def build_depth_prompt(target_tokens: int) -> str:
-    """Build a deterministic prompt of approximately `target_tokens` tokens (non-repetitive numbered facts)."""
+    """Build a deterministic prompt close to `target_tokens` tokens without overshooting n_ctx."""
     if target_tokens <= 128:
         return PROSE_PROMPT
     lines = [
-        "Below is a system telemetry log. Read all entries carefully, then answer the question at the end."
+        "Below is a sequence of numbered system notes. Read them carefully and answer the final question."
     ]
-    n_lines = max(1, (target_tokens - 60) // 14)
+    # Plain English sentences tokenize consistently at ~18 tokens/line across BPE vocabularies.
+    n_lines = max(1, (target_tokens - 80) // 18)
+    topics = ("memory", "cache", "shader", "queue", "buffer", "dispatch", "kernel", "thread")
     for i in range(n_lines):
-        v1 = (i * 7919 + 104729) % 99991
-        v2 = (i * 3571 + 4129) % 10000
-        lines.append(f"entry_{i:04d}: node=wk{(i % 19) + 1:02d} lat_us={v1} bw_mb={v2} queue={i % 7} ok")
+        t = topics[i % len(topics)]
+        lines.append(
+            f"Note {i + 1}: the {t} pipeline reported steady latency across worker {((i * 7) % 16) + 1} with normal throughput."
+        )
     lines.append(
         "Summarize the architectural reasons why decode throughput drops as KV cache length increases "
         "on discrete Vulkan GPUs, referencing attention memory traffic and bandwidth ceilings."
@@ -1385,9 +1420,9 @@ def build_depth_prompt(target_tokens: int) -> str:
 def load_localai_settings(settings_path: Path = SETTINGS_PATH) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "context_size": 8192,
-        "ubatch_size": 256,
+        "ubatch_size": 512,
         "kv_cache_type": "f16",
-        "spec_decode": "ngram-mod",
+        "spec_decode": "none",
         "gpu_layers": "auto",
         "vulkan_device": "Vulkan0",
         "threads": 8,
@@ -1445,22 +1480,31 @@ def _set_bool_flag(args: list[str], names: tuple[str, ...], present: bool) -> li
     return out
 
 
-def build_base_args(settings: dict[str, Any], model_path: str, port: int, mmproj_path: str | None = None) -> list[str]:
+def build_base_args(
+    settings: dict[str, Any],
+    model_path: str,
+    port: int,
+    mmproj_path: str | None = None,
+    *,
+    free_vram_mib: float | None = None,
+) -> list[str]:
     """Build exact LocalAI launch args via interface/server/llama.js when Node is available, else Python equivalent."""
     s_copy = dict(settings)
     s_copy["llama_port"] = int(port)
     node_exe = shutil.which("node")
     llama_js = INTERFACE_DIR / "server" / "llama.js"
     if node_exe and llama_js.exists():
+        opts = {"freeVramMib": free_vram_mib} if free_vram_mib is not None else {}
         script = (
             "const llama = require(process.argv[1]);"
             "const s = JSON.parse(process.argv[2]);"
             "const m = process.argv[3];"
             "const mm = process.argv[4] || null;"
-            "process.stdout.write(JSON.stringify(llama.buildArgs(s, m, mm)));"
+            "const opts = JSON.parse(process.argv[5] || '{}');"
+            "process.stdout.write(JSON.stringify(llama.buildArgs(s, m, mm, opts)));"
         )
         rc, out, _ = _run_cmd(
-            [node_exe, "-e", script, str(llama_js), json.dumps(s_copy), model_path, mmproj_path or ""],
+            [node_exe, "-e", script, str(llama_js), json.dumps(s_copy), model_path, mmproj_path or "", json.dumps(opts)],
             timeout=8.0,
         )
         if rc == 0 and out.strip():
@@ -1499,15 +1543,15 @@ def build_base_args(settings: dict[str, Any], model_path: str, port: int, mmproj
     args.extend(["--jinja", "--checkpoint-min-step", "512"])
     if not mmproj_path:
         args.extend(["--cache-reuse", "256"])
-    spec = str(s_copy.get("spec_decode") if s_copy.get("spec_decode") is not None else "ngram-mod").strip().lower()
+    spec = str(s_copy.get("spec_decode") if s_copy.get("spec_decode") is not None else "none").strip().lower()
     if spec and spec not in ("none", "off", "false"):
         args.extend(["--spec-type", spec])
-    ub = int(s_copy.get("ubatch_size") or 256)
+    ub = int(s_copy.get("ubatch_size") or 512)
     args.extend(["-ub", str(ub)])
     kv = str(s_copy.get("kv_cache_type") or "f16").strip().lower()
     args.extend(["-ctk", kv, "-ctv", kv])
     if auto_ngl:
-        args.extend(["-fit", "on", "-fitc", str(ctx), "-fitt", "512"])
+        args.extend(["-fit", "on", "-fitc", str(ctx), "-fitt", "256"])
     else:
         args.extend(["-fit", "off"])
     return args
@@ -1519,6 +1563,7 @@ def build_variant_matrix(
     *,
     mode: str = "standard",
     only_names: list[str] | None = None,
+    q8_base_args: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Construct controlled A/B variants that isolate each decode lever cleanly."""
     variants: list[dict[str, Any]] = []
@@ -1541,119 +1586,128 @@ def build_variant_matrix(
         elif a in ("-ctv", "--cache-type-v") and i + 1 < len(base_args):
             cur_ctv = base_args[i + 1]
 
-    # 1. Exact current LocalAI defaults
+    has_core_ot = "-ot" in base_args or "--override-tensor" in base_args
+
+    # 1. Exact current LocalAI defaults (includes generic looped-MoE core-first -ot when applicable)
     add(
         "current_defaults",
-        "Exact current LocalAI buildArgs (-fitt 512, -ub 256, ngram-mod)",
+        "Exact current LocalAI buildArgs" + (" (looped-core -ot)" if has_core_ot else ""),
         list(base_args),
         ctk=cur_ctk,
         ctv=cur_ctv,
     )
 
-    # 2. Isolate speculative decoding off
-    a_nospec = _set_or_replace_flag(list(base_args), ("--spec-type",), None)
-    a_nospec = _set_bool_flag(a_nospec, ("--spec-default",), False)
+    # 2. Stock -fit on baseline (strips any -ot and restores -ngl auto -fit on -fitt 256)
+    a_stock = _set_or_replace_flag(list(base_args), ("-ot", "--override-tensor"), None)
+    a_stock = _set_or_replace_flag(a_stock, ("-ngl", "--gpu-layers", "--n-gpu-layers"), "auto")
+    a_stock = _set_or_replace_flag(a_stock, ("-fit", "--fit"), "on")
+    a_stock = _set_or_replace_flag(a_stock, ("-fitt", "--fit-target"), "256")
+    a_stock = _set_or_replace_flag(a_stock, ("--spec-type",), None)
+    a_stock = _set_bool_flag(a_stock, ("--spec-default",), False)
     add(
-        "no_spec",
-        "Current defaults with speculative decoding OFF (isolates ngram-mod impact)",
-        a_nospec,
+        "stock_fit_baseline",
+        "Stock -ngl auto -fit on -fitt 256 (isolates core-first -ot speedup)",
+        a_stock,
         ctk=cur_ctk,
         ctv=cur_ctv,
     )
 
-    # 3. Isolate -fitt 256 vs 512 (with -ub 256, no spec)
-    a_fitt256 = _set_or_replace_flag(list(a_nospec), ("-fitt", "--fit-target"), "256")
+    # 3. Matched Q8_0 KV cache (re-planned with core-first -ot when available so extra core layer can fit)
+    if q8_base_args is not None:
+        a_q8 = list(q8_base_args)
+    else:
+        a_q8 = _set_or_replace_flag(list(base_args), ("-ctk", "--cache-type-k"), "q8_0")
+        a_q8 = _set_or_replace_flag(a_q8, ("-ctv", "--cache-type-v"), "q8_0")
     add(
-        "fitt256_ub256",
-        "-fitt 256 + -ub 256 + f16 KV + no spec (reclaims weight VRAM vs -fitt 512)",
-        a_fitt256,
-        ctk=cur_ctk,
-        ctv=cur_ctv,
-    )
-
-    # 4. Pre-ec9fca4 exact baseline (-fitt 256, default -ub 512, default KV, no spec)
-    a_pre = _set_or_replace_flag(list(a_fitt256), ("-ub", "--ubatch-size"), None)
-    a_pre = _set_or_replace_flag(a_pre, ("-ctk", "--cache-type-k"), None)
-    a_pre = _set_or_replace_flag(a_pre, ("-ctv", "--cache-type-v"), None)
-    add(
-        "pre_change_baseline",
-        "Pre-ec9fca4 exact baseline (-fitt 256, default -ub 512, default f16 KV, no spec)",
-        a_pre,
-        ctk="f16",
-        ctv="f16",
-    )
-
-    # 5. Matched Q8_0 KV cache + -fitt 256 + -ub 256
-    a_q8 = _set_or_replace_flag(list(a_fitt256), ("-ctk", "--cache-type-k"), "q8_0")
-    a_q8 = _set_or_replace_flag(a_q8, ("-ctv", "--cache-type-v"), "q8_0")
-    add(
-        "kv_q8_fitt256",
-        "-ctk q8_0 -ctv q8_0 + -fitt 256 + -ub 256 (halves KV to fit more layers/experts on GPU)",
+        "kv_q8",
+        "-ctk q8_0 -ctv q8_0" + (" + re-planned core-first -ot" if q8_base_args else ""),
         a_q8,
         ctk="q8_0",
         ctv="q8_0",
     )
 
+    # 4. FlashAttention OFF (checks if Vulkan FA shader is slower than standard attn on this GPU/driver)
+    a_nofa = _set_or_replace_flag(list(base_args), ("-fa", "--flash-attn"), "off")
+    a_nofa = _set_or_replace_flag(a_nofa, ("-ctk", "--cache-type-k"), "f16")
+    a_nofa = _set_or_replace_flag(a_nofa, ("-ctv", "--cache-type-v"), "f16")
+    add(
+        "fa_off",
+        "Current defaults with -fa off + f16 KV (checks Vulkan FlashAttention decode overhead)",
+        a_nofa,
+        ctk="f16",
+        ctv="f16",
+    )
+
+    # 5. Thread count check (-t 6 vs default -t 8 on hybrid CPU+GPU)
+    a_t6 = _set_or_replace_flag(list(base_args), ("-t", "--threads"), "6")
+    add(
+        "threads_6",
+        "Current defaults with -t 6 (checks CPU memory-controller / OS contention)",
+        a_t6,
+        ctk=cur_ctk,
+        ctv=cur_ctv,
+    )
+
     if mode != "quick":
-        # 6. --poll 100 for hybrid CPU+GPU layer handoff
-        a_poll = _set_or_replace_flag(list(a_fitt256), ("--poll",), "100")
+        # 6. --poll 100
+        a_poll = _set_or_replace_flag(list(base_args), ("--poll",), "100")
         add(
             "poll100",
-            "-fitt 256 + -ub 256 + --poll 100 (eliminates CPU worker sleep between hybrid layers)",
+            "Current defaults + --poll 100 (eliminates CPU worker sleep between hybrid layers)",
             a_poll,
             ctk=cur_ctk,
             ctv=cur_ctv,
         )
 
-        # 7. Windows ReBAR guard: GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
+        # 7. --op-offload ON vs default --no-op-offload
+        a_op = _set_bool_flag(list(base_args), ("--op-offload", "--no-op-offload"), True)
+        add(
+            "op_offload_on",
+            "Current defaults with --op-offload (verifies --no-op-offload benefit)",
+            a_op,
+            ctk=cur_ctk,
+            ctv=cur_ctv,
+        )
+
+        # 8. -ub 256 vs default -ub 512
+        a_ub256 = _set_or_replace_flag(list(base_args), ("-ub", "--ubatch-size"), "256")
+        add(
+            "ub256",
+            "Current defaults with -ub 256 (checks prefill vs VRAM scratch trade-off)",
+            a_ub256,
+            ctk=cur_ctk,
+            ctv=cur_ctv,
+        )
+
+        # 9. Windows ReBAR guard: GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
         add(
             "vk_no_host_vis_vidmem",
             "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 (prevents WDDM ReBAR system-RAM spill)",
-            list(a_fitt256),
+            list(base_args),
             env={"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM": "1"},
             ctk=cur_ctk,
             ctv=cur_ctv,
         )
 
-        # 8. --no-op-offload (prevents PCIe bouncing of CPU tensors on hybrid/MoE)
-        a_noop = _set_bool_flag(list(a_fitt256), ("--no-op-offload", "--op-offload"), True)
-        add(
-            "no_op_offload",
-            "-fitt 256 + -ub 256 + --no-op-offload (isolates PCIe op-offload overhead)",
-            a_noop,
-            ctk=cur_ctk,
-            ctv=cur_ctv,
-        )
-
-        # 9. Small-draft ngram-mod (8..16 tokens instead of 48..64)
-        a_ng_sm = _set_or_replace_flag(list(a_fitt256), ("--spec-type",), "ngram-mod")
+    if mode == "full":
+        # 10. Small-draft ngram-mod (8..16 tokens)
+        a_ng_sm = _set_or_replace_flag(list(base_args), ("--spec-type",), "ngram-mod")
         a_ng_sm = _set_or_replace_flag(a_ng_sm, ("--spec-ngram-mod-n-match",), "12")
         a_ng_sm = _set_or_replace_flag(a_ng_sm, ("--spec-ngram-mod-n-min",), "8")
         a_ng_sm = _set_or_replace_flag(a_ng_sm, ("--spec-ngram-mod-n-max",), "16")
         add(
             "ngram_small_8_16",
-            "-fitt 256 + -ub 256 + ngram-mod (n_match=12, n_min=8, n_max=16)",
+            "Current defaults + ngram-mod (n_match=12, n_min=8, n_max=16)",
             a_ng_sm,
             ctk=cur_ctk,
             ctv=cur_ctv,
         )
 
-    if mode == "full":
-        # 10. FlashAttention OFF (checks if Vulkan FA shader is slower than standard attn on this GPU/driver)
-        a_nofa = _set_or_replace_flag(list(a_fitt256), ("-fa", "--flash-attn"), "off")
-        add(
-            "fa_off",
-            "-fitt 256 + -ub 256 + -fa off + f16 KV (checks Vulkan FlashAttention decode overhead)",
-            a_nofa,
-            ctk="f16",
-            ctv="f16",
-        )
-
-        # 11. --load-mode none (avoids Windows mmap demand-paging stalls on partial dense offload)
-        a_lm = _set_or_replace_flag(list(a_fitt256), ("-lm", "--load-mode"), "none")
+        # 11. --load-mode none (explicitly check mmap off for dense partial offload)
+        a_lm = _set_or_replace_flag(list(base_args), ("-lm", "--load-mode"), "none")
         add(
             "load_mode_none",
-            "-fitt 256 + -ub 256 + --load-mode none (disables mmap for CPU-resident layers)",
+            "Current defaults + --load-mode none",
             a_lm,
             ctk=cur_ctk,
             ctv=cur_ctv,
@@ -1661,11 +1715,11 @@ def build_variant_matrix(
 
         # 12. Embedded MTP if model supports it
         if model_info.get("has_embedded_mtp"):
-            a_mtp = _set_or_replace_flag(list(a_fitt256), ("--spec-type",), "draft-mtp")
+            a_mtp = _set_or_replace_flag(list(base_args), ("--spec-type",), "draft-mtp")
             a_mtp = _set_or_replace_flag(a_mtp, ("--spec-draft-n-max",), "1")
             add(
                 "draft_mtp",
-                "-fitt 256 + -ub 256 + --spec-type draft-mtp --spec-draft-n-max 1",
+                "Current defaults + --spec-type draft-mtp --spec-draft-n-max 1",
                 a_mtp,
                 ctk=cur_ctk,
                 ctv=cur_ctv,
@@ -1709,6 +1763,9 @@ def run_managed_variant(
 ) -> dict[str, Any]:
     """Spawn llama-server for one variant, wait for /health, run probes, capture full logs, clean up."""
     args = _set_or_replace_flag(list(variant["args"]), ("--port", "-p"), str(port))
+    # Enable verbose startup logging so llama-server 1.1.1+ emits ggml_vulkan/load_tensors buffer splits.
+    if "-v" not in args and "--verbose" not in args:
+        args.append("--verbose")
     env = _build_child_env(server_path, variant.get("env"))
     bin_dir = str(Path(server_path).resolve().parent)
 
@@ -1897,14 +1954,25 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
         return (v.get("code_probe") or {}).get("decode_tok_s") if v else None
 
     cur = by_name.get("current_defaults")
+    stock = by_name.get("stock_fit_baseline")
     ns = by_name.get("no_spec")
     f256 = by_name.get("fitt256_ub256")
-    q8 = by_name.get("kv_q8_fitt256")
+    q8 = by_name.get("kv_q8") or by_name.get("kv_q8_fitt256")
     poll = by_name.get("poll100")
     nohv = by_name.get("vk_no_host_vis_vidmem")
     noop = by_name.get("no_op_offload")
+    op_on = by_name.get("op_offload_on")
     ng_sm = by_name.get("ngram_small_8_16")
     fa_off = by_name.get("fa_off")
+    t6 = by_name.get("threads_6")
+    ub256 = by_name.get("ub256")
+
+    if cur and stock and prose_tps(cur) and prose_tps(stock):
+        delta_pct = ((prose_tps(cur) - prose_tps(stock)) / prose_tps(stock)) * 100.0
+        findings.append(
+            f"CORE-FIRST -OT VS STOCK -FIT: `current_defaults` = {prose_tps(cur):.2f} tok/s vs "
+            f"`stock_fit_baseline` = {prose_tps(stock):.2f} tok/s ({delta_pct:+.1f}%)."
+        )
 
     if cur and ns and prose_tps(cur) and prose_tps(ns):
         delta_pct = ((prose_tps(cur) - prose_tps(ns)) / prose_tps(ns)) * 100.0
@@ -1945,10 +2013,15 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
         best = max(scored, key=lambda v: prose_tps(v) or 0.0)
         brt = best.get("log_runtime") or {}
         broof = best.get("roofline") or {}
-        if (brt.get("cpu_model_mib") or 0) > 10:
+        has_cpu_offload = (brt.get("cpu_model_mib") or 0) > 10 or (broof.get("cpu_read_mib_per_tok") or 0) > 10
+        if has_cpu_offload:
+            cpu_mib_label = (
+                f"{brt['cpu_model_mib']:.0f} MiB weights on CPU ({brt.get('offloaded_layers')}/{brt.get('total_layers')} layers on GPU)"
+                if (brt.get("cpu_model_mib") or 0) > 10
+                else f"~{broof.get('cpu_read_mib_per_tok')} MiB/tok read from CPU RAM (inferred from VRAM delta)"
+            )
             findings.append(
-                f"CPU-RAM BOUND (PARTIAL OFFLOAD): best variant `{best['name']}` still has "
-                f"{brt['cpu_model_mib']:.0f} MiB weights on CPU ({brt.get('offloaded_layers')}/{brt.get('total_layers')} layers on GPU). "
+                f"CPU-RAM BOUND (PARTIAL OFFLOAD): best variant `{best['name']}` has {cpu_mib_label}. "
                 f"All-GPU roofline = {broof.get('all_gpu_roofline_tok_s')} tok/s vs split roofline = {broof.get('split_roofline_tok_s')} tok/s "
                 f"(measured {prose_tps(best):.2f} tok/s, {broof.get('pct_of_split_roofline')}% of split ceiling)."
             )
@@ -1969,7 +2042,7 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
                     f"({v_max / v_tot * 100:.1f}%) during `{best['name']}` decode."
                 )
             gu = (g.get("gpu_util_pct") or {}).get("median")
-            if gu is not None and gu < 55 and (brt.get("cpu_model_mib") or 0) <= 10:
+            if gu is not None and gu < 55 and not has_cpu_offload:
                 findings.append(
                     f"LOW GPU UTILIZATION ({gu:.0f}% median) despite 100% GPU weights: "
                     f"indicates Vulkan dispatch/sync overhead, CPU sampling/driver stall, or MSVC build issue."
@@ -1982,19 +2055,22 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
                     f"(pstates={g.get('pstates')}, throttle={g.get('throttle_reasons')}) — directly cuts decode ceiling!"
                 )
 
-    base_cmp = f256 or ns
+    base_cmp = cur or f256 or ns
     if base_cmp and prose_tps(base_cmp):
         bt = prose_tps(base_cmp) or 1.0
         for label, var in [
             ("Q8_0 KV cache", q8),
+            ("-fa off", fa_off),
+            ("-t 6", t6),
             ("--poll 100", poll),
+            ("--op-offload ON", op_on),
+            ("-ub 256", ub256),
             ("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1", nohv),
             ("--no-op-offload", noop),
-            ("-fa off", fa_off),
         ]:
-            if var and prose_tps(var):
+            if var and var is not base_cmp and prose_tps(var):
                 pct = ((prose_tps(var) - bt) / bt) * 100.0
-                if abs(pct) >= 4.0:
+                if abs(pct) >= 3.0:
                     findings.append(
                         f"{label}: {pct:+.1f}% vs `{base_cmp['name']}` ({prose_tps(var):.2f} vs {bt:.2f} tok/s)."
                     )
@@ -2217,6 +2293,7 @@ def main(argv: list[str] | None = None) -> int:
             model_info, log_rt, hw,
             ctx_pos=int(prose.get("prompt_n") or 128) + int(prose.get("predicted_n") or 0),
             ctk=ctk, ctv=ctk, measured_tok_s=prose.get("decode_tok_s"),
+            gpu_telemetry=prose.get("gpu_telemetry"),
         ) if model_info else {}
         report: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2256,9 +2333,12 @@ def main(argv: list[str] | None = None) -> int:
         model_info = inspect_gguf_model(model_path)
         bench_port = _find_free_port(args.bench_port)
         mode = "full" if args.full else ("quick" if args.quick else "standard")
-        base_args = build_base_args(settings, model_path, bench_port, mmproj_path=args.mmproj)
+        free_vram_mib = (hw.get("nvidia_smi") or {}).get("vram_free_mib")
+        base_args = build_base_args(settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
+        q8_settings = {**settings, "kv_cache_type": "q8_0"}
+        q8_base_args = build_base_args(q8_settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
         only = args.variants.split(",") if args.variants else None
-        variants = build_variant_matrix(base_args, model_info, mode=mode, only_names=only)
+        variants = build_variant_matrix(base_args, model_info, mode=mode, only_names=only, q8_base_args=q8_base_args)
 
         results: list[dict[str, Any]] = []
         for idx, var in enumerate(variants, 1):
@@ -2279,6 +2359,7 @@ def main(argv: list[str] | None = None) -> int:
                     ctk=res["ctk"],
                     ctv=res["ctv"],
                     measured_tok_s=pp.get("decode_tok_s"),
+                    gpu_telemetry=pp.get("gpu_telemetry"),
                 )
                 print(
                     f"           -> prose={pp.get('decode_tok_s')} tok/s, "

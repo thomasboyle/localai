@@ -13,10 +13,10 @@ const DEFAULTS = {
   presence_penalty: 1.5,
   max_tokens: 2048,
   context_size: 8192,
-  ubatch_size: 256, // trims Vulkan compute scratch VRAM without affecting B=1 decode
+  ubatch_size: 512, // avoids splitting prompts across CPU-offloaded MoE layers
   kv_cache_type: 'f16', // matched -ctk/-ctv ('f16' fastest on Vulkan; 'q8_0' halves KV VRAM for tight fits)
-  spec_decode: 'ngram-mod', // zero-VRAM lossless n-gram speculative decoding ('ngram-mod' | 'none')
-  gpu_layers: 'auto', // auto = -ngl auto + -fit (packs whole MoE experts)
+  spec_decode: 'none', // opt-in lossless n-gram speculative decoding ('none' | 'ngram-mod')
+  gpu_layers: 'auto', // auto = -ngl auto + -fit (or core-first -ot on looped MoE)
   vulkan_device: 'Vulkan0', // Vulkan device name passed via --device (empty or 'auto' lets llama-server decide)
   threads: 8,
   llama_server_path: path.join(

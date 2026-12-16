@@ -4,7 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { DATA } = require('./paths');
-const { readGgufMeta } = require('./ggufMeta');
+const { readGgufMeta, planLoopedMoePlacement } = require('./ggufMeta');
 
 const state = {
   child: null,
@@ -656,11 +656,17 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   if (mmprojPath) args.push('--mmproj', mmprojPath);
 
   if (autoNgl) {
-    // Auto mode: let fit pack whole MoE experts into VRAM.
+    // Auto mode: let fit (or looped-core planner) pack whole MoE experts into VRAM.
     extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe'], { dropCpuExpsOt: true });
-    // Fit installs tensor overrides for partial MoE offload; mmap+overrides is slower.
-    if (ggufInfo && ggufInfo.isMoE && !extrasHasFlag(extrasRaw, ['-lm', '--load-mode'])) {
-      extrasRaw.push('--load-mode', 'none');
+    // Fit / partial MoE offload installs tensor overrides; mmap+overrides is slower and
+    // op-offload copies CPU-resident experts over PCIe during prefill/decode.
+    if (ggufInfo && ggufInfo.isMoE) {
+      if (!extrasHasFlag(extrasRaw, ['-lm', '--load-mode'])) {
+        extrasRaw.push('--load-mode', 'none');
+      }
+      if (!extrasHasFlag(extrasRaw, ['--no-op-offload', '--op-offload'])) {
+        extrasRaw.push('--no-op-offload');
+      }
     }
   }
 
@@ -675,20 +681,25 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('--cache-reuse', '256');
   }
 
-  // Zero-VRAM lossless n-gram speculative decoding (skip if disabled or overridden in extra_args).
+  // Opt-in zero-VRAM lossless n-gram speculative decoding (skip if disabled or overridden in extra_args).
   if (!extrasHasFlag(extras, ['--spec-type', '--spec-default'])) {
-    const specDecode = settings.spec_decode == null ? 'ngram-mod' : String(settings.spec_decode).trim().toLowerCase();
+    const specDecode = settings.spec_decode == null ? 'none' : String(settings.spec_decode).trim().toLowerCase();
     if (specDecode && specDecode !== 'none' && specDecode !== 'off' && specDecode !== 'false') {
       extras.push('--spec-type', specDecode);
     }
   }
 
-  // Smaller micro-batch trims Vulkan compute scratch VRAM without affecting B=1 decode.
+  // Micro-batch size (default 512 avoids splitting prompts across CPU-offloaded MoE layers).
+  let effectiveUb = 512;
   if (!extrasHasFlag(extras, ['-ub', '--ubatch-size'])) {
-    const ub = settings.ubatch_size == null ? 256 : Number(settings.ubatch_size);
+    const ub = settings.ubatch_size == null ? 512 : Number(settings.ubatch_size);
     if (Number.isInteger(ub) && ub > 0) {
+      effectiveUb = ub;
       extras.push('-ub', String(ub));
     }
+  } else {
+    const parsedUb = Number(extrasGetFlagValue(extras, ['-ub', '--ubatch-size']));
+    if (Number.isInteger(parsedUb) && parsedUb > 0) effectiveUb = parsedUb;
   }
 
   // Matched KV cache types aligned with the UI/models fit estimator (default f16/f16 on Vulkan).
@@ -700,8 +711,47 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('-ctv', ctv);
   }
 
+  // Generic looped-MoE core-first placement: stock -fit ignores loop_count > 1 and
+  // aborts when -ot is set, so when a looped MoE model exceeds free VRAM, compute an
+  // exact -ot plan that fills VRAM with contiguous looped-core experts first.
+  const userHasOt = extrasHasFlag(extras, ['-ot', '--override-tensor']);
+  const freeVramMib = opts && opts.freeVramMib != null ? Number(opts.freeVramMib) : null;
+  const fittOverride = Number(extrasGetFlagValue(extras, ['-fitt', '--fit-target']));
+  const fitTargetMib = Number.isFinite(fittOverride) && fittOverride > 0 ? fittOverride : 256;
+  let loopPlan = null;
+  if (autoNgl && !userHasOt && ggufInfo && freeVramMib != null && freeVramMib > 0) {
+    let fileSizeBytes = opts && opts.fileSizeBytes != null ? Number(opts.fileSizeBytes) : null;
+    if (fileSizeBytes == null && modelPath) {
+      try { fileSizeBytes = fs.statSync(modelPath).size; } catch { /* ignore */ }
+    }
+    loopPlan = planLoopedMoePlacement(ggufInfo, {
+      freeVramMib,
+      ctx,
+      ctk,
+      ctv,
+      ubatchSize: effectiveUb,
+      fitTargetMib,
+      fileSizeBytes,
+    });
+  }
+
   // Inject / normalize fit policy for auto offload.
-  if (autoNgl) {
+  if (loopPlan) {
+    const nglIdx = args.indexOf('-ngl');
+    if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
+    for (const ov of loopPlan.overrides) {
+      extras.push('-ot', ov);
+    }
+    if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
+      extras.push('-fit', 'off');
+    } else {
+      for (let i = 0; i < extras.length; i++) {
+        if ((extras[i] === '-fit' || extras[i] === '--fit') && i + 1 < extras.length) {
+          extras[i + 1] = 'off';
+        }
+      }
+    }
+  } else if (autoNgl) {
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'on');
     } else {
@@ -722,7 +772,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       }
     }
     if (!extrasHasFlag(extras, ['-fitt', '--fit-target'])) {
-      extras.push('-fitt', '512');
+      extras.push('-fitt', '256');
     }
   } else {
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
@@ -940,7 +990,9 @@ async function selectModel(settings, modelPath, mmprojPath) {
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
     const childEnv = buildChildEnv(process.env, binDir);
-    const args = buildArgs(settings, modelPath, mmprojPath);
+    const args = buildArgs(settings, modelPath, mmprojPath, {
+      freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
+    });
     const runtime = createRuntimeState(preLaunchVram);
     state.runtime = runtime;
 

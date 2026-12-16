@@ -152,47 +152,62 @@ def test_parse_vulkan_log_and_roofline_split_vs_full() -> None:
 def test_variant_matrix_and_findings_report() -> None:
     base = [
         "-m", "/models/m.gguf", "--host", "127.0.0.1", "--port", "8091",
-        "-c", "8192", "-ngl", "auto", "-t", "8", "--metrics", "--no-ui",
+        "-c", "8192", "-ngl", "999", "-t", "8", "--metrics", "--no-ui",
         "-fa", "on", "--device", "Vulkan0", "-np", "1", "--jinja",
-        "--spec-type", "ngram-mod", "-ub", "256", "-ctk", "f16", "-ctv", "f16",
-        "-fit", "on", "-fitc", "8192", "-fitt", "512",
+        "--load-mode", "none", "--no-op-offload",
+        "-ub", "512", "-ctk", "f16", "-ctv", "f16",
+        "-ot", "^blk\\.(0|1|2)\\.ffn_.*_exps\\.=CPU",
+        "-fit", "off",
     ]
     variants = pvd.build_variant_matrix(base, {"has_embedded_mtp": True}, mode="full")
     by_name = {v["name"]: v for v in variants}
-    assert {"current_defaults", "no_spec", "fitt256_ub256", "pre_change_baseline", "kv_q8_fitt256",
-            "poll100", "vk_no_host_vis_vidmem", "no_op_offload", "ngram_small_8_16",
-            "fa_off", "load_mode_none", "draft_mtp"}.issubset(by_name.keys())
-    assert "--spec-type" not in by_name["no_spec"]["args"]
-    assert by_name["fitt256_ub256"]["args"][by_name["fitt256_ub256"]["args"].index("-fitt") + 1] == "256"
-    assert "-ub" not in by_name["pre_change_baseline"]["args"]
-    assert by_name["kv_q8_fitt256"]["args"][by_name["kv_q8_fitt256"]["args"].index("-ctk") + 1] == "q8_0"
+    assert {"current_defaults", "stock_fit_baseline", "kv_q8", "fa_off", "threads_6",
+            "poll100", "op_offload_on", "ub256", "vk_no_host_vis_vidmem",
+            "ngram_small_8_16", "load_mode_none", "draft_mtp"}.issubset(by_name.keys())
+    assert "-ot" not in by_name["stock_fit_baseline"]["args"]
+    assert by_name["stock_fit_baseline"]["args"][by_name["stock_fit_baseline"]["args"].index("-ngl") + 1] == "auto"
+    assert by_name["stock_fit_baseline"]["args"][by_name["stock_fit_baseline"]["args"].index("-fitt") + 1] == "256"
+    assert by_name["kv_q8"]["args"][by_name["kv_q8"]["args"].index("-ctk") + 1] == "q8_0"
+    assert by_name["fa_off"]["args"][by_name["fa_off"]["args"].index("-fa") + 1] == "off"
+    assert by_name["threads_6"]["args"][by_name["threads_6"]["args"].index("-t") + 1] == "6"
     assert by_name["vk_no_host_vis_vidmem"]["env"]["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"] == "1"
 
-    # Verify automated root-cause analyzer flags both spec penalty & -fitt 512 eviction.
+    # Verify VRAM-delta fallback infers partial CPU offload when log_runtime has 0/0.
+    inferred_rf = pvd.compute_roofline(
+        {
+            "is_moe": True, "layers": 24, "expert_count": 128, "expert_used": 8,
+            "loop_start": 6, "loop_end": 18, "loop_count": 3,
+            "tensor_bytes": 16 * 1024 ** 3, "non_emb_dense_mib": 1266.0, "routed_experts_mib": 14094.0,
+            "active_weight_bytes_per_token": 3825 * 1024 ** 2,
+            "total_kv_head_layers": 192.0, "key_dim": 128, "val_dim": 128, "sliding_window": 1024,
+        },
+        {"gpu_model_mib": 0.0, "cpu_model_mib": 0.0},
+        {"gpu_peak_bw_gbs": 256.3, "ram_peak_bw_gbs": 51.2, "nvidia_smi": {"vram_used_mib": 850.0, "max_mem_clock_mhz": 4004.0}},
+        ctx_pos=256, ctk="f16", ctv="f16", measured_tok_s=10.2,
+        gpu_telemetry={"vram_used_mib": {"median": 7800.0}, "mem_clock_mhz": {"median": 4455.0}},
+    )
+    assert inferred_rf["inferred_split"] is True
+    assert inferred_rf["cpu_read_mib_per_tok"] > 100.0
+    assert inferred_rf["gpu_peak_bw_gbs"] > 280.0  # reflects OC 4455 MHz VRAM clock
+
+    # Verify automated root-cause analyzer flags core-first -ot gain & full GPU offload cleanly.
     fake_report = {
-        "timestamp": "2026-12-16T14:40:00+00:00",
+        "timestamp": "2026-12-16T15:20:00+00:00",
         "mode": "standard",
         "hardware": {"gpu_name": "GTX 1070 Ti", "gpu_peak_bw_gbs": 256.3, "ram_peak_bw_gbs": 51.2, "nvidia_smi": {"max_mem_clock_mhz": 4004}},
         "model": {"path": "/models/m.gguf", "file_gib": 6.0, "shards": 1, "architecture": "qwen3", "layers": 32, "attention_layers": 32,
-                  "is_hybrid_recurrent": True, "active_weight_mib_per_token": 5500, "active_weight_gib_per_token": 5.37,
+                  "is_hybrid_recurrent": False, "active_weight_mib_per_token": 5500, "active_weight_gib_per_token": 5.37,
                   "non_emb_dense_mib": 5500, "routed_experts_mib": 0, "quant_mib": {"Q4_K": 5500}},
         "variants": [
             {
+                "name": "stock_fit_baseline", "ctk": "f16", "ctv": "f16",
+                "log_runtime": {"offloaded_layers": 28, "total_layers": 32, "gpu_model_mib": 4900, "cpu_model_mib": 600, "gpu_kv_mib": 512, "gpu_compute_mib": 240},
+                "prose_probe": {"decode_tok_s": 10.2, "itl_ms": {"p50": 98.0, "p99": 104.0}},
+                "code_probe": {"decode_tok_s": 10.0},
+                "roofline": {"split_roofline_tok_s": 25.0, "pct_of_split_roofline": 40.8, "all_gpu_roofline_tok_s": 44.0},
+            },
+            {
                 "name": "current_defaults", "ctk": "f16", "ctv": "f16",
-                "log_runtime": {"offloaded_layers": 28, "total_layers": 32, "gpu_model_mib": 4900, "cpu_model_mib": 600, "gpu_kv_mib": 512, "gpu_compute_mib": 240},
-                "prose_probe": {"decode_tok_s": 8.7, "itl_ms": {"p50": 110.0, "p99": 250.0}},
-                "code_probe": {"decode_tok_s": 9.5},
-                "roofline": {"split_roofline_tok_s": 30.0, "pct_of_split_roofline": 29.0, "all_gpu_roofline_tok_s": 44.0},
-            },
-            {
-                "name": "no_spec", "ctk": "f16", "ctv": "f16",
-                "log_runtime": {"offloaded_layers": 28, "total_layers": 32, "gpu_model_mib": 4900, "cpu_model_mib": 600, "gpu_kv_mib": 512, "gpu_compute_mib": 240},
-                "prose_probe": {"decode_tok_s": 18.2, "itl_ms": {"p50": 54.0, "p99": 62.0}},
-                "code_probe": {"decode_tok_s": 18.0},
-                "roofline": {"split_roofline_tok_s": 30.0, "pct_of_split_roofline": 60.7, "all_gpu_roofline_tok_s": 44.0},
-            },
-            {
-                "name": "fitt256_ub256", "ctk": "f16", "ctv": "f16",
                 "log_runtime": {"offloaded_layers": 32, "total_layers": 32, "gpu_model_mib": 5500, "cpu_model_mib": 0, "gpu_kv_mib": 512, "gpu_compute_mib": 240},
                 "prose_probe": {"decode_tok_s": 39.5, "itl_ms": {"p50": 25.1, "p99": 28.0},
                                 "gpu_telemetry": {"sample_count": 5, "gpu_util_pct": {"median": 96.0}, "mem_clock_mhz": {"median": 3802.0}, "vram_used_mib": {"max": 6800.0}, "vram_total_mib": 8192.0}},
@@ -204,19 +219,18 @@ def test_variant_matrix_and_findings_report() -> None:
             {"actual_prompt_tokens": 128, "prefill_tok_s": 400.0, "decode_tok_s": 39.5, "itl_p50_ms": 25.1, "itl_p99_ms": 28.0},
             {"actual_prompt_tokens": 4128, "prefill_tok_s": 360.0, "decode_tok_s": 30.0, "itl_p50_ms": 33.1, "itl_p99_ms": 36.0},
         ],
-        "depth_sweep_variant": "fitt256_ub256",
+        "depth_sweep_variant": "current_defaults",
     }
     findings = pvd.analyze_bottlenecks(fake_report)
     joined = "\n".join(findings)
-    assert "SPEC DECODE PENALTY" in joined
-    assert "FITT-512 EVICTION" in joined
+    assert "CORE-FIRST -OT VS STOCK -FIT" in joined
     assert "FULL GPU OFFLOAD" in joined
     assert "CONTEXT DEPTH SCALING" in joined
 
     fake_report["findings"] = findings
     md = pvd.render_markdown_report(fake_report)
     assert "# LocalAI Vulkan Decode Roofline Profile" in md
-    assert "`fitt256_ub256`" in md
+    assert "`current_defaults`" in md
     assert "39.50" in md
 
 

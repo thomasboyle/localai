@@ -4,6 +4,43 @@ const path = require('path');
 
 const GGUF_FIXED_SIZES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
+// GGML tensor type id -> [blockSize, typeSizeBytes] for exact header-only tensor byte accounting.
+const GGML_TYPE_SIZES = {
+  0: [1, 4],     // F32
+  1: [1, 2],     // F16
+  2: [32, 18],   // Q4_0
+  3: [32, 20],   // Q4_1
+  6: [32, 22],   // Q5_0
+  7: [32, 24],   // Q5_1
+  8: [32, 34],   // Q8_0
+  9: [32, 36],   // Q8_1
+  10: [256, 84],  // Q2_K
+  11: [256, 110], // Q3_K
+  12: [256, 144], // Q4_K
+  13: [256, 176], // Q5_K
+  14: [256, 210], // Q6_K
+  15: [256, 292], // Q8_K
+  16: [256, 66],  // IQ2_XXS
+  17: [256, 74],  // IQ2_XS
+  18: [256, 98],  // IQ3_XXS
+  19: [256, 50],  // IQ1_S
+  20: [32, 18],   // IQ4_NL
+  21: [256, 110], // IQ3_S
+  22: [256, 82],  // IQ2_S
+  23: [256, 136], // IQ4_XS
+  24: [1, 1],     // I8
+  25: [1, 2],     // I16
+  26: [1, 4],     // I32
+  27: [1, 8],     // I64
+  28: [1, 8],     // F64
+  29: [256, 56],  // IQ1_M
+  30: [1, 2],     // BF16
+  34: [256, 54],  // TQ1_0
+  35: [256, 66],  // TQ2_0
+  39: [32, 17],   // MXFP4
+  40: [16, 9],    // NVFP4
+};
+
 const META_CACHE_MAX = 64;
 const metaCache = new Map(); // resolvedPath -> { size, mtimeMs, meta }
 
@@ -184,11 +221,85 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
     const sharedExpertFfn = num(kv[p + 'expert_shared_feed_forward_length']);
     const nHead = num(kv[p + 'attention.head_count']);
     const nHeadKv = kv[p + 'attention.head_count_kv'];
+    const keyLength = num(kv[p + 'attention.key_length']);
+    const valueLength = num(kv[p + 'attention.value_length']);
+    const slidingWindow = num(kv[p + 'attention.sliding_window']);
+    const slidingWindowPattern = kv[p + 'attention.sliding_window_pattern']
+      ?? kv[p + 'attention.full_attention_interval']
+      ?? kv[p + 'full_attention_interval']
+      ?? null;
     const ctxLen = num(kv[p + 'context_length']);
     const loopStart = num(kv[p + 'loop.start'] ?? kv[p + 'loop_start']);
     const loopEnd = num(kv[p + 'loop.end'] ?? kv[p + 'loop_end']);
     const loopCount = num(kv[p + 'loop.count'] ?? kv[p + 'loop_count']);
     const isMoE = Boolean(expertCount && expertCount > 0);
+
+    // Optional tensor-table scan (header only) for exact dense vs per-layer MoE expert byte accounting.
+    let tensorLayout = null;
+    if (nTensors > 0 && nTensors <= 65536) {
+      try {
+        let totalTensorBytes = 0;
+        let embeddingBytes = 0;
+        let outputHeadBytes = 0;
+        let mtpBytes = 0;
+        let routedExpertsBytes = 0;
+        const perLayerExpertBytes = {};
+        let parsedTensors = 0;
+        for (let i = 0; i < nTensors; i++) {
+          const tname = readStr();
+          if (o + 4 > n) ensure(4);
+          const nDims = buf.readUInt32LE(o); o += 4;
+          if (nDims > 8) throw new Error('invalid tensor dims');
+          if (o + nDims * 8 + 12 > n) ensure(nDims * 8 + 12);
+          let nElems = 1;
+          for (let d = 0; d < nDims; d++) {
+            nElems *= readU64LE(buf, o);
+            o += 8;
+          }
+          const ttype = buf.readUInt32LE(o); o += 4;
+          o += 8; // tensor data offset
+          const ti = GGML_TYPE_SIZES[ttype];
+          const bytes = ti ? Math.ceil(nElems / ti[0]) * ti[1] : 0;
+          totalTensorBytes += bytes;
+          parsedTensors++;
+          const low = tname.toLowerCase();
+          if (low.includes('.nextn.') || low.startsWith('nextn.')) {
+            mtpBytes += bytes;
+          } else if (low.includes('token_embd') || low === 'embd.weight') {
+            embeddingBytes += bytes;
+          } else if (low === 'output.weight' || low === 'lm_head.weight' || low.startsWith('output.')) {
+            outputHeadBytes += bytes;
+          } else if (low.includes('_exps') || low.includes('.experts.')) {
+            routedExpertsBytes += bytes;
+            const lm = /^blk\.(\d+)\./i.exec(tname);
+            if (lm) {
+              const li = Number(lm[1]);
+              perLayerExpertBytes[li] = (perLayerExpertBytes[li] || 0) + bytes;
+            }
+          }
+        }
+        if (parsedTensors === nTensors && totalTensorBytes > 0) {
+          const mib = (b) => Math.round((b / (1024 * 1024)) * 100) / 100;
+          const perLayerExpertMib = {};
+          for (const [k, v] of Object.entries(perLayerExpertBytes)) {
+            perLayerExpertMib[k] = mib(v);
+          }
+          const denseNonEmbBytes = Math.max(0, totalTensorBytes - embeddingBytes - mtpBytes - routedExpertsBytes);
+          tensorLayout = {
+            totalTensorMib: mib(totalTensorBytes),
+            embeddingMib: mib(embeddingBytes),
+            outputHeadMib: mib(outputHeadBytes),
+            hasSeparateOutputHead: outputHeadBytes > 0,
+            denseNonEmbMib: mib(denseNonEmbBytes),
+            routedExpertsMib: mib(routedExpertsBytes),
+            perLayerExpertMib,
+          };
+        }
+      } catch {
+        // Synthetic or truncated header without tensor descriptors: keep KV metadata only.
+        tensorLayout = null;
+      }
+    }
 
     const result = {
       version,
@@ -206,11 +317,16 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
       expertSharedFeedForwardLength: sharedExpertFfn,
       headCount: nHead,
       headCountKv: nHeadKv,
+      keyLength,
+      valueLength,
+      slidingWindow,
+      slidingWindowPattern,
       contextLength: ctxLen,
       loopStart,
       loopEnd,
       loopCount,
       isMoE,
+      tensorLayout,
       parameterCount: num(kv['general.parameter_count']),
     };
 
@@ -265,7 +381,9 @@ function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
     layers += (meta.loopCount - 1) * (meta.loopEnd - meta.loopStart);
   }
   const nHead = meta.headCount;
-  const headDim = Math.max(1, Math.round(meta.embeddingLength / nHead));
+  const fallbackHeadDim = Math.max(1, Math.round(meta.embeddingLength / nHead));
+  const keyDim = meta.keyLength || fallbackHeadDim;
+  const valDim = meta.valueLength || keyDim;
   let nKv = meta.headCountKv;
   if (Array.isArray(nKv)) {
     nKv = nKv.reduce((a, b) => a + Number(b || 0), 0) / nKv.length;
@@ -279,9 +397,138 @@ function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
     if (s.includes('f32')) return 4;
     return 2; // f16/bf16 default
   };
-  const k = layers * nKv * headDim * ctx * bytesType(ctk);
-  const v = layers * nKv * headDim * ctx * bytesType(ctv);
+  let effCtx = ctx;
+  if (meta.slidingWindow && meta.slidingWindow > 0 && meta.slidingWindow < ctx) {
+    let fullFrac = 0.25;
+    if (Array.isArray(meta.slidingWindowPattern) && meta.slidingWindowPattern.length > 0) {
+      const swaCount = meta.slidingWindowPattern.filter(Boolean).length;
+      fullFrac = Math.max(0, 1 - swaCount / meta.slidingWindowPattern.length);
+    } else if (typeof meta.slidingWindowPattern === 'number' && meta.slidingWindowPattern > 1) {
+      fullFrac = 1 / meta.slidingWindowPattern;
+    }
+    effCtx = fullFrac * ctx + (1 - fullFrac) * meta.slidingWindow;
+  }
+  const k = layers * nKv * keyDim * effCtx * bytesType(ctk);
+  const v = layers * nKv * valDim * effCtx * bytesType(ctv);
   return Math.round((k + v) / (1024 * 1024));
+}
+
+/**
+ * Plan core-first GPU expert placement for any looped MoE GGUF (loopCount > 1)
+ * whose full weights exceed free VRAM. Looped core layers execute `loopCount`x
+ * per token, so placing their experts on GPU before 1x outer layers yields up to
+ * `loopCount`x more decode speedup per MiB of VRAM.
+ *
+ * Returns null when the model is not a looped MoE, already fits 100% in VRAM,
+ * or free VRAM is unknown (caller falls back to `-ngl auto -fit on`).
+ */
+function planLoopedMoePlacement(meta, opts = {}) {
+  if (!meta || !meta.isMoE || !meta.layers || !meta.expertCount) return null;
+  if (!meta.loopCount || meta.loopCount <= 1 || meta.loopStart == null || meta.loopEnd == null) return null;
+  const loopStart = Math.max(0, Math.floor(meta.loopStart));
+  const loopEnd = Math.min(meta.layers, Math.floor(meta.loopEnd));
+  const coreCount = loopEnd - loopStart;
+  if (coreCount <= 0 || coreCount >= meta.layers) return null;
+
+  const freeVramMib = Number(opts.freeVramMib);
+  if (!Number.isFinite(freeVramMib) || freeVramMib <= 0) return null;
+
+  const ctx = Number(opts.ctx) || 8192;
+  const ctk = opts.ctk || 'f16';
+  const ctv = opts.ctv || 'f16';
+  const ubatchSize = Number(opts.ubatchSize) || 512;
+  const fitTargetMib = Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 256;
+  const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
+  const computeAndDriverMib = Math.round(380 + (Math.min(2048, ubatchSize) / 512) * 50);
+
+  const layout = meta.tensorLayout;
+  let denseNonEmbMib;
+  let embeddingMib;
+  let hasSeparateOutputHead;
+  let perLayerMib;
+  if (layout && layout.routedExpertsMib > 0) {
+    denseNonEmbMib = layout.denseNonEmbMib;
+    embeddingMib = layout.embeddingMib || 0;
+    hasSeparateOutputHead = Boolean(layout.hasSeparateOutputHead);
+    const avgLayer = layout.routedExpertsMib / meta.layers;
+    perLayerMib = (i) => Number(layout.perLayerExpertMib?.[i]) || avgLayer;
+  } else if (opts.fileSizeBytes && opts.fileSizeBytes > 0) {
+    const fileMib = opts.fileSizeBytes / (1024 * 1024);
+    const expertFrac = meta.expertFeedForwardLength ? 0.85 : 0.8;
+    const avgLayer = (fileMib * expertFrac) / meta.layers;
+    denseNonEmbMib = fileMib * (1 - expertFrac);
+    embeddingMib = 0;
+    hasSeparateOutputHead = false;
+    perLayerMib = () => avgLayer;
+  } else {
+    return null;
+  }
+
+  let totalExpertsMib = 0;
+  for (let i = 0; i < meta.layers; i++) totalExpertsMib += perLayerMib(i);
+
+  // If the whole model fits in VRAM, let stock -ngl auto -fit on place 100% on GPU.
+  const fullGpuNeedMib = denseNonEmbMib + embeddingMib + totalExpertsMib + kvMib + computeAndDriverMib + fitTargetMib;
+  if (fullGpuNeedMib <= freeVramMib) return null;
+
+  const baseBudgetWithEmb = freeVramMib - fitTargetMib - computeAndDriverMib - kvMib - denseNonEmbMib - embeddingMib;
+  const baseBudgetNoEmb = baseBudgetWithEmb + embeddingMib;
+
+  const packCoreCount = (budget) => {
+    let used = 0;
+    let count = 0;
+    for (let i = loopStart; i < loopEnd; i++) {
+      const sz = perLayerMib(i);
+      if (used + sz <= budget) {
+        used += sz;
+        count++;
+      } else {
+        break;
+      }
+    }
+    return { count, used };
+  };
+
+  const withEmb = packCoreCount(baseBudgetWithEmb);
+  const withoutEmb = (hasSeparateOutputHead && embeddingMib > 0) ? packCoreCount(baseBudgetNoEmb) : withEmb;
+  // Offload untied token_embd.weight (1-row lookup/tok, ~0.001 ms) to CPU when it fits an extra looped-core layer.
+  const offloadEmbeddingToCpu = hasSeparateOutputHead && embeddingMib > 0 && withoutEmb.count > withEmb.count;
+  const chosen = offloadEmbeddingToCpu ? withoutEmb : withEmb;
+  if (chosen.count <= 0) return null;
+
+  const coreLayersGpu = [];
+  for (let i = loopStart; i < loopStart + chosen.count; i++) coreLayersGpu.push(i);
+  const gpuSet = new Set(coreLayersGpu);
+  const cpuExpertLayers = [];
+  for (let i = 0; i < meta.layers; i++) {
+    if (!gpuSet.has(i)) cpuExpertLayers.push(i);
+  }
+
+  const overrides = [];
+  if (offloadEmbeddingToCpu) {
+    overrides.push('^token_embd\\.weight$=CPU');
+  }
+  if (cpuExpertLayers.length > 0) {
+    overrides.push(`^blk\\.(${cpuExpertLayers.join('|')})\\.ffn_.*_exps\\.=CPU`);
+  }
+
+  const projectedGpuMib = Math.round(
+    denseNonEmbMib + (offloadEmbeddingToCpu ? 0 : embeddingMib) + chosen.used + kvMib + computeAndDriverMib
+  );
+
+  return {
+    loopStart,
+    loopEnd,
+    loopCount: meta.loopCount,
+    coreLayersGpu,
+    cpuExpertLayers,
+    offloadEmbeddingToCpu,
+    overrides,
+    kvMib,
+    computeAndDriverMib,
+    projectedGpuMib,
+    freeVramMib: Math.round(freeVramMib),
+  };
 }
 
 /**
@@ -294,7 +541,7 @@ function estimateMoeGpuFit(meta, fileSizeBytes, opts = {}) {
   const ctx = opts.contextSize || 32768;
   const ctk = opts.ctk || 'f16';
   const ctv = opts.ctv || 'f16';
-  const computeMarginMib = opts.computeMarginMib || 512;
+  const computeMarginMib = opts.computeMarginMib || 256;
   const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
   const bpw = bytesPerWeightFromName(opts.fileName || '');
 
@@ -348,6 +595,7 @@ module.exports = {
   readGgufMeta,
   estimateKvMib,
   estimateMoeGpuFit,
+  planLoopedMoePlacement,
   summarizeModel,
   bytesPerWeightFromName,
   clearCache,

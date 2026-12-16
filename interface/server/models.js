@@ -48,7 +48,7 @@ function pairMmproj(files, opts = {}) {
   const ctk = opts.ctk || 'f16';
   const ctv = opts.ctv || 'f16';
   const vramMib = Number(opts.vramMib) || 8192;
-  const computeMarginMib = Number(opts.computeMarginMib) || 512;
+  const computeMarginMib = Number(opts.computeMarginMib) || 256;
 
   return models.map((m) => {
     const base = m.name.replace(/\.gguf$/i, '').toLowerCase();

@@ -225,8 +225,8 @@ describe('llama Vulkan launch environment & args', () => {
   it('defaults to the Vulkan llama-server build and Vulkan0 device with no model-specific overrides', () => {
     assert.match(DEFAULTS.llama_server_path, /llama\.cpp[\\/]+build-vulkan[\\/]+bin[\\/]+llama-server(?:\.exe)?$/);
     assert.equal(DEFAULTS.vulkan_device, 'Vulkan0');
-    assert.equal(DEFAULTS.spec_decode, 'ngram-mod');
-    assert.equal(DEFAULTS.ubatch_size, 256);
+    assert.equal(DEFAULTS.spec_decode, 'none');
+    assert.equal(DEFAULTS.ubatch_size, 512);
     assert.equal(DEFAULTS.kv_cache_type, 'f16');
     assert.equal('twil_parallel_single_stream' in DEFAULTS, false);
     assert.equal('twil_ambr' in DEFAULTS, false);
@@ -243,27 +243,93 @@ describe('llama Vulkan launch environment & args', () => {
       assert.equal(args[args.indexOf('-ngl') + 1], 'auto');
       assert.equal(args[args.indexOf('-fit') + 1], 'on');
       assert.equal(args[args.indexOf('-fitc') + 1], '8192');
-      assert.equal(args[args.indexOf('-fitt') + 1], '512');
-      assert.equal(args[args.indexOf('-ub') + 1], '256');
+      assert.equal(args[args.indexOf('-fitt') + 1], '256');
+      assert.equal(args[args.indexOf('-ub') + 1], '512');
       assert.equal(args[args.indexOf('-ctk') + 1], 'f16');
       assert.equal(args[args.indexOf('-ctv') + 1], 'f16');
       assert.equal(args[args.indexOf('-fa') + 1], 'on');
       assert.equal(args[args.indexOf('--checkpoint-min-step') + 1], '512');
       assert.equal(args[args.indexOf('--cache-reuse') + 1], '256');
-      assert.equal(args[args.indexOf('--spec-type') + 1], 'ngram-mod');
+      assert.equal(args.includes('--spec-type'), false);
     }
 
-    // Speculative decoding can be disabled via setting or overridden cleanly in extra_args (no mixing).
-    const noSpecArgs = llama.buildArgs({ ...DEFAULTS, spec_decode: 'none' }, '/models/m.gguf', null);
-    assert.equal(noSpecArgs.includes('--spec-type'), false);
+    // Speculative decoding can be opted in via setting or overridden cleanly in extra_args (no mixing).
+    const optInSpecArgs = llama.buildArgs({ ...DEFAULTS, spec_decode: 'ngram-mod' }, '/models/m.gguf', null);
+    assert.equal(optInSpecArgs[optInSpecArgs.indexOf('--spec-type') + 1], 'ngram-mod');
 
     const customSpecArgs = llama.buildArgs(
-      { ...DEFAULTS, extra_args: ['--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'] },
+      { ...DEFAULTS, spec_decode: 'ngram-mod', extra_args: ['--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'] },
       '/models/m.gguf',
       null
     );
     assert.equal(customSpecArgs.filter((a) => a === '--spec-type').length, 1);
     assert.equal(customSpecArgs[customSpecArgs.indexOf('--spec-type') + 1], 'draft-mtp');
+
+    // MoE models in auto mode enable --load-mode none and --no-op-offload by default.
+    const moeMeta = {
+      layers: 24, embeddingLength: 2304, headCount: 24, headCountKv: 8, keyLength: 128, valueLength: 128,
+      slidingWindow: 1024, isMoE: true, expertCount: 128, expertUsed: 8,
+    };
+    const moeArgs = llama.buildArgs({ ...DEFAULTS, gpu_layers: 'auto' }, '/models/moe.gguf', null, { meta: moeMeta });
+    assert.equal(moeArgs.includes('--no-op-offload'), true);
+    assert.equal(moeArgs[moeArgs.indexOf('--load-mode') + 1], 'none');
+
+    // Generic looped MoE core-first placement: pins 1x outer experts (and untied token_embd) to CPU
+    // and packs contiguous 3x looped-core layers into VRAM with -ngl 999 -fit off.
+    const perLayer = {};
+    for (let i = 0; i < 24; i++) perLayer[i] = 587.25;
+    const loopedMeta = {
+      ...moeMeta,
+      loopStart: 6,
+      loopEnd: 18,
+      loopCount: 3,
+      tensorLayout: {
+        totalTensorMib: 15830,
+        embeddingMib: 469.32,
+        outputHeadMib: 469.31,
+        hasSeparateOutputHead: true,
+        denseNonEmbMib: 1266.29,
+        routedExpertsMib: 14094.02,
+        perLayerExpertMib: perLayer,
+      },
+    };
+    const loopPlan = ggufMeta.planLoopedMoePlacement(loopedMeta, {
+      freeVramMib: 7204,
+      ctx: 8192,
+      ctk: 'f16',
+      ctv: 'f16',
+      ubatchSize: 512,
+    });
+    assert.ok(loopPlan, 'expected looped-MoE core-first plan');
+    assert.equal(loopPlan.offloadEmbeddingToCpu, true);
+    assert.deepEqual(loopPlan.coreLayersGpu, [6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.equal(loopPlan.cpuExpertLayers.includes(0), true);
+    assert.equal(loopPlan.cpuExpertLayers.includes(23), true);
+    assert.equal(loopPlan.cpuExpertLayers.includes(6), false);
+
+    const loopedArgs = llama.buildArgs(
+      { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
+      '/models/any-looped-moe.gguf',
+      null,
+      { meta: loopedMeta, freeVramMib: 7204 }
+    );
+    assert.equal(loopedArgs[loopedArgs.indexOf('-ngl') + 1], '999');
+    assert.equal(loopedArgs[loopedArgs.indexOf('-fit') + 1], 'off');
+    assert.equal(loopedArgs.includes('--no-op-offload'), true);
+    assert.equal(loopedArgs.includes('^token_embd\\.weight$=CPU'), true);
+    const expsOt = loopedArgs.find((a) => String(a).includes('ffn_.*_exps'));
+    assert.ok(expsOt && expsOt.includes('(0|1|2|3|4|5|14|15|16|17|18|19|20|21|22|23)'));
+
+    // When VRAM easily holds the full looped model, fall back to stock -ngl auto -fit on (100% GPU).
+    const fullVramArgs = llama.buildArgs(
+      { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
+      '/models/any-looped-moe.gguf',
+      null,
+      { meta: loopedMeta, freeVramMib: 24000 }
+    );
+    assert.equal(fullVramArgs[fullVramArgs.indexOf('-ngl') + 1], 'auto');
+    assert.equal(fullVramArgs[fullVramArgs.indexOf('-fit') + 1], 'on');
+    assert.equal(fullVramArgs.includes('-ot'), false);
 
     // Custom ubatch_size / kv_cache_type and explicit extra_args overrides are honored.
     const q8Args = llama.buildArgs(
@@ -285,12 +351,12 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(noFaQ8Args[noFaQ8Args.indexOf('-ctv') + 1], 'f16');
 
     const extraKvUbArgs = llama.buildArgs(
-      { ...DEFAULTS, extra_args: ['--jinja', '-ub', '512', '-fitt', '384', '--cache-type-k=q8_0', '-ctv', 'q8_0'] },
+      { ...DEFAULTS, extra_args: ['--jinja', '-ub', '256', '-fitt', '384', '--cache-type-k=q8_0', '-ctv', 'q8_0'] },
       '/models/m.gguf',
       null
     );
     assert.equal(extraKvUbArgs.filter((a) => a === '-ub').length, 1);
-    assert.equal(extraKvUbArgs[extraKvUbArgs.indexOf('-ub') + 1], '512');
+    assert.equal(extraKvUbArgs[extraKvUbArgs.indexOf('-ub') + 1], '256');
     assert.equal(extraKvUbArgs.filter((a) => a === '-fitt').length, 1);
     assert.equal(extraKvUbArgs[extraKvUbArgs.indexOf('-fitt') + 1], '384');
     assert.equal(extraKvUbArgs.includes('-ctk'), false);
@@ -314,7 +380,7 @@ describe('llama Vulkan launch environment & args', () => {
     const moeFit = ggufMeta.estimateMoeGpuFit(sampleMeta, 8 * 1024 * 1024 * 1024, { contextSize: 8192 });
     assert.equal(moeFit.ctk, 'f16');
     assert.equal(moeFit.ctv, 'f16');
-    assert.equal(moeFit.computeMarginMib, 512);
+    assert.equal(moeFit.computeMarginMib, 256);
 
     // Setting vulkan_device='auto' omits --device; explicit extra_args -dev/--device overrides default.
     const autoDevArgs = llama.buildArgs({ ...DEFAULTS, vulkan_device: 'auto' }, '/models/m.gguf', null);
@@ -384,6 +450,30 @@ describe('llama Vulkan launch environment & args', () => {
       assert.equal(meta.headCount, 24);
       assert.equal(meta.nTensors, 3);
       assert.equal(meta.isMoE, false);
+      assert.equal(meta.tensorLayout, null);
+
+      // Binary GGUF with full tensor table (including NVFP4 type 40 and untied output head)
+      const moeChunks = [
+        Buffer.from('GGUF', 'utf8'),
+        u32(3), u64(3), u64(4),
+        packStr('general.architecture'), u32(8), packStr('loopmoe'),
+        packStr('loopmoe.block_count'), u32(4), u32(2),
+        packStr('loopmoe.expert_count'), u32(4), u32(8),
+        packStr('loopmoe.expert_used_count'), u32(4), u32(2),
+        // Tensor 1: token_embd.weight [1024, 1024] Q8_0 (type 8)
+        packStr('token_embd.weight'), u32(2), u64(1024), u64(1024), u32(8), u64(0),
+        // Tensor 2: output.weight [1024, 1024] Q8_0 (type 8)
+        packStr('output.weight'), u32(2), u64(1024), u64(1024), u32(8), u64(1024),
+        // Tensor 3: blk.1.ffn_gate_exps.weight [1024, 1024, 8] NVFP4 (type 40: 9 B / 16 elems)
+        packStr('blk.1.ffn_gate_exps.weight'), u32(3), u64(1024), u64(1024), u64(8), u32(40), u64(2048),
+      ];
+      const fMoe = path.join(tmp, 'loopmoe.gguf');
+      fs.writeFileSync(fMoe, Buffer.concat(moeChunks));
+      const moeMeta = ggufMeta.readGgufMeta(fMoe, 1024 * 1024);
+      assert.equal(moeMeta.isMoE, true);
+      assert.ok(moeMeta.tensorLayout);
+      assert.equal(moeMeta.tensorLayout.hasSeparateOutputHead, true);
+      assert.equal(moeMeta.tensorLayout.perLayerExpertMib[1], 4.5);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

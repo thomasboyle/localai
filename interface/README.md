@@ -30,27 +30,39 @@ with `glslc` on `PATH` / `VULKAN_SDK`):
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp.git
-cmake -S llama.cpp -B llama.cpp/build-vulkan -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
+cmake -S llama.cpp -B llama.cpp/build-vulkan -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build llama.cpp/build-vulkan --config Release --target llama-server
 ```
 
-On Windows with Visual Studio multi-config generators, either pass `-G Ninja` so the binary
-lands in `llama.cpp/build-vulkan/bin/llama-server.exe` (the default **llama-server path**),
-or set **Customize > llama-server path** to `llama.cpp\build-vulkan\bin\Release\llama-server.exe`.
+On Windows, prefer **LLVM/Clang (`clang-cl` + Ninja)** over MSVC for substantially faster
+AVX2/FMA CPU fallback kernels on partially-offloaded MoE models (especially `NVFP4`/quantized
+experts), and so the binary lands directly in `llama.cpp/build-vulkan/bin/llama-server.exe`:
+
+```powershell
+cmake -S llama.cpp -B llama.cpp/build-vulkan -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build llama.cpp/build-vulkan --target llama-server
+```
+
+If you build with Visual Studio multi-config generators instead, set **Customize > llama-server path**
+to `llama.cpp\build-vulkan\bin\Release\llama-server.exe`.
 
 - **Device selection**: LocalAI launches `llama-server` with `--device Vulkan0` by default
   (configurable via **Customize > Vulkan device**; set to `auto` to let `llama-server` choose,
   or `Vulkan1`, `none`, etc.). Run `llama-server --list-devices` to inspect available Vulkan GPUs.
-- **Auto offload**: With **GPU offload** set to `auto`, LocalAI passes `-ngl auto -fit on -fitt 512 -ub 256`
-  so `llama-server` trims Vulkan compute scratch VRAM and keeps a safer Windows WDDM headroom margin while
-  fitting dense layers and MoE experts into available Vulkan VRAM.
+- **Auto offload**: With **GPU offload** set to `auto`, LocalAI passes `-ngl auto -fit on -fitt 256 -ub 512`
+  so `llama-server` maximizes GPU weight placement without splitting prompts across CPU-offloaded MoE
+  layers, and automatically adds `--load-mode none --no-op-offload` for MoE models.
+- **Looped MoE core-first placement**: For any looped MoE GGUF (`loop.count > 1`) whose weights exceed
+  free VRAM, LocalAI reads the GGUF header and tensor layout to pin 1× outer routed experts (and untied
+  `token_embd.weight` when it frees room for an extra core layer) to `CPU` via `-ot`, packing contiguous
+  looped-core (`loop.count`×) expert layers into VRAM first.
 - **KV cache type**: Defaults to matched `-ctk f16 -ctv f16` (fastest decode on Vulkan FlashAttention when
   the model fits in VRAM). Switch **Customize > KV cache type** to `Q8_0` (`-ctk q8_0 -ctv q8_0`) when a
-  model is tight on VRAM or spilling layers/experts to CPU; the model picker's VRAM fit estimate uses the
-  same effective KV type.
-- **Speculative decoding**: Defaults to `--spec-type ngram-mod` (zero-VRAM, lossless n-gram drafting for
-  faster code/tool-call/edit decode). Configurable via **Customize > Speculative decoding** (`Off` disables
-  it, or pass an explicit `--spec-type` in `extra_args` to override).
+  model is tight on VRAM and halving KV unlocks an extra GPU layer/expert; the model picker's VRAM fit
+  estimate uses the same effective KV type.
+- **Speculative decoding**: Defaults to `Off` (`spec_decode: 'none'`) because n-gram drafting can regress
+  decode on hybrid/recurrent or partially-offloaded MoE models. Enable `n-gram mod` via **Customize >
+  Speculative decoding** for repetitive/copy-heavy workloads, or pass `--spec-type` in `extra_args`.
 - **Migrating from an older CUDA settings file**: If `interface/data/settings.json` already
   exists from an earlier CUDA setup, update **Customize > llama-server path** to your
   `build-vulkan` binary and save.

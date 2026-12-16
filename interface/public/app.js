@@ -2407,8 +2407,8 @@ function openSettings() {
             ['q8_0', 'Q8_0 (halves KV VRAM; fits more layers/experts on GPU)'],
           ]
         : [
-            ['ngram-mod', 'n-gram mod (lossless, 0 VRAM)'],
-            ['none', 'Off'],
+            ['none', 'Off (default)'],
+            ['ngram-mod', 'n-gram mod (lossless, 0 VRAM; best for repetitive/copy-heavy prompts)'],
           ];
       for (const [val, text] of options) {
         const opt = document.createElement('option');
@@ -2416,7 +2416,7 @@ function openSettings() {
         opt.textContent = text;
         input.appendChild(opt);
       }
-      const fallback = type === 'kv-cache-type' ? 'f16' : 'ngram-mod';
+      const fallback = type === 'kv-cache-type' ? 'f16' : 'none';
       const cur = String(state.settings?.[key] || fallback);
       input.value = cur;
       if (cur && input.value !== cur) {
