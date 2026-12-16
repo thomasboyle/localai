@@ -1,0 +1,2980 @@
+{
+  "timestamp": "2026-12-16T15:01:10.348011+00:00",
+  "mode": "standard",
+  "settings_used": {
+    "context_size": 8192,
+    "threads": 8,
+    "vulkan_device": "Vulkan0",
+    "gpu_layers": "auto",
+    "flash_attn": true,
+    "kv_cache_type": "f16",
+    "ubatch_size": 256,
+    "spec_decode": "ngram-mod"
+  },
+  "hardware": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "os": "nt",
+    "python": "3.14.11",
+    "gpu_name": "NVIDIA GeForce GTX 1070 Ti",
+    "gpu_peak_bw_gbs": 256.3,
+    "nvidia_smi": {
+      "name": "NVIDIA GeForce GTX 1070 Ti",
+      "driver_version": "582.78",
+      "vram_total_mib": 8192.0,
+      "vram_free_mib": 7204.0,
+      "vram_used_mib": 857.0,
+      "pcie_gen_cur": "3",
+      "pcie_gen_max": "3",
+      "pcie_width_cur": "16",
+      "pcie_width_max": "16",
+      "max_gr_clock_mhz": 1923.0,
+      "max_mem_clock_mhz": 4004.0,
+      "power_limit_w": 180.0,
+      "pstate": "P0"
+    },
+    "vulkaninfo": {
+      "api_version": "1.4.312",
+      "driver_info": "582.78",
+      "device_name": "NVIDIA GeForce GTX 1070 Ti"
+    },
+    "host": {
+      "cpu_name": "Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz",
+      "physical_cores": 8,
+      "logical_threads": 16,
+      "cpu_max_mhz": 3600,
+      "l3_cache_kb": 16384,
+      "dimm_count": 4,
+      "ram_speed_mts": 3200,
+      "ram_est_channels": 2,
+      "ram_peak_bw_gbs": 51.2,
+      "ram_total_gib": 31.92,
+      "ram_free_gib": 20.49,
+      "os_caption": "Microsoft Windows 11 Pro",
+      "os_version": "10.0.26300",
+      "power_scheme": "Power Scheme GUID: a7c223fd-e761-44a7-b965-77746d255305  (Ultimate Performance)",
+      "wmi_gpus": [
+        {
+          "Name": "NVIDIA GeForce GTX 1070 Ti",
+          "DriverVersion": "32.0.15.8278",
+          "AdapterRAM": 4293918720
+        }
+      ]
+    },
+    "ram_peak_bw_gbs": 51.2,
+    "llama_server": {
+      "path": "D:\\C++\\LocalAI\\localai\\llama.cpp\\build-vulkan\\bin\\Release\\llama-server.exe",
+      "version_lines": [
+        "version: 1.1.1-dev (build 327, commit 45ada8cc3)",
+        "built with MSVC 19.44.35230.0 for x64"
+      ],
+      "compiler": "MSVC",
+      "devices": [
+        "Available devices:",
+        "Vulkan0: NVIDIA GeForce GTX 1070 Ti (8274 MiB, 7500 MiB free)"
+      ]
+    }
+  },
+  "model": {
+    "path": "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "name": "Inkling-2-Mini",
+    "shards": 1,
+    "file_bytes": 16610544608,
+    "file_gib": 15.47,
+    "tensor_bytes": 16598564864,
+    "tensor_count": 744,
+    "architecture": "inkling2_loop",
+    "size_label": "128x1.8B",
+    "layers": 24,
+    "attention_layers": 24,
+    "embedding_length": 2304,
+    "head_count": 24,
+    "head_count_kv_avg": 8.0,
+    "total_kv_head_layers": 192.0,
+    "key_dim": 128,
+    "val_dim": 128,
+    "sliding_window": 1024,
+    "is_hybrid_recurrent": false,
+    "is_moe": true,
+    "expert_count": 128,
+    "expert_used": 8,
+    "has_embedded_mtp": false,
+    "loop_count": 3,
+    "role_mib": {
+      "attention": 660.26,
+      "dense_ffn": 28.27,
+      "embedding": 469.32,
+      "moe_routed_experts": 14094.02,
+      "moe_router": 27.0,
+      "norm": 0.01,
+      "other": 81.44,
+      "output_head": 469.31
+    },
+    "quant_mib": {
+      "NVFP4": 10935.0,
+      "Q8_0": 2968.26,
+      "Q5_K": 1782.0,
+      "F32": 140.71,
+      "BF16": 3.66
+    },
+    "routed_experts_mib": 14094.02,
+    "non_emb_dense_mib": 1266.29,
+    "active_weight_bytes_per_token": 4502927872,
+    "active_weight_mib_per_token": 4294.33,
+    "active_weight_gib_per_token": 4.194
+  },
+  "variants": [
+    {
+      "name": "current_defaults",
+      "description": "Exact current LocalAI buildArgs (-fitt 512, -ub 256, ngram-mod)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "--spec-type",
+        "ngram-mod",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "512",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.56,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 22.5841,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 27.2515,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 21.6967,
+        "llamacpp:predicted_tokens_seconds": 9.57746,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.23.021.512 I slot print_timing: id  0 | task 0 | prompt eval time =    1271.31 ms /    18 tokens (   70.63 ms per token,    14.16 tokens per second)",
+          "0.23.021.520 I slot print_timing: id  0 | task 0 |        eval time =     776.40 ms /     8 tokens (  110.91 ms per token,     9.02 tokens per second)",
+          "0.42.559.374 I slot print_timing: id  0 | task 11 | prompt eval time =    6253.83 ms /    85 tokens (   73.57 ms per token,    13.59 tokens per second)",
+          "0.42.559.382 I slot print_timing: id  0 | task 11 |        eval time =   13213.88 ms /   128 tokens (  104.05 ms per token,     9.61 tokens per second)",
+          "1.10.990.458 I slot print_timing: id  0 | task 142 | prompt eval time =   15063.96 ms /   387 tokens (   38.92 ms per token,    25.69 tokens per second)",
+          "1.10.990.463 I slot print_timing: id  0 | task 142 |        eval time =   13261.21 ms /   128 tokens (  104.42 ms per token,     9.58 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 19472.8,
+        "ttft_ms": 6483.6,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6253.8,
+        "prompt_tok_s": 13.59,
+        "predicted_n": 128,
+        "predicted_ms": 13213.9,
+        "decode_tok_s": 9.61,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 570,
+        "itl_ms": {
+          "min": 97.42,
+          "p10": 100.37,
+          "p50": 103.81,
+          "p90": 107.64,
+          "p99": 110.53,
+          "max": 112.46,
+          "jitter_p99_p50": 1.06,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 154,
+          "gpu_util_pct": {
+            "mean": 50.6,
+            "median": 33.0,
+            "max": 100.0,
+            "min": 24.0
+          },
+          "mem_util_pct": {
+            "mean": 10.5,
+            "median": 12.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7687.4,
+            "median": 7687.0,
+            "max": 7703.0,
+            "min": 7685.0
+          },
+          "vram_free_mib": {
+            "mean": 373.6,
+            "median": 374.0,
+            "max": 376.0,
+            "min": 358.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1810.3,
+            "median": 1911.0,
+            "max": 1911.0,
+            "min": 1683.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 64.9,
+            "median": 64.0,
+            "max": 104.4,
+            "min": 46.3
+          },
+          "temp_c": {
+            "mean": 44.5,
+            "median": 45.0,
+            "max": 46.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000001"
+          ]
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 28375.0,
+        "ttft_ms": 15347.3,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 15064.0,
+        "prompt_tok_s": 25.69,
+        "predicted_n": 128,
+        "predicted_ms": 13261.2,
+        "decode_tok_s": 9.58,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 98.31,
+          "p10": 101.09,
+          "p50": 103.43,
+          "p90": 107.44,
+          "p99": 113.8,
+          "max": 139.38,
+          "jitter_p99_p50": 1.1,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 210,
+          "gpu_util_pct": {
+            "mean": 62.9,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 16.0
+          },
+          "mem_util_pct": {
+            "mean": 9.9,
+            "median": 9.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7730.8,
+            "median": 7737.0,
+            "max": 7761.0,
+            "min": 7687.0
+          },
+          "vram_free_mib": {
+            "mean": 330.2,
+            "median": 324.0,
+            "max": 374.0,
+            "min": 300.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1908.6,
+            "median": 1911.0,
+            "max": 1911.0,
+            "min": 1683.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 70.3,
+            "median": 69.9,
+            "max": 93.0,
+            "min": 44.4
+          },
+          "temp_c": {
+            "mean": 45.3,
+            "median": 45.0,
+            "max": 46.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000001"
+          ]
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 104.06,
+        "unexplained_overhead_ms": 86.41,
+        "effective_bw_gbs": 43.47,
+        "pct_of_split_roofline": 17.0,
+        "pct_of_all_gpu_roofline": 17.0
+      }
+    },
+    {
+      "name": "no_spec",
+      "description": "Current defaults with speculative decoding OFF (isolates ngram-mod impact)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "512",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.59,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 22.0338,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 26.8086,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 22.2386,
+        "llamacpp:predicted_tokens_seconds": 9.73568,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.22.967.528 I slot print_timing: id  0 | task 0 | prompt eval time =    1258.83 ms /    18 tokens (   69.93 ms per token,    14.30 tokens per second)",
+          "0.22.967.534 I slot print_timing: id  0 | task 0 |        eval time =     719.27 ms /     8 tokens (  102.75 ms per token,     9.73 tokens per second)",
+          "0.42.265.766 I slot print_timing: id  0 | task 11 | prompt eval time =    6254.83 ms /    85 tokens (   73.59 ms per token,    13.59 tokens per second)",
+          "0.42.265.776 I slot print_timing: id  0 | task 11 |        eval time =   12986.69 ms /   128 tokens (  102.26 ms per token,     9.78 tokens per second)",
+          "1.09.995.211 I slot print_timing: id  0 | task 142 | prompt eval time =   14525.01 ms /   387 tokens (   37.53 ms per token,    26.64 tokens per second)",
+          "1.09.995.221 I slot print_timing: id  0 | task 142 |        eval time =   13102.66 ms /   128 tokens (  103.17 ms per token,     9.69 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 19264.3,
+        "ttft_ms": 6528.4,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6254.8,
+        "prompt_tok_s": 13.59,
+        "predicted_n": 128,
+        "predicted_ms": 12986.7,
+        "decode_tok_s": 9.78,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 570,
+        "itl_ms": {
+          "min": 97.24,
+          "p10": 99.1,
+          "p50": 101.71,
+          "p90": 105.29,
+          "p99": 109.24,
+          "max": 111.84,
+          "jitter_p99_p50": 1.07,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 153,
+          "gpu_util_pct": {
+            "mean": 50.2,
+            "median": 33.0,
+            "max": 100.0,
+            "min": 20.0
+          },
+          "mem_util_pct": {
+            "mean": 10.7,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7743.1,
+            "median": 7743.0,
+            "max": 7745.0,
+            "min": 7743.0
+          },
+          "vram_free_mib": {
+            "mean": 317.9,
+            "median": 318.0,
+            "max": 318.0,
+            "min": 316.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.8,
+            "median": 73.5,
+            "max": 116.8,
+            "min": 51.3
+          },
+          "temp_c": {
+            "mean": 44.1,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 27665.7,
+        "ttft_ms": 14800.2,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 14525.0,
+        "prompt_tok_s": 26.64,
+        "predicted_n": 128,
+        "predicted_ms": 13102.7,
+        "decode_tok_s": 9.69,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 97.88,
+          "p10": 99.81,
+          "p50": 102.69,
+          "p90": 105.49,
+          "p99": 111.2,
+          "max": 125.08,
+          "jitter_p99_p50": 1.08,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 220,
+          "gpu_util_pct": {
+            "mean": 65.0,
+            "median": 51.0,
+            "max": 100.0,
+            "min": 28.0
+          },
+          "mem_util_pct": {
+            "mean": 9.6,
+            "median": 8.5,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7744.5,
+            "median": 7745.0,
+            "max": 7745.0,
+            "min": 7743.0
+          },
+          "vram_free_mib": {
+            "mean": 316.5,
+            "median": 316.0,
+            "max": 318.0,
+            "min": 316.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1903.6,
+            "median": 1911.0,
+            "max": 1923.0,
+            "min": 1683.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.0,
+            "median": 74.0,
+            "max": 101.1,
+            "min": 44.9
+          },
+          "temp_c": {
+            "mean": 45.5,
+            "median": 45.0,
+            "max": 47.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": [
+            "0x0000000000000001"
+          ]
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 102.25,
+        "unexplained_overhead_ms": 84.6,
+        "effective_bw_gbs": 44.24,
+        "pct_of_split_roofline": 17.3,
+        "pct_of_all_gpu_roofline": 17.3
+      }
+    },
+    {
+      "name": "fitt256_ub256",
+      "description": "-fitt 256 + -ub 256 + f16 KV + no spec (reclaims weight VRAM vs -fitt 512)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.62,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 21.8844,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 26.0113,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 22.3903,
+        "llamacpp:predicted_tokens_seconds": 10.0341,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.22.952.042 I slot print_timing: id  0 | task 0 | prompt eval time =    1221.22 ms /    18 tokens (   67.85 ms per token,    14.74 tokens per second)",
+          "0.22.952.049 I slot print_timing: id  0 | task 0 |        eval time =     710.03 ms /     8 tokens (  101.43 ms per token,     9.86 tokens per second)",
+          "0.41.798.979 I slot print_timing: id  0 | task 11 | prompt eval time =    6220.30 ms /    85 tokens (   73.18 ms per token,    13.66 tokens per second)",
+          "0.41.798.983 I slot print_timing: id  0 | task 11 |        eval time =   12573.36 ms /   128 tokens (   99.00 ms per token,    10.10 tokens per second)",
+          "1.09.055.164 I slot print_timing: id  0 | task 142 | prompt eval time =   14447.26 ms /   387 tokens (   37.33 ms per token,    26.79 tokens per second)",
+          "1.09.055.169 I slot print_timing: id  0 | task 142 |        eval time =   12727.95 ms /   128 tokens (  100.22 ms per token,     9.98 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 18815.7,
+        "ttft_ms": 6473.8,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6220.3,
+        "prompt_tok_s": 13.66,
+        "predicted_n": 128,
+        "predicted_ms": 12573.4,
+        "decode_tok_s": 10.1,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 567,
+        "itl_ms": {
+          "min": 91.56,
+          "p10": 95.41,
+          "p50": 98.81,
+          "p90": 101.66,
+          "p99": 103.7,
+          "max": 104.77,
+          "jitter_p99_p50": 1.05,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 149,
+          "gpu_util_pct": {
+            "mean": 51.3,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 17.0
+          },
+          "mem_util_pct": {
+            "mean": 11.0,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7836.1,
+            "median": 7836.0,
+            "max": 7838.0,
+            "min": 7836.0
+          },
+          "vram_free_mib": {
+            "mean": 224.9,
+            "median": 225.0,
+            "max": 225.0,
+            "min": 223.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.5,
+            "median": 74.0,
+            "max": 104.8,
+            "min": 51.2
+          },
+          "temp_c": {
+            "mean": 44.2,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 27230.2,
+        "ttft_ms": 14727.5,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 14447.3,
+        "prompt_tok_s": 26.79,
+        "predicted_n": 128,
+        "predicted_ms": 12728.0,
+        "decode_tok_s": 9.98,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 94.46,
+          "p10": 96.25,
+          "p50": 99.64,
+          "p90": 103.33,
+          "p99": 109.41,
+          "max": 122.57,
+          "jitter_p99_p50": 1.1,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 216,
+          "gpu_util_pct": {
+            "mean": 66.1,
+            "median": 54.0,
+            "max": 100.0,
+            "min": 23.0
+          },
+          "mem_util_pct": {
+            "mean": 9.9,
+            "median": 8.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7837.5,
+            "median": 7838.0,
+            "max": 7838.0,
+            "min": 7836.0
+          },
+          "vram_free_mib": {
+            "mean": 223.5,
+            "median": 223.0,
+            "max": 225.0,
+            "min": 223.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 79.3,
+            "median": 79.6,
+            "max": 124.2,
+            "min": 51.4
+          },
+          "temp_c": {
+            "mean": 46.0,
+            "median": 46.0,
+            "max": 47.0,
+            "min": 45.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 99.01,
+        "unexplained_overhead_ms": 81.36,
+        "effective_bw_gbs": 45.69,
+        "pct_of_split_roofline": 17.8,
+        "pct_of_all_gpu_roofline": 17.8
+      }
+    },
+    {
+      "name": "pre_change_baseline",
+      "description": "Pre-ec9fca4 exact baseline (-fitt 256, default -ub 512, default f16 KV, no spec)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 21.72,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 16.4339,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 25.925,
+        "llamacpp:n_decode_total": 270.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 29.8163,
+        "llamacpp:predicted_tokens_seconds": 10.0675,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.24.041.962 I slot print_timing: id  0 | task 0 | prompt eval time =    1194.43 ms /    18 tokens (   66.36 ms per token,    15.07 tokens per second)",
+          "0.24.041.972 I slot print_timing: id  0 | task 0 |        eval time =     726.14 ms /     8 tokens (  103.73 ms per token,     9.64 tokens per second)",
+          "0.42.870.705 I slot print_timing: id  0 | task 11 | prompt eval time =    6194.03 ms /    85 tokens (   72.87 ms per token,    13.72 tokens per second)",
+          "0.42.870.712 I slot print_timing: id  0 | task 11 |        eval time =   12555.09 ms /   128 tokens (   98.86 ms per token,    10.12 tokens per second)",
+          "1.04.685.282 I slot print_timing: id  0 | task 142 | prompt eval time =    9050.89 ms /   387 tokens (   23.39 ms per token,    42.76 tokens per second)",
+          "1.04.685.286 I slot print_timing: id  0 | task 142 |        eval time =   12643.82 ms /   128 tokens (   99.56 ms per token,    10.04 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 18751.9,
+        "ttft_ms": 6417.2,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6194.0,
+        "prompt_tok_s": 13.72,
+        "predicted_n": 128,
+        "predicted_ms": 12555.1,
+        "decode_tok_s": 10.12,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 567,
+        "itl_ms": {
+          "min": 93.73,
+          "p10": 95.42,
+          "p50": 98.43,
+          "p90": 101.1,
+          "p99": 106.73,
+          "max": 107.36,
+          "jitter_p99_p50": 1.08,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 149,
+          "gpu_util_pct": {
+            "mean": 51.7,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 24.0
+          },
+          "mem_util_pct": {
+            "mean": 11.1,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7873.1,
+            "median": 7873.0,
+            "max": 7875.0,
+            "min": 7873.0
+          },
+          "vram_free_mib": {
+            "mean": 187.9,
+            "median": 188.0,
+            "max": 188.0,
+            "min": 186.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 75.2,
+            "median": 75.8,
+            "max": 123.7,
+            "min": 51.4
+          },
+          "temp_c": {
+            "mean": 44.6,
+            "median": 45.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 21744.9,
+        "ttft_ms": 9317.5,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 9050.9,
+        "prompt_tok_s": 42.76,
+        "predicted_n": 128,
+        "predicted_ms": 12643.8,
+        "decode_tok_s": 10.04,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 93.73,
+          "p10": 96.42,
+          "p50": 98.96,
+          "p90": 102.21,
+          "p99": 112.75,
+          "max": 125.02,
+          "jitter_p99_p50": 1.14,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 172,
+          "gpu_util_pct": {
+            "mean": 58.1,
+            "median": 35.0,
+            "max": 100.0,
+            "min": 8.0
+          },
+          "mem_util_pct": {
+            "mean": 11.4,
+            "median": 13.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7874.9,
+            "median": 7875.0,
+            "max": 7875.0,
+            "min": 7873.0
+          },
+          "vram_free_mib": {
+            "mean": 186.1,
+            "median": 186.0,
+            "max": 188.0,
+            "min": 186.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1914.3,
+            "median": 1911.0,
+            "max": 1923.0,
+            "min": 1911.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 73.8,
+            "median": 71.7,
+            "max": 108.6,
+            "min": 51.0
+          },
+          "temp_c": {
+            "mean": 45.4,
+            "median": 45.0,
+            "max": 47.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 98.81,
+        "unexplained_overhead_ms": 81.16,
+        "effective_bw_gbs": 45.78,
+        "pct_of_split_roofline": 17.9,
+        "pct_of_all_gpu_roofline": 17.9
+      }
+    },
+    {
+      "name": "kv_q8_fitt256",
+      "description": "-ctk q8_0 -ctv q8_0 + -fitt 256 + -ub 256 (halves KV to fit more layers/experts on GPU)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "q8_0",
+      "ctv": "q8_0",
+      "load_s": 21.33,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 22.3458,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 26.5811,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 21.9281,
+        "llamacpp:predicted_tokens_seconds": 9.81899,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.23.877.266 I slot print_timing: id  0 | task 0 | prompt eval time =    1405.27 ms /    18 tokens (   78.07 ms per token,    12.81 tokens per second)",
+          "0.23.877.273 I slot print_timing: id  0 | task 0 |        eval time =     729.04 ms /     8 tokens (  104.15 ms per token,     9.60 tokens per second)",
+          "0.43.287.721 I slot print_timing: id  0 | task 11 | prompt eval time =    6522.51 ms /    85 tokens (   76.74 ms per token,    13.03 tokens per second)",
+          "0.43.287.725 I slot print_timing: id  0 | task 11 |        eval time =   12862.11 ms /   128 tokens (  101.28 ms per token,     9.87 tokens per second)",
+          "1.10.817.278 I slot print_timing: id  0 | task 142 | prompt eval time =   14422.10 ms /   387 tokens (   37.27 ms per token,    26.83 tokens per second)",
+          "1.10.817.284 I slot print_timing: id  0 | task 142 |        eval time =   12990.00 ms /   128 tokens (  102.28 ms per token,     9.78 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 19407.3,
+        "ttft_ms": 6785.0,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6522.5,
+        "prompt_tok_s": 13.03,
+        "predicted_n": 128,
+        "predicted_ms": 12862.1,
+        "decode_tok_s": 9.87,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 556,
+        "itl_ms": {
+          "min": 93.74,
+          "p10": 97.6,
+          "p50": 100.8,
+          "p90": 105.08,
+          "p99": 107.61,
+          "max": 108.84,
+          "jitter_p99_p50": 1.07,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 154,
+          "gpu_util_pct": {
+            "mean": 50.2,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 2.0
+          },
+          "mem_util_pct": {
+            "mean": 10.7,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 1.0
+          },
+          "vram_used_mib": {
+            "mean": 7574.0,
+            "median": 7574.0,
+            "max": 7575.0,
+            "min": 7573.0
+          },
+          "vram_free_mib": {
+            "mean": 487.0,
+            "median": 487.0,
+            "max": 488.0,
+            "min": 486.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.9,
+            "median": 73.6,
+            "max": 107.3,
+            "min": 50.7
+          },
+          "temp_c": {
+            "mean": 44.3,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 27458.9,
+        "ttft_ms": 14702.6,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 14422.1,
+        "prompt_tok_s": 26.83,
+        "predicted_n": 128,
+        "predicted_ms": 12990.0,
+        "decode_tok_s": 9.78,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 96.34,
+          "p10": 98.13,
+          "p50": 101.69,
+          "p90": 105.35,
+          "p99": 118.61,
+          "max": 141.85,
+          "jitter_p99_p50": 1.17,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 218,
+          "gpu_util_pct": {
+            "mean": 65.9,
+            "median": 58.0,
+            "max": 100.0,
+            "min": 20.0
+          },
+          "mem_util_pct": {
+            "mean": 9.7,
+            "median": 8.5,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7576.9,
+            "median": 7578.0,
+            "max": 7578.0,
+            "min": 7574.0
+          },
+          "vram_free_mib": {
+            "mean": 484.1,
+            "median": 483.0,
+            "max": 487.0,
+            "min": 483.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1916.2,
+            "median": 1911.0,
+            "max": 1923.0,
+            "min": 1911.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.1,
+            "median": 75.1,
+            "max": 99.8,
+            "min": 51.0
+          },
+          "temp_c": {
+            "mean": 45.5,
+            "median": 45.0,
+            "max": 47.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 10.61,
+        "gpu_read_mib_per_tok": 4304.94,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.61,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.61,
+        "all_gpu_roofline_tok_s": 56.78,
+        "split_roofline_tok_s": 56.78,
+        "measured_ms_per_tok": 101.32,
+        "unexplained_overhead_ms": 83.7,
+        "effective_bw_gbs": 44.55,
+        "pct_of_split_roofline": 17.4,
+        "pct_of_all_gpu_roofline": 17.4
+      }
+    },
+    {
+      "name": "poll100",
+      "description": "-fitt 256 + -ub 256 + --poll 100 (eliminates CPU worker sleep between hybrid layers)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "--poll",
+        "100",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.96,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 21.8668,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 25.9871,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 22.4084,
+        "llamacpp:predicted_tokens_seconds": 10.0434,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.23.270.143 I slot print_timing: id  0 | task 0 | prompt eval time =    1199.52 ms /    18 tokens (   66.64 ms per token,    15.01 tokens per second)",
+          "0.23.270.150 I slot print_timing: id  0 | task 0 |        eval time =     708.34 ms /     8 tokens (  101.19 ms per token,     9.88 tokens per second)",
+          "0.42.128.182 I slot print_timing: id  0 | task 11 | prompt eval time =    6193.54 ms /    85 tokens (   72.87 ms per token,    13.72 tokens per second)",
+          "0.42.128.188 I slot print_timing: id  0 | task 11 |        eval time =   12550.48 ms /   128 tokens (   98.82 ms per token,    10.12 tokens per second)",
+          "1.09.390.900 I slot print_timing: id  0 | task 142 | prompt eval time =   14477.18 ms /   387 tokens (   37.41 ms per token,    26.73 tokens per second)",
+          "1.09.390.910 I slot print_timing: id  0 | task 142 |        eval time =   12728.32 ms /   128 tokens (  100.22 ms per token,     9.98 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 18766.9,
+        "ttft_ms": 6445.5,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6193.5,
+        "prompt_tok_s": 13.72,
+        "predicted_n": 128,
+        "predicted_ms": 12550.5,
+        "decode_tok_s": 10.12,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 567,
+        "itl_ms": {
+          "min": 93.57,
+          "p10": 96.02,
+          "p50": 98.12,
+          "p90": 101.29,
+          "p99": 105.25,
+          "max": 111.92,
+          "jitter_p99_p50": 1.07,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 148,
+          "gpu_util_pct": {
+            "mean": 52.0,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 24.0
+          },
+          "mem_util_pct": {
+            "mean": 11.0,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7800.3,
+            "median": 7814.0,
+            "max": 7814.0,
+            "min": 7786.0
+          },
+          "vram_free_mib": {
+            "mean": 260.7,
+            "median": 247.0,
+            "max": 275.0,
+            "min": 247.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 75.7,
+            "median": 75.8,
+            "max": 102.5,
+            "min": 58.8
+          },
+          "temp_c": {
+            "mean": 44.1,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 27260.6,
+        "ttft_ms": 14763.0,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 14477.2,
+        "prompt_tok_s": 26.73,
+        "predicted_n": 128,
+        "predicted_ms": 12728.3,
+        "decode_tok_s": 9.98,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 94.59,
+          "p10": 96.49,
+          "p50": 99.75,
+          "p90": 103.24,
+          "p99": 114.11,
+          "max": 118.08,
+          "jitter_p99_p50": 1.14,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 216,
+          "gpu_util_pct": {
+            "mean": 66.3,
+            "median": 54.0,
+            "max": 100.0,
+            "min": 25.0
+          },
+          "mem_util_pct": {
+            "mean": 9.8,
+            "median": 8.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7815.5,
+            "median": 7816.0,
+            "max": 7816.0,
+            "min": 7814.0
+          },
+          "vram_free_mib": {
+            "mean": 245.5,
+            "median": 245.0,
+            "max": 247.0,
+            "min": 245.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1916.2,
+            "median": 1911.0,
+            "max": 1923.0,
+            "min": 1911.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.3,
+            "median": 74.8,
+            "max": 118.6,
+            "min": 51.7
+          },
+          "temp_c": {
+            "mean": 45.5,
+            "median": 45.0,
+            "max": 47.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 98.81,
+        "unexplained_overhead_ms": 81.16,
+        "effective_bw_gbs": 45.78,
+        "pct_of_split_roofline": 17.9,
+        "pct_of_all_gpu_roofline": 17.9
+      }
+    },
+    {
+      "name": "vk_no_host_vis_vidmem",
+      "description": "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 (prevents WDDM ReBAR system-RAM spill)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {
+        "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM": "1"
+      },
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.99,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 21.8501,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 26.0615,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 22.4255,
+        "llamacpp:predicted_tokens_seconds": 10.0148,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.23.300.161 I slot print_timing: id  0 | task 0 | prompt eval time =    1195.12 ms /    18 tokens (   66.40 ms per token,    15.06 tokens per second)",
+          "0.23.300.166 I slot print_timing: id  0 | task 0 |        eval time =     715.24 ms /     8 tokens (  102.18 ms per token,     9.79 tokens per second)",
+          "0.42.146.464 I slot print_timing: id  0 | task 11 | prompt eval time =    6200.78 ms /    85 tokens (   72.95 ms per token,    13.71 tokens per second)",
+          "0.42.146.469 I slot print_timing: id  0 | task 11 |        eval time =   12615.34 ms /   128 tokens (   99.33 ms per token,    10.07 tokens per second)",
+          "1.09.394.746 I slot print_timing: id  0 | task 142 | prompt eval time =   14458.39 ms /   387 tokens (   37.36 ms per token,    26.77 tokens per second)",
+          "1.09.394.750 I slot print_timing: id  0 | task 142 |        eval time =   12730.95 ms /   128 tokens (  100.24 ms per token,     9.98 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 18843.5,
+        "ttft_ms": 6452.3,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6200.8,
+        "prompt_tok_s": 13.71,
+        "predicted_n": 128,
+        "predicted_ms": 12615.3,
+        "decode_tok_s": 10.07,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 567,
+        "itl_ms": {
+          "min": 93.92,
+          "p10": 95.95,
+          "p50": 99.13,
+          "p90": 101.74,
+          "p99": 107.49,
+          "max": 110.81,
+          "jitter_p99_p50": 1.08,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 149,
+          "gpu_util_pct": {
+            "mean": 51.5,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 21.0
+          },
+          "mem_util_pct": {
+            "mean": 11.0,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7814.7,
+            "median": 7814.0,
+            "max": 7816.0,
+            "min": 7814.0
+          },
+          "vram_free_mib": {
+            "mean": 246.3,
+            "median": 247.0,
+            "max": 247.0,
+            "min": 245.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 75.2,
+            "median": 74.6,
+            "max": 107.1,
+            "min": 51.5
+          },
+          "temp_c": {
+            "mean": 44.2,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 27246.1,
+        "ttft_ms": 14751.6,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 14458.4,
+        "prompt_tok_s": 26.77,
+        "predicted_n": 128,
+        "predicted_ms": 12731.0,
+        "decode_tok_s": 9.98,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 93.78,
+          "p10": 96.78,
+          "p50": 99.67,
+          "p90": 102.85,
+          "p99": 109.24,
+          "max": 128.72,
+          "jitter_p99_p50": 1.1,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 216,
+          "gpu_util_pct": {
+            "mean": 66.1,
+            "median": 67.0,
+            "max": 100.0,
+            "min": 23.0
+          },
+          "mem_util_pct": {
+            "mean": 9.9,
+            "median": 8.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7816.2,
+            "median": 7816.0,
+            "max": 7817.0,
+            "min": 7816.0
+          },
+          "vram_free_mib": {
+            "mean": 244.8,
+            "median": 245.0,
+            "max": 245.0,
+            "min": 244.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1916.3,
+            "median": 1911.0,
+            "max": 1923.0,
+            "min": 1911.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 74.2,
+            "median": 73.9,
+            "max": 100.3,
+            "min": 50.2
+          },
+          "temp_c": {
+            "mean": 45.5,
+            "median": 45.0,
+            "max": 47.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 99.3,
+        "unexplained_overhead_ms": 81.65,
+        "effective_bw_gbs": 45.56,
+        "pct_of_split_roofline": 17.8,
+        "pct_of_all_gpu_roofline": 17.8
+      }
+    },
+    {
+      "name": "no_op_offload",
+      "description": "-fitt 256 + -ub 256 + --no-op-offload (isolates PCIe op-offload overhead)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "--no-op-offload",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.56,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 17.1562,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 25.8235,
+        "llamacpp:n_decode_total": 271.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 0.0,
+        "llamacpp:spec_decode_num_drafts_total": 0.0,
+        "llamacpp:prompt_tokens_seconds": 28.5611,
+        "llamacpp:predicted_tokens_seconds": 10.1071,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.22.873.180 I slot print_timing: id  0 | task 0 | prompt eval time =    1204.07 ms /    18 tokens (   66.89 ms per token,    14.95 tokens per second)",
+          "0.22.873.189 I slot print_timing: id  0 | task 0 |        eval time =     708.53 ms /     8 tokens (  101.22 ms per token,     9.88 tokens per second)",
+          "0.39.421.455 I slot print_timing: id  0 | task 11 | prompt eval time =    4038.24 ms /    85 tokens (   47.51 ms per token,    21.05 tokens per second)",
+          "0.39.421.460 I slot print_timing: id  0 | task 11 |        eval time =   12425.63 ms /   128 tokens (   97.84 ms per token,    10.22 tokens per second)",
+          "1.04.088.217 I slot print_timing: id  0 | task 142 | prompt eval time =   11919.71 ms /   387 tokens (   30.80 ms per token,    32.47 tokens per second)",
+          "1.04.088.223 I slot print_timing: id  0 | task 142 |        eval time =   12689.34 ms /   128 tokens (   99.92 ms per token,    10.01 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 16487.5,
+        "ttft_ms": 4271.3,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 4038.2,
+        "prompt_tok_s": 21.05,
+        "predicted_n": 128,
+        "predicted_ms": 12425.6,
+        "decode_tok_s": 10.22,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 556,
+        "itl_ms": {
+          "min": 92.49,
+          "p10": 94.7,
+          "p50": 97.35,
+          "p90": 101.0,
+          "p99": 104.24,
+          "max": 104.74,
+          "jitter_p99_p50": 1.07,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 130,
+          "gpu_util_pct": {
+            "mean": 39.8,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 15.0
+          },
+          "mem_util_pct": {
+            "mean": 12.0,
+            "median": 14.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7775.1,
+            "median": 7775.0,
+            "max": 7776.0,
+            "min": 7774.0
+          },
+          "vram_free_mib": {
+            "mean": 285.9,
+            "median": 286.0,
+            "max": 287.0,
+            "min": 285.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 75.0,
+            "median": 73.3,
+            "max": 121.4,
+            "min": 52.3
+          },
+          "temp_c": {
+            "mean": 43.9,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 24664.6,
+        "ttft_ms": 12193.2,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 11919.7,
+        "prompt_tok_s": 32.47,
+        "predicted_n": 128,
+        "predicted_ms": 12689.3,
+        "decode_tok_s": 10.01,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 93.86,
+          "p10": 96.41,
+          "p50": 99.14,
+          "p90": 102.81,
+          "p99": 109.66,
+          "max": 130.7,
+          "jitter_p99_p50": 1.11,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 194,
+          "gpu_util_pct": {
+            "mean": 40.5,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 8.0
+          },
+          "mem_util_pct": {
+            "mean": 9.6,
+            "median": 13.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7775.8,
+            "median": 7776.0,
+            "max": 7776.0,
+            "min": 7775.0
+          },
+          "vram_free_mib": {
+            "mean": 285.2,
+            "median": 285.0,
+            "max": 286.0,
+            "min": 285.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 71.1,
+            "median": 69.9,
+            "max": 118.3,
+            "min": 50.8
+          },
+          "temp_c": {
+            "mean": 44.8,
+            "median": 45.0,
+            "max": 46.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 97.85,
+        "unexplained_overhead_ms": 80.2,
+        "effective_bw_gbs": 46.23,
+        "pct_of_split_roofline": 18.0,
+        "pct_of_all_gpu_roofline": 18.0
+      }
+    },
+    {
+      "name": "ngram_small_8_16",
+      "description": "-fitt 256 + -ub 256 + ngram-mod (n_match=12, n_min=8, n_max=16)",
+      "args": [
+        "-m",
+        "D:\\C++\\LocalAI\\localai\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "--host",
+        "127.0.0.1",
+        "-c",
+        "8192",
+        "-ngl",
+        "auto",
+        "-t",
+        "8",
+        "--metrics",
+        "--no-ui",
+        "-fa",
+        "on",
+        "--device",
+        "Vulkan0",
+        "-np",
+        "1",
+        "--reasoning",
+        "on",
+        "--reasoning-format",
+        "deepseek",
+        "--jinja",
+        "--load-mode",
+        "none",
+        "--checkpoint-min-step",
+        "512",
+        "--cache-reuse",
+        "256",
+        "-ub",
+        "256",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "-fit",
+        "on",
+        "-fitc",
+        "8192",
+        "-fitt",
+        "256",
+        "--spec-type",
+        "ngram-mod",
+        "--spec-ngram-mod-n-match",
+        "12",
+        "--spec-ngram-mod-n-min",
+        "8",
+        "--spec-ngram-mod-n-max",
+        "16",
+        "--port",
+        "8091"
+      ],
+      "env_overrides": {},
+      "ctk": "f16",
+      "ctv": "f16",
+      "load_s": 20.61,
+      "build_info": "b327-45ada8cc3",
+      "n_ctx_actual": 8192,
+      "metrics": {
+        "llamacpp:prompt_tokens_total": 490.0,
+        "llamacpp:prompt_tokens_cached_total": 0.0,
+        "llamacpp:prompt_seconds_total": 21.9537,
+        "llamacpp:tokens_predicted_total": 264.0,
+        "llamacpp:tokens_predicted_seconds_total": 27.4729,
+        "llamacpp:n_decode_total": 260.0,
+        "llamacpp:n_tokens_max": 514.0,
+        "llamacpp:spec_decode_num_draft_tokens_total": 32.0,
+        "llamacpp:spec_decode_num_accepted_tokens_total": 11.0,
+        "llamacpp:spec_decode_num_drafts_total": 2.0,
+        "llamacpp:prompt_tokens_seconds": 22.3197,
+        "llamacpp:predicted_tokens_seconds": 9.50028,
+        "llamacpp:requests_processing": 0.0,
+        "llamacpp:requests_deferred": 0.0,
+        "llamacpp:n_busy_slots_per_decode": 1.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"}": 2.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"}": 2.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"2\"}": 2.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"3\"}": 2.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"4\"}": 1.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"5\"}": 1.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"6\"}": 1.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"7\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"8\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"9\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"10\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"11\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"12\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"13\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"14\"}": 0.0,
+        "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"15\"}": 0.0
+      },
+      "log_runtime": {
+        "gpu_devices": null,
+        "vulkan_device_line": null,
+        "gpu_device_name": null,
+        "uma": null,
+        "fp16": null,
+        "bf16": null,
+        "warp_size": null,
+        "shared_memory": null,
+        "int_dot": null,
+        "matrix_cores": null,
+        "vram_total_mib": null,
+        "vram_free_mib": null,
+        "offloaded_layers": null,
+        "total_layers": null,
+        "gpu_model_mib": 0.0,
+        "cpu_model_mib": 0.0,
+        "gpu_kv_mib": 0.0,
+        "cpu_kv_mib": 0.0,
+        "gpu_compute_mib": 0.0,
+        "gpu_other_mib": 0.0,
+        "total_gpu_mib": 0.0,
+        "fit_lines": [],
+        "spec_stats": [],
+        "perf_lines": [
+          "0.23.006.663 I slot print_timing: id  0 | task 0 | prompt eval time =    1269.01 ms /    18 tokens (   70.50 ms per token,    14.18 tokens per second)",
+          "0.23.006.670 I slot print_timing: id  0 | task 0 |        eval time =     726.61 ms /     8 tokens (  103.80 ms per token,     9.63 tokens per second)",
+          "0.41.870.054 I slot print_timing: id  0 | task 11 | prompt eval time =    6225.49 ms /    85 tokens (   73.24 ms per token,    13.65 tokens per second)",
+          "0.41.870.059 I slot print_timing: id  0 | task 11 |        eval time =   12606.67 ms /   128 tokens (   99.27 ms per token,    10.07 tokens per second)",
+          "1.10.546.003 I slot print_timing: id  0 | task 142 | prompt eval time =   14462.81 ms /   387 tokens (   37.37 ms per token,    26.76 tokens per second)",
+          "1.10.546.008 I slot print_timing: id  0 | task 142 |        eval time =   14139.59 ms /   128 tokens (  111.34 ms per token,     8.98 tokens per second)"
+        ],
+        "warnings": []
+      },
+      "prose_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 18853.5,
+        "ttft_ms": 6466.4,
+        "prompt_n": 85,
+        "cache_n": 0,
+        "prompt_ms": 6225.5,
+        "prompt_tok_s": 13.65,
+        "predicted_n": 128,
+        "predicted_ms": 12606.7,
+        "decode_tok_s": 10.07,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 570,
+        "itl_ms": {
+          "min": 94.24,
+          "p10": 96.03,
+          "p50": 99.08,
+          "p90": 101.98,
+          "p99": 104.1,
+          "max": 104.49,
+          "jitter_p99_p50": 1.05,
+          "burst_under_2ms_pct": 0.0,
+          "stalls_gt_3x_p50": 0
+        },
+        "gpu_telemetry": {
+          "sample_count": 149,
+          "gpu_util_pct": {
+            "mean": 51.8,
+            "median": 34.0,
+            "max": 100.0,
+            "min": 19.0
+          },
+          "mem_util_pct": {
+            "mean": 11.0,
+            "median": 13.0,
+            "max": 15.0,
+            "min": 2.0
+          },
+          "vram_used_mib": {
+            "mean": 7833.2,
+            "median": 7833.0,
+            "max": 7834.0,
+            "min": 7833.0
+          },
+          "vram_free_mib": {
+            "mean": 227.8,
+            "median": 228.0,
+            "max": 228.0,
+            "min": 227.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1923.0,
+            "median": 1923.0,
+            "max": 1923.0,
+            "min": 1923.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 75.1,
+            "median": 74.2,
+            "max": 100.4,
+            "min": 51.4
+          },
+          "temp_c": {
+            "mean": 44.2,
+            "median": 44.0,
+            "max": 45.0,
+            "min": 43.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 85,
+          "total_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "code_probe": {
+        "error": null,
+        "finish_reason": "length",
+        "wall_ms": 28673.7,
+        "ttft_ms": 14765.2,
+        "prompt_n": 387,
+        "cache_n": 0,
+        "prompt_ms": 14462.8,
+        "prompt_tok_s": 26.76,
+        "predicted_n": 128,
+        "predicted_ms": 14139.6,
+        "decode_tok_s": 8.98,
+        "stream_chunks": 126,
+        "content_chars": 0,
+        "reasoning_chars": 508,
+        "itl_ms": {
+          "min": 0.04,
+          "p10": 38.49,
+          "p50": 99.91,
+          "p90": 106.02,
+          "p99": 947.02,
+          "max": 1540.47,
+          "jitter_p99_p50": 9.48,
+          "burst_under_2ms_pct": 10.4,
+          "stalls_gt_3x_p50": 2
+        },
+        "gpu_telemetry": {
+          "sample_count": 227,
+          "gpu_util_pct": {
+            "mean": 65.5,
+            "median": 54.0,
+            "max": 100.0,
+            "min": 18.0
+          },
+          "mem_util_pct": {
+            "mean": 9.1,
+            "median": 7.0,
+            "max": 16.0,
+            "min": 3.0
+          },
+          "vram_used_mib": {
+            "mean": 7836.5,
+            "median": 7835.0,
+            "max": 7849.0,
+            "min": 7833.0
+          },
+          "vram_free_mib": {
+            "mean": 224.5,
+            "median": 226.0,
+            "max": 228.0,
+            "min": 212.0
+          },
+          "vram_total_mib": 8192.0,
+          "gr_clock_mhz": {
+            "mean": 1915.3,
+            "median": 1911.0,
+            "max": 1923.0,
+            "min": 1911.0
+          },
+          "mem_clock_mhz": {
+            "mean": 4455.0,
+            "median": 4455.0,
+            "max": 4455.0,
+            "min": 4455.0
+          },
+          "power_w": {
+            "mean": 73.4,
+            "median": 72.0,
+            "max": 122.3,
+            "min": 48.6
+          },
+          "temp_c": {
+            "mean": 45.5,
+            "median": 45.0,
+            "max": 47.0,
+            "min": 44.0
+          },
+          "pstates": [
+            "P0"
+          ],
+          "throttle_reasons": []
+        },
+        "usage": {
+          "completion_tokens": 128,
+          "prompt_tokens": 387,
+          "total_tokens": 515,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "roofline": {
+        "ctx_pos": 213,
+        "active_weight_mib": 4294.33,
+        "kv_read_mib": 19.97,
+        "gpu_read_mib_per_tok": 4314.3,
+        "cpu_read_mib_per_tok": 0.0,
+        "gpu_peak_bw_gbs": 256.3,
+        "ram_peak_bw_gbs": 51.2,
+        "ram_bw_estimated": false,
+        "t_gpu_floor_ms": 17.65,
+        "t_cpu_floor_ms": 0.0,
+        "split_floor_ms": 17.65,
+        "all_gpu_roofline_tok_s": 56.66,
+        "split_roofline_tok_s": 56.66,
+        "measured_ms_per_tok": 99.3,
+        "unexplained_overhead_ms": 81.65,
+        "effective_bw_gbs": 45.56,
+        "pct_of_split_roofline": 17.8,
+        "pct_of_all_gpu_roofline": 17.8
+      }
+    }
+  ],
+  "depth_sweep_variant": "no_op_offload",
+  "depth_sweep": [
+    {
+      "target_prompt_tokens": 128,
+      "actual_prompt_tokens": 85,
+      "prefill_tok_s": 21.17,
+      "decode_tok_s": 10.3,
+      "predicted_n": 96,
+      "itl_p50_ms": 96.38,
+      "itl_p99_ms": 105.88,
+      "error": null
+    },
+    {
+      "target_prompt_tokens": 1024,
+      "actual_prompt_tokens": 1901,
+      "prefill_tok_s": 36.91,
+      "decode_tok_s": 9.67,
+      "predicted_n": 96,
+      "itl_p50_ms": 103.48,
+      "itl_p99_ms": 109.02,
+      "error": null
+    },
+    {
+      "target_prompt_tokens": 4096,
+      "actual_prompt_tokens": 7823,
+      "prefill_tok_s": 37.49,
+      "decode_tok_s": 9.84,
+      "predicted_n": 96,
+      "itl_p50_ms": 101.1,
+      "itl_p99_ms": 108.07,
+      "error": null
+    },
+    {
+      "target_prompt_tokens": 6144,
+      "actual_prompt_tokens": null,
+      "prefill_tok_s": null,
+      "decode_tok_s": null,
+      "predicted_n": 0,
+      "itl_p50_ms": null,
+      "itl_p99_ms": null,
+      "error": "HTTP 400: {\"error\":{\"code\":400,\"message\":\"request (11753 tokens) exceeds the available context size (8192 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":11753,\"n_ctx\":8192}}"
+    }
+  ],
+  "findings": [
+    "TUNED NGRAM (8..16): prose -0.3% (10.07 tok/s), code-edit -10.0% (8.98 vs 9.98 tok/s).",
+    "FULL GPU OFFLOAD: best variant `no_op_offload` achieved 10.22 tok/s (18.0% of 56.66 tok/s VRAM roofline; effective BW 46.23 GB/s vs 256.3 GB/s peak).",
+    "LOW GPU UTILIZATION (34% median) despite 100% GPU weights: indicates Vulkan dispatch/sync overhead, CPU sampling/driver stall, or MSVC build issue.",
+    "BUILD NOTE: `llama-server` appears MSVC-built \u2014 check `ggml-org/llama.cpp#28219` if speculative decoding stalls.",
+    "CONTEXT DEPTH SCALING: 10.30 tok/s @ 85 tok -> 9.84 tok/s @ 7823 tok (+0.59 ms/tok per 1K context)."
+  ]
+}
