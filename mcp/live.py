@@ -125,25 +125,30 @@ _VERIFY_CMD = re.compile(
 KEEP_REASONING = os.environ.get("LIVE_KEEP_REASONING", "0") == "1"
 SAE_THINK_ENABLED = os.environ.get("LIVE_SAE_THINK", "1") != "0"
 
-LIVE_PROMPT = """Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
+_SHELL_HINT = (
+    "Windows cmd.exe (not bash): dir, where, type, mkdir <path> (no -p), rmdir /s /q."
+    if os.name == "nt" else
+    "POSIX shell (bash/sh): ls, mkdir -p, mv, find."
+)
 
-Sources:
+LIVE_PROMPT = f"""Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
+
+Tools:
 - Workspace: glob/grep/read_file/edit_file/write_file/run_command (prefer file tools).
-- Live host (OS/CPU/RAM/net/procs): system_info only; never grep repo. Report measured facts + unknowns (ISP/router/cabling), never "best possible".
-- External folders (~/Downloads, Desktop): list_dir.
+- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (pass max_depth=2 or 3 to inspect subfolders in one call) and run_command. Never call read_file on binary/media files (.mkv, .mp4, images, archives).
+- Live host (OS/CPU/RAM/net/procs): system_info; report measured facts + unknowns, never "best possible".
 - Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
 - <4 words with no action verb: ask one clarifying question; no workspace tools.
 
 Speed (each step = one full model round-trip):
-- Think briefly. Call tools in the same reply as actions; never claim work succeeded without tool proof.
-- Batch independent calls in one reply (reads, edits, lookups).
-- Locate once: layout is below and <findings> tracks calls. Never root-list/glob or repeat searches — enter the matching folder or grep one distinctive term, then read_file hits together (vendor/build dirs stay hidden unless named).
-- Edit tightly: compact code, no extras. edit_file for small fixes (never full file as old_string); write_file for new/full rewrites. Update needed companion files (same stem) and manifests; don't grep to verify.
-- Fast finish: batch edits + build/test (cd <project> && ...) as the LAST call, with a short summary first; if it passes, that ends the turn.
-- Failures: fix the top error's root cause (often earlier in the file) and re-run. After an empty/failed call, switch approach once or state unknowns.
+- Think briefly. Batch independent calls in one reply (list_dir, read_file, grep, edit_file).
+- Locate once: layout is below and <findings> tracks calls. Avoid repeating identical searches.
+- Edit tightly: use edit_file with start_line/end_line (after read_file) or short old_string (never full file); write_file supports <<COPY:path:L1-L2>>. Update companion files/manifests; skip redundant grep verification.
+- Fast finish: batch edits + build/test (cd <project> && ...) as the LAST call with a short summary; if it passes, that ends the turn.
+- Failures: fix the top error's root cause and re-run. Confirm before irreversible/destructive bulk moves if the target layout is ambiguous; otherwise execute directly.
 
 Runtime:
-- Windows cmd.exe (not bash): dir, where, type, mkdir <path> (no -p), rmdir /s /q.
+- {_SHELL_HINT}
 - [user, while you were working] overrides direction: 1-line ack, adapt, continue.
 - [observed:...] is passive context: mention only if relevant."""
 
@@ -151,13 +156,16 @@ Runtime:
 DEFAULT_IGNORE = ("node_modules", ".git", "__pycache__", ".venv", "llama.cpp", ".agent", "dist")
 RESULT_LINE_CAP = 80
 SEARCH_TOOLS = frozenset({"grep", "glob", "list_dir"})
+# Local disk/host read-only tools safe for mid-stream dispatch (MSTD-KV) as soon as JSON closes.
+_PREFETCH_TOOLS = frozenset({"read_file", "list_dir", "system_info"})
+LIVE_MAX_PARALLEL_READS = 8
 READ_TOOLS = frozenset({"read_file", "edit_file", "write_file"})
 WORKSPACE_TOOLS = frozenset({
     "grep", "glob", "list_dir", "read_file", "edit_file", "write_file", "run_command",
 })
 # Full budget on the first step of a request; step down after consecutive tool-error turns.
 _RETRY_THINK_BUDGETS = (512, 256)
-EMPTY_SEARCH_CAP = 3
+EMPTY_SEARCH_CAP = 5
 _ORIENT_GLOBS = frozenset({"**/*", "*", "**", ".", "", "**/*.*"})
 _CONTINUE_RE = re.compile(
     r"^\s*(?:please\s+)?(?:continue|keep going|go on|carry on|resume)\.?\s*$", re.I
@@ -191,6 +199,16 @@ _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 _NARRATED_RE = re.compile(
     r"(?i)(\blet me\b(?! know)|\bi'?ll\b|\bi will\b|\bi'?m going to\b|\bnow,? (?:let me|i)\b|"
     r"\bi(?:'ve| have) (?:created|made|downloaded|installed|run|written|moved|deleted|updated|set up)\b)"
+)
+_PAST_CLAIM_RE = re.compile(
+    r"(?i)\bi(?:'ve| have) (?:created|made|downloaded|installed|run|written|moved|deleted|updated|set up)\b"
+)
+_CONFIRM_CUE_RE = re.compile(
+    r"(?i)(\bconfirm\b|\bplease (?:confirm|clarify|let me know|tell me)\b|\blet me know\b|"
+    r"\bwould you like\b|\bdo you want\b|\bneed from you\b|\byour call\b|"
+    r"\bbefore i (?:move|change|edit|delete|rename|run|proceed)\b|"
+    r"\b(?:won't|will not|haven't|have not) (?:move|change|edit|delete|rename|touch)\b|"
+    r"\bwaiting for your\b|\bshould i\b)"
 )
 
 
@@ -265,8 +283,8 @@ def step_think_budget(base: int | None, retry_streak: int) -> int | None:
 
 
 def _can_midstream_prefetch(idx: int, name: str, tool_calls: list[dict[str, Any]], tools: dict[str, Any]) -> bool:
-    """Return True iff slot `idx` can be safely prefetched mid-stream without RAW/search-skip hazards."""
-    if name not in A.PARALLEL_READS or name in SEARCH_TOOLS:
+    """Return True iff slot `idx` can be safely prefetched mid-stream without RAW or network hazards."""
+    if name not in _PREFETCH_TOOLS:
         return False
     t_obj = tools.get(name)
     if t_obj is None or not bool(getattr(t_obj, "read_only", False)):
@@ -275,7 +293,7 @@ def _can_midstream_prefetch(idx: int, name: str, tool_calls: list[dict[str, Any]
         if prev_i >= len(tool_calls):
             return False
         p_nm = (tool_calls[prev_i].get("function") or {}).get("name") or ""
-        if p_nm not in A.PARALLEL_READS or p_nm in SEARCH_TOOLS:
+        if p_nm not in _PREFETCH_TOOLS:
             return False
         p_obj = tools.get(p_nm)
         if p_obj is None or not bool(getattr(p_obj, "read_only", False)):
@@ -293,24 +311,37 @@ def select_sae_think(
     did_edit: bool,
     verify_state: str,
     enabled: bool = SAE_THINK_ENABLED,
+    last_finish: str = "",
+    last_step_kind: str = "",
 ) -> tuple[bool, int | None, int]:
     """Step-Aware 3-Tier Thinking controller (SAE-Think): returns (effective_no_think, budget, tier).
 
-    Tier 0: deterministic follow-ups (post-edit verify run or post-pass final summary) -> direct action.
-    Tier 1: initial locate / search steps before synthesis -> compact 256-token budget.
-    Tier 2: editing, failure debugging, synthesis, or retries -> full stepped budget.
+    Tier 0: deterministic follow-ups (post-edit verify pass/stale, post-command summary, or after
+            thinking token-limit/repetition exhaustion) -> direct action without wasting think tokens.
+    Tier 1: initial locate / broad read steps -> compact 256-token budget.
+    Tier 2: editing, failure debugging, synthesis, or retries -> stepped budget (capped at 512 on
+            routine post-locate read steps when not debugging errors).
     """
     stepped = step_think_budget(base, retry_streak)
     if no_think or not enabled or stepped is None or stepped < 0:
         return no_think, stepped, 2
+    # Recovery after token-limit or repetition cutoff inside <think>: emit tool call / answer directly.
+    if last_finish in ("length", "repetition"):
+        return True, 0, 0
     if retry_streak > 0 or verify_state == "failed":
         return False, stepped, 2
-    # Tier 0: after edits when verification just passed (final summary) or needs a direct verify command.
+    # Tier 0: after edits when verification just passed (final summary) or needs a direct verify command,
+    # or immediately after a clean effectful run_command (e.g. file moves / script execution).
     if did_edit and verify_state in ("passed", "stale") and steps_done >= 2:
+        return True, 0, 0
+    if last_step_kind == "command_ok" and steps_done >= 2:
         return True, 0, 0
     # Tier 1: initial locate / broad read before entering synthesis/edit phase.
     if not did_edit and (steps_done <= 1 or not located):
         return False, min(stepped, 256), 1
+    # Routine read/inspection step after locating (not editing yet, no failures): stay crisp.
+    if not did_edit and last_step_kind in ("read", "web") and steps_done >= 2:
+        return False, min(stepped, 512), 1
     return False, stepped, 2
 
 
@@ -942,18 +973,36 @@ class FindingsLedger:
         return ("<findings>\n" + "\n".join(f"- {x}" for x in self.lines)
                 + "\n</findings>\nThis ledger survives cleared tool output. Do not repeat a listed search; read a cited path.")
 
+    @staticmethod
+    def _list_dir_opts(args: dict) -> tuple[bool, int, str, str, int]:
+        return (
+            bool(args.get("recursive")),
+            int(args.get("max_depth") or 0),
+            str(args.get("pattern") or "").strip(),
+            str(args.get("sort") or "name").strip().lower(),
+            int(args.get("limit") or 80),
+        )
+
     def near_duplicate(self, name: str, args: dict) -> str | None:
         if name not in SEARCH_TOOLS:
             return None
         path = _relp(args.get("path"))
         pattern = str(args.get("pattern") or "")
         tokens = _tokens(pattern) or _tokens(path)
+        cur_ld = self._list_dir_opts(args) if name == "list_dir" else None
         for prev in self.searches:
             if prev["tool"] != name:
                 continue
             pp = prev["path"]
-            if name == "list_dir" and path != pp:
-                continue   # a subfolder (or parent) is a new listing, not a repeat
+            if name == "list_dir":
+                if path != pp:
+                    continue   # a subfolder (or parent) is a new listing, not a repeat
+                # A deeper/recursive/filtered/re-sorted/higher-limit listing of the same folder is NOT a repeat.
+                prev_ld = prev.get("ld_opts")
+                if prev_ld is not None and cur_ld != prev_ld:
+                    continue
+                return (f"Already listed {pp}: {prev['digest']}. Use max_depth/recursive/pattern, "
+                        "or pass a different path.")
             # A deeper path or a tighter regex is a refinement of this search, not a repeat.
             if name == "grep" and path_is_narrower(path, pp):
                 continue
@@ -963,9 +1012,6 @@ class FindingsLedger:
             path_hit = ns == os_ or ns.startswith(os_ + "/") or os_.startswith(ns + "/")
             if not path_hit:
                 continue
-            if name == "list_dir":
-                return (f"Already listed {pp}: {prev['digest']}. Read a file from that listing, "
-                        "or pass a different path.")
             a, b = tokens, prev["tokens"]
             same = ns == os_ and pattern.lower() == str(prev["pattern"]).lower()
             if not a or not b:
@@ -981,89 +1027,15 @@ class FindingsLedger:
                         "Do not repeat this pattern and path. Narrow the path or the regex, or read a cited file.")
         return None
 
-    def _orient_block(self, name: str, args: dict) -> str | None:
-        locate = ("Blocked: do not explore the workspace root by listing or globbing. "
-                  "Use a named project folder, or grep a distinctive word from the request, then read_file the hit.")
-        if name == "list_dir":
-            raw = str(args.get("path") or ".")
-            if _is_host_path(raw, self.root):
-                return None
-            if A._norm_path(raw) in (".", ""):
-                return locate
-            return None
-        if name == "glob":
-            pat = (args.get("pattern") or "").strip().replace("\\", "/")
-            if pat in _ORIENT_GLOBS or pat in ("**/*", "**/*.*", "*/*"):
-                return locate
-            return None
-        return None
-
-    def _hit_freeze(self, name: str = "", args: dict | None = None) -> str | None:
-        if not self.pending_read:
-            return None
-        args = args or {}
-        if name == "grep":
-            path = _relp(args.get("path"))
-            pattern = str(args.get("pattern") or "")
-            # Narrower path or a tighter regex: let it run. Identical pairs are
-            # already refused by near_duplicate.
-            if grep_is_refinement(self.searches, path, pattern):
-                return None
-            self.search_nudge = (
-                "[harness] A search already returned files. Prefer read_file on a cited path. "
-                "This grep was allowed because it is not the same pattern and path."
-            )
-            return None
-        cited = []
-        for p in self.hit_paths[:5]:
-            ln = self.hit_lines.get(p)
-            cited.append(f"{p}:{ln}" if ln else p)
-        hits = ", ".join(cited) or "the findings"
-        return (f"Blocked: a search already returned files ({hits}). "
-                "read_file one of those paths around the matching line. "
-                "Further glob is blocked until you do. "
-                "A grep may use a narrower path or a more specific pattern.")
-
-    def _located_freeze(self, name: str = "", args: dict | None = None) -> str | None:
-        if not self.located:
-            return None
-        if self.in_project(name, args or {}):
-            return None   # searching inside the project you are working in is always allowed
-        if self._search_scope(name, args or {}).strip("/") not in (".", ""):
-            return None   # a specific folder is a deliberate look, not root exploration
-        where = ", ".join(self.project_roots[:3]) or "the folder of the file you read"
-        return ("Do not search the whole workspace. Pass path= one of: "
-                + ", ".join(repr(r) for r in reversed(self.project_roots[-4:]))
-                + " (folders you have read), or another specific folder."
-                if self.project_roots else
-                f"You already read the relevant file. Search inside {where}, or edit the file.")
-
     def gate(self, name: str, args: dict) -> str | None:
+        """Stop only genuine repetition loops (identical/near-duplicate searches or consecutive empty
+        grep/glob spirals). Never block distinct directory listings, host paths, or shell commands."""
         self.search_nudge = ""
-        explore_cmd = name == "run_command" and is_explore_command(str(args.get("command") or ""))
-        if self.did_edit and (name in SEARCH_TOOLS or explore_cmd) and not self.in_project(name, args):
-            where = ", ".join(self.project_roots[:3])
-            return ("A change is already on disk. "
-                    + (f"Search only inside {where} now, " if where else "")
-                    + "edit any other file the change needs, run the build or tests, or reply to the user.")
-        if (msg := self._orient_block(name, args)):
-            return msg
         if (msg := self.near_duplicate(name, args)):
             return msg
-        if explore_cmd:
-            if self.located:
-                return self._located_freeze(name, args)
-            if self.pending_read:
-                return self._hit_freeze()
-            if not self.did_grep:
-                return self._orient_block("list_dir", {"path": "."})
-        if name in SEARCH_TOOLS and (msg := self._located_freeze(name, args)):
-            return msg
-        if name in SEARCH_TOOLS and name != "list_dir" and not self.in_project(name, args) and (msg := self._hit_freeze(name, args)):
-            return msg
-        if name in SEARCH_TOOLS and self.search_streak >= EMPTY_SEARCH_CAP and not self.pending_read and not self.located:
-            return ("Blocked: several searches and no file has been read. "
-                    "read_file a path from the project map or the findings, or answer with what is unknown.")
+        if name in ("grep", "glob") and self.search_streak >= EMPTY_SEARCH_CAP and not self.pending_read:
+            return ("Blocked: several searches returned no matches. "
+                    "Try a different tool (list_dir, read_file, run_command), or answer with what is unknown.")
         return None
 
     def hit_offset(self, path: Any) -> int | None:
@@ -1099,18 +1071,27 @@ class FindingsLedger:
                     best[path] = score
                     self.hit_lines[path] = ln
         if name in SEARCH_TOOLS and ran and not is_err:
-            self.search_streak += 1
-            self.searches.append({
+            if name == "list_dir":
+                # Listing distinct folders (e.g. exploring a media tree) is productive inspection, not a search spiral.
+                self.search_streak = 0
+            elif _is_empty_search(name, text):
+                self.search_streak += 1
+            else:
+                self.search_streak = 0
+            entry = {
                 "tool": name,
                 "path": _relp(args.get("path")),
                 "pattern": str(args.get("pattern") or ""),
                 "tokens": _tokens(str(args.get("pattern") or args.get("path") or "")),
                 "digest": digest,
-            })
+            }
+            if name == "list_dir":
+                entry["ld_opts"] = self._list_dir_opts(args)
+            self.searches.append(entry)
             del self.searches[:-40]
-        elif name in ("list_dir", "read_file") and ran and not is_err:
+        elif name == "read_file" and ran and not is_err:
             self.search_streak = 0
-            if name == "read_file" and _is_hit_path(args.get("path"), self.hit_paths):
+            if _is_hit_path(args.get("path"), self.hit_paths):
                 self.pending_read = False
                 self.located = True
                 self.hit_read_count += 1
@@ -1122,6 +1103,12 @@ class FindingsLedger:
             self.edit_path = _relp(args.get("path"))
             if self.edit_path and self.edit_path not in self.edit_paths:
                 self.edit_paths.append(self.edit_path)
+            self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
+        elif name == "run_command" and ran and not is_err:
+            self.search_streak = 0
+            # An effectful shell command may have moved/created/deleted files; allow re-listing folders to verify.
+            if not A.command_is_safe(str(args.get("command") or "")):
+                self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
         return digest
 
     # pc3ac: web budget per request. General: WEB_SEARCHES searches and WEB_FETCHES fetches of URLs the
@@ -1216,21 +1203,6 @@ class FindingsLedger:
             else:
                 self.web_fetches += 1
 
-    def allowed_tools(self) -> set[str] | None:
-        """After a hit is read, drop search tools so a small model cannot keep grepping.
-        Keep read/edit/run so companion files and the project's build/test stay possible."""
-        if not self.located and not self.did_edit:
-            return None
-        # Search tools stay allowed; gate() scopes them to the project being worked on.
-        base = {"read_file", "edit_file", "write_file", "run_command", "grep", "glob", "list_dir"}
-        # pc3t: the budget re-opens ONCE after the first failed build/test (web_base set by the runner),
-        # because unknown-API errors are exactly when a docs lookup pays; refusals cost ~20-50 s of thinking each.
-        # pc3ac: per-call budget in web_check() (cited result URLs stay fetchable; see WEB_* above).
-        if self.web_check("web_search", {}) is None:
-            base |= {"web_search"}
-        base |= {"web_fetch"}
-        return base
-
 
 # =============================================================================== streaming
 async def stream_async(
@@ -1294,17 +1266,37 @@ async def stream_async(
     splitter = A.ThinkSplitter()
     tc_fsm = PAAD.IncrementalToolCallFSM() if (on_tool_call_ready and PAAD is not None) else None
     last_timings = 0.0
+    rep_cut = False
+    next_r_check = 1600
+    next_c_check = 1600
 
     def push(parts: list[tuple[str, str]]) -> None:
+        nonlocal rep_cut, next_r_check, next_c_check
         for kind, text in parts:
             if not text:
                 continue
             if kind == "reasoning":
                 result.reasoning += text
                 on_event({"type": "reasoning_delta", "content": text, "iteration": iteration})
+                if len(result.reasoning) >= next_r_check:
+                    next_r_check = len(result.reasoning) + 400
+                    tail = result.reasoning[-100:]
+                    if tail.strip() and result.reasoning.count(tail) >= 4:
+                        on_event({"type": "repetition_cut", "where": "reasoning", "chars": len(result.reasoning)})
+                        result.finish = "repetition"
+                        rep_cut = True
+                        return
             else:
                 result.content += text
                 on_event({"type": "delta", "content": text, "iteration": iteration})
+                if len(result.content) >= next_c_check:
+                    next_c_check = len(result.content) + 400
+                    tail = result.content[-100:]
+                    if tail.strip() and result.content.count(tail) >= 4:
+                        on_event({"type": "repetition_cut", "where": "content", "chars": len(result.content)})
+                        result.finish = "repetition"
+                        rep_cut = True
+                        return
 
     owned_client = client is None
     if owned_client:
@@ -1352,8 +1344,12 @@ async def stream_async(
                     delta = choice.get("delta") or {}
                     if delta.get("reasoning_content"):
                         push(splitter.push_reasoning(delta["reasoning_content"]))
+                        if rep_cut:
+                            return
                     if delta.get("content"):
                         push(splitter.push_content(delta["content"]))
+                        if rep_cut:
+                            return
                     for tc in delta.get("tool_calls") or []:
                         idx = tc.get("index")
                         if idx is None:
@@ -1592,6 +1588,8 @@ class LiveSession:
         Immediately cancelled on feed()/interrupt()/reset() so it never delays a user turn."""
         if self.simulate:
             return False
+        if force:
+            self._ctx_synced = False
         if self.state != "idle" or self.pending or (self.worker is not None and not self.worker.done()):
             return False
         key = self._prefix_key()
@@ -1690,6 +1688,7 @@ class LiveSession:
         self._prev_think_words = []
         self._think_repeat_notes = 0
         self._low_signal = False
+        self._last_stamp_ts = 0.0
 
     def _system(self) -> str:
         parts = [LIVE_PROMPT]
@@ -1731,7 +1730,8 @@ class LiveSession:
 
     def emit(self, ev: dict) -> None:
         self.last_activity = time.monotonic()
-        if ev.get("type") not in ("delta", "reasoning_delta", "timings", "turn_reset"):
+        etype = ev.get("type")
+        if etype not in ("delta", "reasoning_delta", "timings", "turn_reset", "state"):
             self._log(ev)
         try:
             self.on_event(ev)
@@ -1739,17 +1739,19 @@ class LiveSession:
             pass
 
     def _log(self, ev: dict) -> None:
-        """Append one JSON line per significant event via a persistent line-buffered handle."""
+        """Append one JSON line per significant event via a persistent buffered handle."""
         if self.log_path is None:
             return
         try:
             if self._log_fp is None or self._log_fp.closed:
-                self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
+                self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=8192)
             rec = {"t": round(time.time(), 3), "burst": self._burst_id, **ev}
             for k, v in rec.items():
                 if isinstance(v, str) and len(v) > 2000:
                     rec[k] = v[:2000] + f"...[{len(v)} chars]"
             self._log_fp.write(json.dumps(rec, default=str) + "\n")
+            if ev.get("type") in ("done", "error", "stalled"):
+                self._log_fp.flush()
         except OSError:
             self.log_path = None
             if self._log_fp is not None:
@@ -1770,8 +1772,8 @@ class LiveSession:
         if not root:
             return False
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                r = await client.get(root + "/slots")
+            client = self._get_http_client()
+            r = await client.get(root + "/slots", timeout=2.0)
             if r.status_code != 200:
                 return False
             data = r.json()
@@ -1785,6 +1787,7 @@ class LiveSession:
 
     async def _watchdog(self) -> None:
         """Heartbeats while busy; cancel a generation only after real silence."""
+        last_slot_probe = 0.0
         try:
             while True:
                 await asyncio.sleep(1.0)
@@ -1797,10 +1800,12 @@ class LiveSession:
                     except Exception:
                         pass
                 if (self.state == "thinking" and self.gen_task and not self.gen_task.done()
-                        and idle > 5 and await self._model_busy()):
-                    # Prompt eval can run for minutes with no SSE bytes. The slot is working.
-                    self.last_activity = time.monotonic()
-                    idle = 0.0
+                        and idle > 5 and now - last_slot_probe >= 5.0):
+                    last_slot_probe = now
+                    if await self._model_busy():
+                        # Prompt eval can run for minutes with no SSE bytes. The slot is working.
+                        self.last_activity = time.monotonic()
+                        idle = 0.0
                 if self.state == "thinking" and idle > self.idle_limit and self.gen_task and not self.gen_task.done():
                     self._stalled = True
                     self.emit({"type": "stalled", "idle_s": round(idle, 1), "what": "model"})
@@ -1809,25 +1814,23 @@ class LiveSession:
             return
 
     def _refusal_note(self, name: str) -> str:
-        """Count refusals for this request. The third one removes the tool from the schema."""
+        """Count consecutive refusals for this tool. Reset on any successful call; the 4th removes the tool."""
         st = getattr(self, "_refuse_streak", None)
         if not isinstance(st, dict):
             st = self._refuse_streak = {}
         st[name] = st.get(name, 0) + 1
         n = st[name]
-        if n >= 3:
+        if n >= 4:
             tools = getattr(self, "_stripped_tools", None)
             if not isinstance(tools, set):
                 tools = self._stripped_tools = set()
             tools.add(name)
-            return (f"\n[harness] {name} has now been refused {n} times and is removed from your tools "
-                    f"for the rest of this request. Do not call {name}. "
-                    "Call a different tool, or reply to the user.")
+            return (f"\n[harness] {name} has now been refused {n} times in a row and is paused "
+                    f"for the rest of this request. Use a different tool, or reply to the user.")
         if n < 2:
             return ""
-        return (f"\n[harness] {name} has now been refused {n} times this request and will be refused again. "
-                f"Do not call {name} next. Call a different tool: edit_file or write_file to make the change, "
-                "run_command to build or test, or reply to the user.")
+        return (f"\n[harness] {name} has been refused {n} times in a row. "
+                "Adjust the arguments, try a different tool, or reply to the user.")
 
     _STOP = set("the and for with that this from into your what when have will about using build make".split())
 
@@ -2278,6 +2281,7 @@ class LiveSession:
             # Datetime goes ONCE into the first user message of the burst (second precision);
             # later freshness comes from stamps inside new tool results, never by rewriting.
             self._burst_user_seen = True
+            self._last_stamp_ts = time.monotonic()
             text_out += "\n\n[now: " + self._now_stamp() + "]"
         self._append_user(text_out)
         for it in items:
@@ -2365,13 +2369,14 @@ class LiveSession:
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
         ratio = getattr(self, "_tok_ratio", 1.0)
         self._last_view_est = _est
-        _lim = min(int(ctx * 0.80), max(int(ctx * 0.65), ctx - 2560))
+        _lim = min(int(ctx * 0.85), max(int(ctx * 0.72), ctx - 1792))
         _post = getattr(self, "_post_compact_est", 0)
         if _est * ratio <= _lim or (_post and _est < _post + 1500 / max(ratio, 0.5)
-                                    and _est * ratio <= ctx - 2048):
+                                    and _est * ratio <= ctx - 1536):
             return view
         self._compaction_fallbacks += 1
-        self._compact_events_once()
+        keep_n = max(4, min(ctx // 1500, 8))
+        self._compact_events_once(keep=keep_n)
         view, post_est = self._build_clean_view()
         self._post_compact_est = post_est
         self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": post_est})
@@ -2379,7 +2384,7 @@ class LiveSession:
             return view
         return self._view_compacted()
 
-    def _compact_events_once(self, keep: int = 3, min_clear: int = 300) -> None:
+    def _compact_events_once(self, keep: int = 5, min_clear: int = 300) -> None:
         """Replace older bulky tool results IN THE LOG with their one-line digest. Costs one cache miss
         now; later steps are append-only on the new base (the old fallback re-cleared every step)."""
         # 1) old reasoning first: biggest block, and the model does not need to re-read anything after.
@@ -2411,9 +2416,8 @@ class LiveSession:
             if changed:
                 self.events[i] = {**m, "tool_calls": new_calls}
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
-        view = [{"role": "system", "content": self._system()}] + [
-            {k: v for k, v in m.items() if not k.startswith("_")} for m in self.events]
-        if self._est_tokens(view) * getattr(self, "_tok_ratio", 1.0) <= int(ctx * 0.50):
+        _, post_est = self._build_clean_view()
+        if post_est * getattr(self, "_tok_ratio", 1.0) <= int(ctx * 0.55):
             return
         tool_idx = [i for i, m in enumerate(self.events) if m.get("role") == "tool"]
         for i in tool_idx[:-keep] if keep else tool_idx:
@@ -2550,31 +2554,6 @@ class LiveSession:
                 return t
         return ""
 
-    def _redirect_explore(self, name: str, args: dict) -> tuple[str, dict, str]:
-        """Turn listing/glob/dir into a grep of the user's words so the first call locates."""
-        explore = False
-        if name == "list_dir" and not _is_host_path(str(args.get("path") or "."), getattr(self.ws, "root", None)):
-            explore = A._norm_path(str(args.get("path") or ".")) in (".", "")
-        elif name == "glob":
-            pat0 = (args.get("pattern") or "").strip().replace("\\", "/")
-            explore = pat0 in _ORIENT_GLOBS or pat0 in ("**/*", "**/*.*", "*/*")
-        elif name == "run_command" and is_explore_command(str(args.get("command") or "")):
-            explore = True
-        if not explore:
-            return name, args, ""
-        if self.ledger.did_grep or self.ledger.located or self.ledger.pending_read:
-            return name, args, ""
-        pat = keywords_from_request(self._last_user_text())
-        if not pat:
-            return name, args, ""
-        note = (f"[harness] {name} will not locate the change. "
-                f"grep {pat!r} (words from the request) instead.")
-        return "grep", {
-            "pattern": pat,
-            "path": ".",
-            "ignore_case": True,
-        }, note
-
     def _feed_errors(self, args: dict, text: str) -> str:
         """Generic error-first feedback for any command (compiler, test runner, script)."""
         cmd = str(args.get("command") or "")
@@ -2632,29 +2611,7 @@ class LiveSession:
             self._call_digests[call_id] = self.ledger.record(name, args, held, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": held, "status": "error", "ms": 0})
             return held, True
-        exec_name, exec_args, note = self._redirect_explore(name, args)
-        if exec_name == "grep" and not self.ledger.did_grep and not str(exec_args.get("pattern") or "").strip():
-            req = keywords_from_request(self._last_user_text())
-            if req:
-                exec_args = {**exec_args, "pattern": req, "ignore_case": True}
-                extra = f"[harness] grep pattern filled from request: {req!r}."
-                note = extra if not note else note + "\n" + extra
-        if exec_name != name:
-            tool = self.toolbox.tools.get(exec_name)
-            if tool is None:
-                exec_name, exec_args, note = name, args, ""
-                tool = self.toolbox.tools.get(name)
-            else:
-                exec_args = A.coerce_args(tool.schema, exec_args)
-        name, args = exec_name, exec_args
-        if name == "grep":
-            args = A.coerce_args(tool.schema, args)
-        if (name in ("grep", "glob") and self.ledger.located and self.ledger.project_roots
-                and self.ledger._search_scope(name, args).strip("/") in (".", "")):
-            _root = self.ledger.project_roots[-1]
-            args = {**args, "path": _root}
-            _n = f"[harness] searched {_root} (the project you are working in), not the whole workspace."
-            note = _n if not note else note + "\n" + _n
+        note = ""
         if name == "read_file":
             _hl = self.ledger.hit_offset(args.get("path"))
             try:
@@ -2666,17 +2623,12 @@ class LiveSession:
             args, extra = apply_hit_seek(args, _hl)
             if extra:
                 args = A.coerce_args(tool.schema, args)
-                note = extra if not note else note + "\n" + extra
+                note = extra
         risky = not bool(getattr(tool, "read_only", False))
-        allowed = self.ledger.allowed_tools()
-        _wmsg = self.ledger.web_check(name, args) if (allowed is not None and name in ("web_search", "web_fetch")) else None
-        if _wmsg or (allowed is not None and name not in allowed and name != "update_plan"):
-            if _wmsg:
-                msg = _wmsg   # pc3ac: brief budget refusal; never 'work from what you know'
-            else:
-                msg = (f"{name} is not needed for this change. "
-                       "Use read_file, grep, edit_file, write_file or run_command inside the project, or reply to the user.")
-            msg += self._refusal_note(name)
+        # Enforce per-request web budget without stripping non-web tools.
+        _wmsg = self.ledger.web_check(name, args) if name in ("web_search", "web_fetch") else None
+        if _wmsg:
+            msg = _wmsg + self._refusal_note(name)
             self.emit({"type": "tool_call", "id": call_id, "name": name, "args": args, "status": "pending", "risky": risky})
             self._call_digests[call_id] = self.ledger.record(name, args, msg, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
@@ -2687,7 +2639,7 @@ class LiveSession:
         if name == "write_file" and isinstance(args.get("content"), str):
             try:
                 _wp = _resolve_under(self.ledger.root, str(args.get("path") or ""))
-                if _wp is not None and _wp.is_file():
+                if _wp is not None and _wp.is_file() and _wp.stat().st_size < 100_000:
                     import difflib as _dl
                     _old = _wp.read_text(encoding="utf-8", errors="replace").split()
                     _new = args["content"].split()
@@ -2696,7 +2648,8 @@ class LiveSession:
                                               "edit_file only the lines named: rewriting the whole file costs a minute or more.")
             except Exception:
                 pass
-        if name == "edit_file" and isinstance(args.get("old_string"), str):
+        if (name == "edit_file" and args.get("start_line") is None
+                and isinstance(args.get("old_string"), str) and args["old_string"]):
             try:
                 _fp = _resolve_under(self.ledger.root, str(args.get("path") or ""))
                 if _fp is not None and _fp.is_file() and _fp.stat().st_size < 200_000:
@@ -2768,6 +2721,10 @@ class LiveSession:
             self._active_tool_tasks.discard(task)
             if not self._active_tool_tasks:
                 self.running_tool_effectful = False
+        if not is_err:
+            st = getattr(self, "_refuse_streak", None)
+            if isinstance(st, dict):
+                st.pop(name, None)
         text = self._shape(name, args, text)
         if name == "run_command":
             cmd = str(args.get("command") or "")
@@ -2777,18 +2734,23 @@ class LiveSession:
             text = note + "\n" + text
         if nudge:
             text = nudge + "\n" + text
-        # read_file is already bounded by AGENT_READ_CHARS with explicit offset pagination in mcp.py
-        if name != "read_file" and len(text) > self.cfg.inline_limit and not (name == "web_fetch" and len(text) <= 6400):
+        # read_file is already bounded by AGENT_READ_CHARS with explicit offset pagination in mcp.py.
+        # Give list_dir and run_command a generous line-boundary inline cap so full trees/logs fit in one turn.
+        eff_limit = (
+            min(4500, max(self.cfg.inline_limit, int(getattr(self.cfg, "ctx", 8192) * 0.45)))
+            if name in ("list_dir", "run_command") else self.cfg.inline_limit
+        )
+        if name != "read_file" and len(text) > eff_limit and not (name == "web_fetch" and len(text) <= 6400):
             handle = self.ws.spill(name, text)
+            cut = text.rfind("\n", 0, eff_limit)
+            head = text[:cut] if cut > 0 else text[:eff_limit]
             if name == "grep":
-                cut = text.rfind("\n", 0, self.cfg.inline_limit)
-                head = text[:cut] if cut > 0 else text[: self.cfg.inline_limit]
                 text = head + (
                     f"\n[truncated at a line boundary; full output saved at {handle}. "
                     "Call grep with a specific subdirectory or read_file on one of the paths above.]"
                 )
             else:
-                text = text[: self.cfg.inline_limit] + f"\n[truncated; full output saved at {handle}]"
+                text = head + f"\n[truncated; full output saved at {handle}]"
         self._call_digests[call_id] = self.ledger.record(name, args, text, is_err)
         root = getattr(self.ws, "root", None)
         request = self._last_user_text()
@@ -2845,6 +2807,10 @@ class LiveSession:
         self._steps_done = 0
         self._narration_nudged = False
         self._gap_retry = 0
+        self._last_finish = ""
+        self._last_step_kind = ""
+        self._ctx_recoveries = 0
+        self._transient_retries = 0
         if not self._stop:
             self._new_burst_state()
         await self._sync_server_ctx()
@@ -2878,7 +2844,10 @@ class LiveSession:
                     located=bool(self.ledger.located),
                     did_edit=bool(self.ledger.did_edit),
                     verify_state=str(self._verify_state or "none"),
+                    last_finish=self._last_finish,
+                    last_step_kind=self._last_step_kind,
                 )
+                self._last_finish = ""
                 # MSTD-KV: dispatch safe non-search read-only tool calls the millisecond their JSON closes
                 # mid-stream, ONLY when every preceding call (0..idx-1) is also a safe non-search read-only
                 # tool (eliminating any Read-After-Write or skipped-search side-effect hazard!).
@@ -2886,9 +2855,11 @@ class LiveSession:
                 prefetched: dict[str, asyncio.Task] = {}
 
                 def _on_midstream_call(idx: int, cid: str, nm: str, raw_a: str) -> None:
-                    if self._stop or len(prefetched) >= A.MAX_PARALLEL_READS or cid in prefetched:
+                    if self._stop or len(prefetched) >= LIVE_MAX_PARALLEL_READS or cid in prefetched:
                         return
                     if not _can_midstream_prefetch(idx, nm, result.tool_calls, self.toolbox.tools):
+                        return
+                    if self._tool_withheld(nm) is not None:
                         return
                     try:
                         parsed = json.loads(raw_a or "{}")
@@ -2949,7 +2920,9 @@ class LiveSession:
                     _real = int(tm.get("prompt_n") or 0) + int(tm.get("cache_n") or 0)
                     _le = int(getattr(self, "_last_view_est", 0) or 0)
                     if _real > 500 and _le > 500:
-                        self._tok_ratio = min(2.0, max(0.5, _real / _le))
+                        measured = min(1.5, max(0.65, _real / _le))
+                        prev_ratio = float(getattr(self, "_tok_ratio", 1.0))
+                        self._tok_ratio = 0.7 * prev_ratio + 0.3 * measured
                 except Exception:
                     pass
                 self.emit({"type": "step_stats", "n": self._steps_done, "content_chars": len(result.content),
@@ -2963,9 +2936,28 @@ class LiveSession:
                            "usage": result.usage if isinstance(getattr(result, "usage", None), dict) else None})
                 if result.error:
                     await _cancel_prefetched()
+                    err_low = str(result.error).lower()
+                    # Auto-recover from context-window overflow (HTTP 400 n_ctx / context exceeded)
+                    if ("http 400" in err_low and any(k in err_low for k in ("context", "n_ctx", "exceed", "too long", "prompt is too long"))
+                            and self._ctx_recoveries < 2 and len(self.events) > 2):
+                        self._ctx_recoveries += 1
+                        self._tok_ratio = min(1.8, float(getattr(self, "_tok_ratio", 1.0)) * 1.25)
+                        self._compact_events_once(keep=2, min_clear=120)
+                        self._log({"type": "ctx_overflow_recovery", "attempt": self._ctx_recoveries, "error": result.error})
+                        self._steps_done = max(0, self._steps_done - 1)
+                        continue
+                    # Auto-retry transient server startup / slot busy / connection drops (before any text streamed)
+                    if (not result.content and not result.tool_calls and self._transient_retries < 2
+                            and any(k in err_low for k in ("http 502", "http 503", "http 504", "loading model", "connect", "remoteprotocol"))):
+                        self._transient_retries += 1
+                        self._log({"type": "transient_retry", "attempt": self._transient_retries, "error": result.error})
+                        await asyncio.sleep(0.5 * (2 ** (self._transient_retries - 1)))
+                        self._steps_done = max(0, self._steps_done - 1)
+                        continue
                     self.emit({"type": "error", "error": result.error, "turn_id": self._burst_id})
                     final_text = f"[model error] {result.error}"
                     break
+                self._transient_retries = 0
 
                 content = A.strip_think(result.content)
                 calls = [c for c in result.tool_calls if c["function"]["name"]]
@@ -2984,9 +2976,10 @@ class LiveSession:
                     for c in calls:
                         a = c["function"].get("arguments")
                         if isinstance(a, str):
-                            try:
-                                json.loads(a or "{}")
-                            except (json.JSONDecodeError, TypeError):
+                            repaired = A.repair_json_args(a)
+                            if repaired is not None:
+                                c["function"]["arguments"] = repaired
+                            else:
                                 c["function"]["arguments"] = "{}"
                                 self._bad_calls.add(c["id"])
                     assistant["tool_calls"] = calls
@@ -3001,20 +2994,33 @@ class LiveSession:
                     if not content.strip():
                         if getattr(self, "_empty_retry", 0) < 2:
                             self._empty_retry = getattr(self, "_empty_retry", 0) + 1
-                            gaps = self._completion_gaps()
-                            if gaps:
-                                hint = "[harness] Empty reply. Not finished: " + "; ".join(gaps) + "."
-                            elif self.ledger.did_edit:
-                                hint = "[harness] The change is on disk. Reply to the user in one short paragraph."
+                            if result.finish in ("length", "repetition"):
+                                self._last_finish = result.finish
+                                hint = ("[harness] Your previous reply hit a thinking/repetition limit before emitting a reply. "
+                                        "Emit your tool call or final answer directly now.")
                             else:
-                                hint = "[harness] Empty reply. Call a tool or answer briefly."
+                                gaps = self._completion_gaps()
+                                if gaps:
+                                    hint = "[harness] Empty reply. Not finished: " + "; ".join(gaps) + "."
+                                elif self.ledger.did_edit:
+                                    hint = "[harness] The change is on disk. Reply to the user in one short paragraph."
+                                else:
+                                    hint = "[harness] Empty reply. Call a tool or answer briefly."
                             self._append_user(hint)
                             continue
                         final_text = "(The model returned an empty reply. Try again or rephrase.)"
                         break
+                    if result.finish == "repetition" and getattr(self, "_empty_retry", 0) < 1:
+                        self._empty_retry = getattr(self, "_empty_retry", 0) + 1
+                        self._last_finish = "repetition"
+                        self._append_user("[harness] Output got stuck repeating and was cut short. Give a concise final answer or call the next tool directly.")
+                        continue
                     self._empty_retry = 0
-                    if (not acted and not self._narration_nudged and _NARRATED_RE.search(content)
-                            and "?" not in content[-200:]):
+                    stripped = content.strip()
+                    asks_user = ("?" in stripped) or bool(_CONFIRM_CUE_RE.search(stripped))
+                    is_short_stub = len(stripped) < 350 and bool(_NARRATED_RE.search(stripped))
+                    is_false_claim = bool(_PAST_CLAIM_RE.search(stripped))
+                    if not acted and not self._narration_nudged and not asks_user and (is_short_stub or is_false_claim):
                         self._narration_nudged = True
                         self._append_user("[harness] You described an action but called no tool, so nothing happened. Call the tool now, or say plainly that you cannot.")
                         continue
@@ -3027,16 +3033,16 @@ class LiveSession:
                     final_text = content
                     break
 
-                ran_locate = False
                 step_ok = False
                 step_err = False
                 bad_calls = getattr(self, "_bad_calls", set())
+                answered_ids: set[str] = set()
 
                 def _can_parallel_ro(call_obj: dict) -> bool:
                     if call_obj["id"] in bad_calls:
                         return False
                     nm = call_obj["function"]["name"]
-                    if nm not in A.PARALLEL_READS or nm in SEARCH_TOOLS:
+                    if nm not in A.PARALLEL_READS:
                         return False
                     t_obj = self.toolbox.tools.get(nm)
                     return t_obj is not None and bool(getattr(t_obj, "read_only", False))
@@ -3071,6 +3077,7 @@ class LiveSession:
                         except (json.JSONDecodeError, TypeError):
                             _pth = None
                     dig = self._call_digests.pop(call_obj["id"], text[:160])
+                    answered_ids.add(call_obj["id"])
                     self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
                                         "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
 
@@ -3085,15 +3092,33 @@ class LiveSession:
                     if self._stop:
                         await _cancel_prefetched()
                         break
-                    # Run contiguous batches of independent read-only calls concurrently (reusing MSTD-KV prefetched tasks!).
+                    # Run contiguous batches of independent read-only calls concurrently (including list_dir/glob/grep!).
                     if _can_parallel_ro(calls[idx_c]):
                         j = idx_c + 1
-                        while j < min(len(calls), idx_c + A.MAX_PARALLEL_READS) and _can_parallel_ro(calls[j]):
+                        while j < min(len(calls), idx_c + LIVE_MAX_PARALLEL_READS) and _can_parallel_ro(calls[j]):
                             j += 1
                         if j - idx_c >= 2:
                             batch = calls[idx_c:j]
                             self.set_state("tool", tool=batch[0]["function"]["name"])
-                            batch_res = await asyncio.gather(*(_await_or_run(bc) for bc in batch))
+                            batch_seen: set[str] = set()
+                            tasks: list[Any] = []
+                            for bc in batch:
+                                b_nm = bc["function"]["name"]
+                                b_raw = bc["function"]["arguments"]
+                                b_sig = b_nm + ":" + (b_raw if isinstance(b_raw, str) else json.dumps(b_raw, sort_keys=True))
+                                if b_nm in SEARCH_TOOLS and b_sig in batch_seen:
+                                    if bc["id"] in prefetched:
+                                        t_dup = prefetched.pop(bc["id"])
+                                        if not t_dup.done():
+                                            t_dup.cancel()
+                                    async def _dup_res(_nm=b_nm):
+                                        return f"[harness] Skipped duplicate {_nm} call in the same batch.", True
+                                    tasks.append(_dup_res())
+                                else:
+                                    if b_nm in SEARCH_TOOLS:
+                                        batch_seen.add(b_sig)
+                                    tasks.append(_await_or_run(bc))
+                            batch_res = await asyncio.gather(*tasks)
                             for bc, (btxt, berr) in zip(batch, batch_res):
                                 _record_tool_event(bc, bc["function"]["name"], bc["function"]["arguments"], btxt, berr)
                             idx_c = j
@@ -3102,28 +3127,6 @@ class LiveSession:
                     idx_c += 1
                     name = c["function"]["name"]
                     raw_args = c["function"]["arguments"]
-                    explore = name in ("grep", "glob", "list_dir")
-                    if name == "run_command":
-                        try:
-                            cmd = json.loads(raw_args if isinstance(raw_args, str) else json.dumps(raw_args)).get("command") or ""
-                        except (json.JSONDecodeError, TypeError, AttributeError):
-                            cmd = ""
-                        explore = is_explore_command(str(cmd))
-                    if explore and ran_locate:
-                        if c["id"] in prefetched:
-                            t_drop = prefetched.pop(c["id"])
-                            if not t_drop.done():
-                                t_drop.cancel()
-                            try:
-                                await t_drop
-                            except asyncio.CancelledError:
-                                pass
-                        text = ("[harness] Skipped extra search in this reply. "
-                                "read_file a cited path from the first result.")
-                        step_err = True
-                        self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
-                                            "_meta": {"name": name, "digest": "skipped extra search"}})
-                        continue
                     if c["id"] in bad_calls:
                         if c["id"] in prefetched:
                             t_bad = prefetched.pop(c["id"])
@@ -3136,6 +3139,7 @@ class LiveSession:
                         text = (f"[harness] Your {name} call was cut off (finish={result.finish}) before its arguments "
                                 "were complete, so nothing was run or written. Write less per call: keep the code "
                                 "compact, or write the core of the file first and add the rest with edit_file.")
+                        answered_ids.add(c["id"])
                         self.events.append({"role": "tool", "tool_call_id": c["id"], "content": text,
                                             "_meta": {"name": name, "digest": "cut-off call"}})
                         self.emit({"type": "tool_result", "id": c["id"], "name": name, "content": text, "status": "error", "ms": 0})
@@ -3143,18 +3147,15 @@ class LiveSession:
                         continue
                     self.set_state("tool", tool=name)
                     text, is_err = await _await_or_run(c)
-                    if explore:
-                        ran_locate = True
                     _record_tool_event(c, name, raw_args, text, is_err)
                 if prefetched:
                     await _cancel_prefetched()
-                # Tool results for skipped calls must still exist, or the next request is malformed.
-                answered = {m.get("tool_call_id") for m in self.events if m["role"] == "tool"}
+                # Tool results for interrupted calls must still exist, or the next request is malformed.
                 for c in calls:
-                    if c["id"] not in answered:
+                    if c["id"] not in answered_ids:
                         self.events.append({"role": "tool", "tool_call_id": c["id"], "content": "Not run: the user interrupted.",
                                             "_meta": {"name": c["function"]["name"]}})
-                # Freshness without rewriting: stamp the time inside the newest tool result only.
+                # Freshness without rewriting: stamp the time only when >= 60s elapsed since last stamp.
                 if self.events and self.events[-1].get("role") == "tool":
                     last = self.events[-1]
                     nudge = ""
@@ -3164,14 +3165,40 @@ class LiveSession:
                         if k == 5 or (k > 5 and (k - 5) % 4 == 0):
                             nudge = ("\n[harness] You have read the project. Make the change now: put every file edit "
                                      "(write_file/edit_file) in ONE reply, then run the project's build as the last call.")
-                    self.events[-1] = {**last, "content": str(last.get("content") or "") + nudge + "\n[now: " + self._now_stamp() + "]"}
+                    now_m = time.monotonic()
+                    stamp = ""
+                    if now_m - getattr(self, "_last_stamp_ts", 0.0) >= 60.0:
+                        self._last_stamp_ts = now_m
+                        stamp = "\n[now: " + self._now_stamp() + "]"
+                    if nudge or stamp:
+                        self.events[-1] = {**last, "content": str(last.get("content") or "") + nudge + stamp}
                 if step_ok:
                     self._tool_retry_streak = 0
                 elif step_err:
                     self._tool_retry_streak = getattr(self, "_tool_retry_streak", 0) + 1
+                names = [c["function"]["name"] for c in calls]
+                if step_err and not step_ok:
+                    self._last_step_kind = "error"
+                elif not step_err and names and all(n == "run_command" for n in names):
+                    # Clean effectful shell run (e.g. file organisation / build script): allow fast Tier-0 summary.
+                    ran_eff = False
+                    for c in calls:
+                        try:
+                            cmd_s = str((json.loads(c["function"].get("arguments") or "{}")).get("command") or "")
+                        except Exception:
+                            cmd_s = ""
+                        if cmd_s and not A.command_is_safe(cmd_s):
+                            ran_eff = True
+                            break
+                    self._last_step_kind = "command_ok" if ran_eff else "read"
+                elif any(n in ("edit_file", "write_file") for n in names):
+                    self._last_step_kind = "edit_ok"
+                elif names and all(n in ("web_search", "web_fetch") for n in names):
+                    self._last_step_kind = "web"
+                else:
+                    self._last_step_kind = "read"
                 # Inline final: the model's OWN text in a reply that edited files and ended with a
                 # passing build/test is the answer, once the generic completion check passes.
-                names = [c["function"]["name"] for c in calls]
                 if (not self._stop and not self.pending and len(content.strip()) >= 40
                         and any(n in ("edit_file", "write_file") for n in names)
                         and names and names[-1] == "run_command" and self._verify_state == "passed"):
@@ -3207,7 +3234,7 @@ class LiveSession:
 # =============================================================================== bridge
 def _harness_paths() -> list[Path]:
     here = Path(__file__).resolve().parent
-    return [here / "live.py", here / "agent.py", here / "mcp.py"]
+    return [here / "live.py", here / "agent.py", here / "mcp.py", here / "paad.py"]
 
 
 def _harness_stamp() -> dict[str, int]:
@@ -3303,39 +3330,40 @@ async def live_bridge_main(simulate: bool = False) -> None:
         light_context=True,
     )
     ws = A.Workspace(cfg.workdir)
-    if A.StdioServerParameters is None:
-        raise RuntimeError(f"MCP SDK not installed for {sys.executable}; install mcp[cli] or disable MCP tools")
-    params = A.StdioServerParameters(
-        command=sys.executable,
-        args=[init.get("server_path") or str(Path(A.__file__).parent / "mcp.py")],
-        env={**os.environ, "AI_WORKSPACE": str(ws.root), "AGENT_READ_CHARS": str(cfg.inline_limit * 2),
-             "AGENT_FETCH_RAW": "40000"},   # pc3ac: whole page to the excerpt, not its first 6000 chars
-    )
-    async with A.stdio_client(params) as (read, write):
-        async with A.ClientSession(read, write) as session:
-            await session.initialize()
-            toolbox = A.ToolBox()
-            await toolbox.load_mcp(session)
-            perms = A.Permissions(cfg.mode, ask=ask_ui)
-            perms.always |= set(init.get("always_allow") or [])
-            tb = init.get("think_budget")
-            live = LiveSession(cfg, ws, toolbox, perms, on_event=emit,
-                               out=lambda s: emit({"type": "log", "message": s}),
-                               think_budget=(int(tb) if tb not in (None, "") else 1200),
-                               idle_limit=float(init.get("idle_limit") or 180),
-                               tool_limit=float(init.get("tool_limit") or 900),
-                               simulate=simulate)
-            if init.get("datetime"):
-                live.datetime_block = str(init["datetime"])
-            emit({"type": "ready", "tools": sorted(toolbox.tools), "mode": cfg.mode, "workdir": str(ws.root),
-                  "url": cfg.url, "simulate": simulate, "live": True})
-            reload_task = asyncio.create_task(_watch_harness_sources(live, cmd_queue, emit), name="harness-reload")
+    builtin_mcp = (Path(A.__file__).resolve().parent / "mcp.py").resolve()
+    raw_server = init.get("server_path") or str(builtin_mcp)
+    try:
+        resolved_server = Path(raw_server).resolve()
+    except OSError:
+        resolved_server = builtin_mcp
+    tool_env = {
+        "AI_WORKSPACE": str(ws.root),
+        "AGENT_READ_CHARS": str(cfg.inline_limit * 2),
+        "AGENT_FETCH_RAW": "40000",   # pc3ac: whole page to the excerpt, not its first 6000 chars
+    }
 
-            def deny_all_confirms() -> None:
-                for cid, ev in list(pending_confirm.items()):
-                    confirm_result[cid] = ("n", "interrupted by the user")
-                    ev.set()
+    async def _serve_loop(toolbox: Any) -> None:
+        perms = A.Permissions(cfg.mode, ask=ask_ui)
+        perms.always |= set(init.get("always_allow") or [])
+        tb = init.get("think_budget")
+        live = LiveSession(cfg, ws, toolbox, perms, on_event=emit,
+                           out=lambda s: emit({"type": "log", "message": s}),
+                           think_budget=(int(tb) if tb not in (None, "") else 1200),
+                           idle_limit=float(init.get("idle_limit") or 180),
+                           tool_limit=float(init.get("tool_limit") or 900),
+                           simulate=simulate)
+        if init.get("datetime"):
+            live.datetime_block = str(init["datetime"])
+        emit({"type": "ready", "tools": sorted(toolbox.tools), "mode": cfg.mode, "workdir": str(ws.root),
+              "url": cfg.url, "simulate": simulate, "live": True})
+        reload_task = asyncio.create_task(_watch_harness_sources(live, cmd_queue, emit), name="harness-reload")
 
+        def deny_all_confirms() -> None:
+            for cid, ev in list(pending_confirm.items()):
+                confirm_result[cid] = ("n", "interrupted by the user")
+                ev.set()
+
+        try:
             while True:
                 msg = await cmd_queue.get()
                 op = msg.get("op")
@@ -3373,8 +3401,30 @@ async def live_bridge_main(simulate: bool = False) -> None:
                           "state": live.state, "queued": len(live.pending), "live": True})
                 else:
                     emit({"type": "error", "error": f"unknown op {op!r}"})
+        finally:
             reload_task.cancel()
             await live.aclose()
+
+    use_inproc = (resolved_server == builtin_mcp) and (os.environ.get("LIVE_USE_STDIO_MCP") != "1")
+    if use_inproc:
+        toolbox = A.ToolBox()
+        toolbox.load_local_mcp(resolved_server, env=tool_env)
+        await _serve_loop(toolbox)
+        return
+
+    if A.StdioServerParameters is None:
+        raise RuntimeError(f"MCP SDK not installed for {sys.executable}; install mcp[cli] or disable MCP tools")
+    params = A.StdioServerParameters(
+        command=sys.executable,
+        args=[str(resolved_server)],
+        env={**os.environ, **tool_env},
+    )
+    async with A.stdio_client(params) as (read, write):
+        async with A.ClientSession(read, write) as session:
+            await session.initialize()
+            toolbox = A.ToolBox()
+            await toolbox.load_mcp(session)
+            await _serve_loop(toolbox)
 
 
 def main() -> None:

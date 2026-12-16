@@ -18,6 +18,8 @@ import asyncio
 import difflib
 import fnmatch
 from functools import wraps
+import hashlib
+import inspect
 import ipaddress
 import io
 from itertools import islice
@@ -62,16 +64,102 @@ def _load_paad():
 PAAD = _load_paad()
 
 
-try:  # mcp >= 2
-    from mcp.server.mcpserver import MCPServer as FastMCP
-    from mcp.server.mcpserver.exceptions import ToolError  # only ToolError messages reach the model in v2
-except ImportError:  # mcp 1.x
-    from mcp.server.fastmcp import FastMCP
-    from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
+def _schema_from_fn(fn) -> dict:
+    """Build a compact JSON schema directly from a Python tool function signature."""
+    sig = inspect.signature(fn)
+    props: dict[str, dict] = {}
+    required: list[str] = []
+    for pname, param in sig.parameters.items():
+        ann = param.annotation
+        if ann is inspect._empty:
+            jtype = "string"
+        elif ann is int or (isinstance(ann, str) and "int" in ann):
+            jtype = "integer"
+        elif ann is float or (isinstance(ann, str) and "float" in ann):
+            jtype = "number"
+        elif ann is bool or (isinstance(ann, str) and "bool" in ann):
+            jtype = "boolean"
+        elif ann is list or (isinstance(ann, str) and "list" in ann):
+            jtype = "array"
+        elif ann is dict or (isinstance(ann, str) and "dict" in ann):
+            jtype = "object"
+        else:
+            # Handle `int | None` (types.UnionType) and typing.Optional[int]
+            args = getattr(ann, "__args__", ())
+            non_none = [a for a in args if a is not type(None)]
+            if non_none:
+                t0 = non_none[0]
+                jtype = "integer" if t0 is int else ("number" if t0 is float else ("boolean" if t0 is bool else "string"))
+            else:
+                jtype = "string"
+        pdef: dict[str, object] = {"type": jtype}
+        if param.default is inspect._empty:
+            required.append(pname)
+        elif param.default is not None:
+            pdef["default"] = param.default
+        props[pname] = pdef
+    out: dict[str, object] = {"type": "object", "properties": props}
+    if required:
+        out["required"] = required
+    return out
+
+
+_LOCAL_TOOLS: dict[str, dict] = {}
+_INPROC_MODE = os.environ.get("LOCALAI_MCP_INPROC") == "1"
+
+if _INPROC_MODE:
+    class ToolError(Exception):
+        pass
+
+    class ToolAnnotations:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    class FastMCP:
+        def __init__(self, name: str):
+            self.name = name
+            self._tools: dict = {}
+
+        def tool(self, annotations=None):
+            def dec(fn):
+                self._tools[fn.__name__] = fn
+                _LOCAL_TOOLS[fn.__name__] = {
+                    "fn": fn,
+                    "read_only": bool(getattr(annotations, "readOnlyHint", False)),
+                    "description": (fn.__doc__ or "").strip(),
+                    "schema": _schema_from_fn(fn),
+                }
+                return fn
+            return dec
+
+        def run(self):
+            raise RuntimeError("FastMCP.run() requires stdio mode (unset LOCALAI_MCP_INPROC)")
+else:
+    try:  # mcp >= 2
+        from mcp.server.mcpserver import MCPServer as FastMCP
+        from mcp.server.mcpserver.exceptions import ToolError  # only ToolError messages reach the model in v2
+    except ImportError:  # mcp 1.x
+        from mcp.server.fastmcp import FastMCP
+        from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.types import ToolAnnotations
 
 
 mcp = FastMCP("local-tools")
+_orig_mcp_tool = mcp.tool
+
+
+def _register_tool(annotations: ToolAnnotations):
+    """Register a tool with FastMCP (or in-process registry) and record direct Python metadata."""
+    def dec(fn):
+        _LOCAL_TOOLS[fn.__name__] = {
+            "fn": fn,
+            "read_only": bool(getattr(annotations, "readOnlyHint", False)),
+            "description": (fn.__doc__ or "").strip(),
+            "schema": _schema_from_fn(fn),
+        }
+        return _orig_mcp_tool(annotations=annotations)(fn)
+    return dec
 
 WORKDIR = Path(os.environ.get("AI_WORKSPACE", Path.home() / "ai-workspace"))
 WORKDIR.mkdir(parents=True, exist_ok=True)
@@ -111,11 +199,21 @@ SHELL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint
 def _read_tool(annotations: ToolAnnotations):
     """FastMCP runs synchronous handlers on its event loop. Keep direct Python calls synchronous."""
     def register(fn):
+        _LOCAL_TOOLS[fn.__name__] = {
+            "fn": fn,
+            "read_only": bool(getattr(annotations, "readOnlyHint", False)),
+            "description": (fn.__doc__ or "").strip(),
+            "schema": _schema_from_fn(fn),
+        }
+        if _INPROC_MODE:
+            mcp._tools[fn.__name__] = fn
+            return fn
+
         @wraps(fn)
         async def run(**kwargs):
             return await asyncio.to_thread(fn, **kwargs)
 
-        mcp.tool(annotations=annotations)(run)
+        _orig_mcp_tool(annotations=annotations)(run)
         return fn
 
     return register
@@ -150,6 +248,9 @@ def _expand_host_path(raw: str) -> str:
     return out
 
 
+_WIN_CTRL_MAP = str.maketrans({"\t": "\\t", "\n": "\\n", "\r": "\\r", "\b": "\\b", "\f": "\\f"})
+
+
 def _read_target(path: str) -> Path:
     """Resolve a READ path: workspace-relative, or any absolute host path (read-only).
 
@@ -164,7 +265,16 @@ def _read_target(path: str) -> Path:
         try:
             p = p.resolve()
         except OSError:
-            raise ToolError(f"Path '{path}' could not be resolved.")
+            p = Path(_expand_host_path(raw))
+        if not p.exists() and re.match(r"(?i)^[a-z]:", raw) and any(ch in raw for ch in "\t\n\r\b\f"):
+            # Recover Windows paths mangled by unescaped JSON escapes (\t, \n, \r, \b, \f).
+            repaired = Path(_expand_host_path(raw.translate(_WIN_CTRL_MAP)))
+            try:
+                repaired = repaired.resolve()
+            except OSError:
+                pass
+            if repaired.exists():
+                return repaired
         if not p.exists():
             raise ToolError(_missing_path_message(path))
         return p
@@ -479,9 +589,9 @@ def _human_size(n: int) -> str:
 
 
 @_read_tool(READ_ONLY)
-def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str = "",
-             recursive: bool = False) -> str:
-    """List any host folder read-only (accepts '~', '%USERPROFILE%\\Downloads', absolute paths). sort: name|size|mtime (size=largest first). pattern: glob filter."""
+def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str = "",
+             recursive: bool = False, max_depth: int = 0) -> str:
+    """List any host or workspace folder read-only (accepts '~', absolute paths, or relative paths). sort: name|size|mtime. pattern: glob filter. Pass max_depth=2 or 3 (or recursive=true) to inspect subfolders in one call."""
     order = (sort or "name").strip().lower()
     if order not in ("name", "size", "mtime"):
         raise ToolError("sort must be 'name', 'size' or 'mtime'.")
@@ -496,16 +606,27 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
                         f"Use read_file to read it, or list_dir on its parent folder.")
     rx = _glob_to_regex(pattern.strip()) if pattern.strip() else None
     need_dir_mtime = order == "mtime"
+    try:
+        md = int(max_depth or 0)
+    except (TypeError, ValueError):
+        md = 0
+    depth_limit = md if md > 0 else (999 if recursive else 1)
+    in_workspace = base == ROOT or ROOT in base.parents
+    if in_workspace and depth_limit > 1:
+        hint = (str(path or "") + " " + str(pattern or "")).lower()
+        active_skip = {d for d in SKIP_DIRS if d.lower() not in hint}
+    else:
+        active_skip = set()
 
     rows: list[tuple[int, float, str, bool]] = []
     n_files = 0
     n_dirs = 0
     total = 0
     visited = 0
-    stack: list[tuple[str, str]] = [(str(base), "")]
+    stack: list[tuple[str, str, int]] = [(str(base), "", 1)]
     try:
         while stack:
-            cur_dir, prefix = stack.pop()
+            cur_dir, prefix, depth = stack.pop()
             try:
                 it = os.scandir(cur_dir)
             except PermissionError:
@@ -522,9 +643,11 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
+                    if is_dir and active_skip and name in active_skip:
+                        continue
                     rel = prefix + name
-                    if recursive and is_dir:
-                        stack.append((entry.path, rel + "/"))
+                    if is_dir and depth < depth_limit:
+                        stack.append((entry.path, rel + "/", depth + 1))
                     if rx is None or rx.match(name):
                         if is_dir:
                             n_dirs += 1
@@ -544,7 +667,7 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
                                 sz, mtime = 0, 0.0
                             total += sz
                             rows.append((sz, mtime, rel, False))
-                    if recursive and visited > 20000:
+                    if depth_limit > 1 and visited > 20000:
                         stack.clear()
                         break
     except PermissionError:
@@ -557,17 +680,25 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 40, pattern: str 
     else:
         rows.sort(key=lambda r: r[2].lower())
 
-    shown = rows[: max(1, min(int(limit or 40), 500))]
+    shown = rows[: max(1, min(int(limit or 80), 500))]
+    show_mtime = order == "mtime"
     lines = [
-        f"{_disp(base)}/  — {n_files} file(s), {n_dirs} folder(s), "
-        f"{_human_size(total)} total — sorted by {order}"
+        f"{_disp(base)}/ ({n_files} files, {n_dirs} dirs, {_human_size(total)}, by {order})"
     ]
     for size, mtime, name, is_dir in shown:
         if is_dir:
-            lines.append(f"{'':>10}  {'':16}  {name}")
+            if show_mtime and mtime:
+                ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+                lines.append(f"{ts}  {name}")
+            else:
+                lines.append(name)
         else:
-            ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else ""
-            lines.append(f"{_human_size(size):>10}  {ts:16}  {name}")
+            sz_s = _human_size(size)
+            if show_mtime and mtime:
+                ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+                lines.append(f"{sz_s}  {ts}  {name}")
+            else:
+                lines.append(f"{sz_s}  {name}")
     if len(rows) > len(shown):
         lines.append(f"... and {len(rows) - len(shown)} more (raise limit or use pattern)")
     if not rows:
@@ -611,7 +742,7 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     cmd += _rg_exclude_globs(target)
     cmd += ["-e", pattern, "--", str(target)]
     try:
-        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=20 if at_root else 30)
+        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20 if at_root else 30)
     except subprocess.TimeoutExpired:
         raise ToolError("Search timed out. Use a narrower path or glob_filter (or web_search for public facts).")
     if r.returncode == 1:
@@ -627,44 +758,114 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     # File cap, not a mid-word character cut. Small models do not open the spilled artifact.
     return cap_grep_output(out)
 
-# One immutable snapshot shared by paging calls. Compare actual bytes, not timestamps:
-# concurrent reads and same-size replacements must never return a stale line count.
-_last_page_source: tuple[bytes, int] | None = None
+# Small 8-file LRU cache for paging calls. Keyed by path -> (blake2b_digest, size, total_lines).
+# Verifying exact byte digest guarantees same-mtime / same-size replacements never return stale counts.
+_PAGE_CACHE: dict[str, tuple[bytes, int, int]] = {}
+_PAGE_CACHE_MAX = 8
+_STREAM_THRESHOLD = 4 * 1024 * 1024  # stream files > 4 MiB without loading them whole into RAM
+_BINARY_SAMPLE_BYTES = 8192
+_TEXT_CONTROLS = frozenset({9, 10, 11, 12, 13, 27})  # \t \n \v \f \r ESC
 
 
-def _file_page(p: Path, size: int, start: int, stop: int) -> tuple[list[str], int]:
-    global _last_page_source
+def _is_binary_sample(sample: bytes) -> bool:
+    """Fast O(8 KB) check rejecting binary/media files before any full-file read or UTF-8 decode."""
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    # Valid UTF-8 with few non-text control bytes is text (allows CJK, emoji, \u2028, \x0b, etc.).
+    bad_ctrl = sum(1 for b in sample if b < 32 and b not in _TEXT_CONTROLS)
+    if bad_ctrl / len(sample) > 0.15:
+        return True
+    # Trim up to 3 trailing bytes in case the 8 KB slice cut mid-UTF-8 codepoint.
+    trimmed = sample
+    for _ in range(3):
+        try:
+            trimmed.decode("utf-8")
+            return False
+        except UnicodeDecodeError as e:
+            if e.start >= len(trimmed) - 3:
+                trimmed = trimmed[: e.start]
+                continue
+            decoded = sample.decode("utf-8", errors="replace")
+            return decoded.count("\ufffd") / max(len(decoded), 1) > 0.10
+    return False
+
+
+def _binary_error(path: str, size: int) -> ToolError:
+    return ToolError(
+        f"'{path}' is a binary file ({_human_size(size)}), not a text file. "
+        "Do not call read_file on binary or media files; use list_dir or run_command instead."
+    )
+
+
+def _file_page(p: Path, path_arg: str, size: int, start: int, stop: int) -> tuple[list[str], int, bool]:
+    """Return (page_lines, total_lines, total_is_exact) with single-open binary guard & streaming > 4 MiB."""
+    if size > _STREAM_THRESHOLD:
+        try:
+            with p.open("rb") as fb:
+                if _is_binary_sample(fb.read(_BINARY_SAMPLE_BYTES)):
+                    raise _binary_error(path_arg, size)
+        except OSError as e:
+            raise ToolError(f"Could not read '{path_arg}': {e}")
+        page: list[str] = []
+        total = 0
+        exact = True
+        with p.open("r", encoding="utf-8", errors="replace", newline=None) as f:
+            for idx, raw in enumerate(f):
+                total = idx + 1
+                if start <= idx < stop:
+                    page.append(raw.rstrip("\r\n")[:500])
+                elif idx >= stop and size > 32 * 1024 * 1024 and total >= max(stop + 1, 100_000):
+                    exact = False
+                    break
+        return page, total, exact
     if size >= 65536 and stop <= 4096:
         data = p.read_bytes()
-        cached = _last_page_source
-        if cached and data == cached[0]:
-            total = cached[1]
+        if _is_binary_sample(data[:_BINARY_SAMPLE_BYTES]):
+            raise _binary_error(path_arg, size)
+        key = str(p)
+        digest = hashlib.blake2b(data, digest_size=16).digest()
+        cached = _PAGE_CACHE.get(key)
+        if cached and cached[0] == digest and cached[1] == size:
+            total = cached[2]
         elif data and data.isascii() and not any(sep in data for sep in b"\r\v\f\x1c\x1d\x1e"):
             total = data.count(b"\n") + (not data.endswith(b"\n"))
-            if len(data) <= 4 * 1024 * 1024:
-                _last_page_source = (data, total)
+            if len(_PAGE_CACHE) >= _PAGE_CACHE_MAX:
+                _PAGE_CACHE.pop(next(iter(_PAGE_CACHE)))
+            _PAGE_CACHE[key] = (digest, size, total)
         else:
             # Release the raw buffer before allocating every Unicode line.
             text = data.decode("utf-8", errors="replace")
             del data
             lines = text.splitlines()
-            return lines[start:stop], len(lines)
+            return lines[start:stop], len(lines), True
         rows = islice(io.BytesIO(data), start, stop)
-        return [row[:500].removesuffix(b"\n").decode("ascii") for row in rows], total
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    return lines[start:stop], len(lines)
+        return [row[:500].removesuffix(b"\n").decode("ascii") for row in rows], total, True
+    if size > 0:
+        try:
+            with p.open("rb") as fb:
+                if _is_binary_sample(fb.read(_BINARY_SAMPLE_BYTES)):
+                    raise _binary_error(path_arg, size)
+        except OSError as e:
+            raise ToolError(f"Could not read '{path_arg}': {e}")
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines()
+    return lines[start:stop], len(lines), True
 
 
 @_read_tool(READ_ONLY)
 def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
-    """Read a text file with line numbers (1-based offset, default 200 lines). Read before editing."""
+    """Read a text file with 1-based line numbers (default 200 lines). Never call on binary/media files. Read before editing."""
     p = _existing_file(path)
     stat = p.stat()
     start = max(offset, 1) - 1
-    lines, total = _file_page(p, stat.st_size, start, start + max(limit, 1))
+    lines, total, exact = _file_page(p, path, stat.st_size, start, start + max(limit, 1))
     _READ_STATE[str(p)] = stat.st_mtime_ns
     if start >= total:
-        return f"[{_rel(p)} has {total} lines; offset {offset} is past the end]"
+        return f"[{_disp(p)} has {total} lines; offset {offset} is past the end]"
     shown, size = [], 0
     for i, line in enumerate(lines, start + 1):
         row = f"{i}\t{line[:500]}"
@@ -673,8 +874,9 @@ def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
         shown.append(row)
         size += len(row) + 1
     end = start + len(shown)
-    more = f" Use offset={end + 1} to continue." if end < total else ""
-    return "\n".join(shown) + f"\n[lines {start + 1}-{end} of {total}.{more}]"
+    total_label = str(total) if exact else f"{total}+"
+    more = f" Use offset={end + 1} to continue." if (not exact or end < total) else ""
+    return "\n".join(shown) + f"\n[lines {start + 1}-{end} of {total_label}.{more}]"
 
 
 def _workspace_existing_file(path: str) -> Path:
@@ -696,9 +898,9 @@ def _expand_paad_copy(text: str) -> tuple[str, int]:
 
 
 # ----------------------------------------------------------------------------- changing files
-@mcp.tool(annotations=DESTRUCTIVE)
+@_register_tool(DESTRUCTIVE)
 def write_file(path: str, content: str) -> str:
-    """Create a new file or fully replace a read file. Supports <<COPY:path:L1-L2>> to splice read file lines without re-decoding them. Use edit_file for partial changes."""
+    """Create a new file or replace a read file. Supports <<COPY:path:L1-L2>>. Use edit_file for partial changes."""
     p = _safe(path)
     _check_writable(p)
     _check_fresh(p)
@@ -710,7 +912,7 @@ def write_file(path: str, content: str) -> str:
     return f"Wrote {len(content)} characters to {_rel(p)}{copy_note}" + _lint(p)
 
 
-@mcp.tool(annotations=EDITS)
+@_register_tool(EDITS)
 def edit_file(
     path: str,
     old_string: str = "",
@@ -719,10 +921,12 @@ def edit_file(
     start_line: int | None = None,
     end_line: int | None = None,
 ) -> str:
-    """Replace exact old_string OR 1-based inclusive line range (start_line..end_line after read_file) with new_string. Supports <<COPY:path:L1-L2>> inside new_string."""
+    """Replace exact old_string OR 1-based inclusive start_line..end_line (after read_file) with new_string. Supports <<COPY:path:L1-L2>>."""
     p = _existing_file(path)
     _check_writable(p)
-    text = p.read_text(encoding="utf-8")
+    raw_text = p.read_text(encoding="utf-8", errors="replace")
+    has_bom = raw_text.startswith("\ufeff")
+    text = raw_text[1:] if has_bom else raw_text
     new_string, copied_lines = _expand_paad_copy(new_string)
     copy_note = f" (spliced {copied_lines} lines via COPY)" if copied_lines else ""
 
@@ -737,7 +941,7 @@ def edit_file(
             raise ToolError(str(e))
         if updated == text:
             raise ToolError("Line-range edit produced identical content; nothing to change.")
-        p.write_text(updated, encoding="utf-8")
+        p.write_text(("\ufeff" + updated) if has_bom else updated, encoding="utf-8")
         _mark_read(p)
         return f"Edited {_rel(p)}: replaced lines {start_line}-{end_line} ({replaced_n} lines){copy_note}." + _lint(p)
 
@@ -770,19 +974,29 @@ def edit_file(
         raise ToolError(f"old_string was not found in {path}.{hint}")
     if count > 1 and not replace_all:
         raise ToolError(f"old_string appears {count} times in {path}. Include more surrounding lines to make it unique, or set replace_all=true.")
-    p.write_text(text.replace(old_string, new_string), encoding="utf-8")
+    replaced = text.replace(old_string, new_string)
+    p.write_text(("\ufeff" + replaced) if has_bom else replaced, encoding="utf-8")
     _mark_read(p)
     return f"Edited {_rel(p)}: replaced {count if replace_all else 1} occurrence(s){copy_note}." + _lint(p)
 
 
-@mcp.tool(annotations=SHELL)
+@_register_tool(SHELL)
 def run_command(command: str, timeout_seconds: int = 30) -> str:
-    """Run a Windows cmd.exe command in workspace (builds, tests, git, installs, downloads). No Unix flags (mkdir -p, rm -rf). timeout_seconds: 1-300."""
+    """Run a shell command in workspace (builds, tests, git, file ops, installs). timeout_seconds: 1-300."""
     timeout = max(1, min(timeout_seconds, 300))
-    warn = _unix_flag_warning(command)
+    warn = _unix_flag_warning(command) if os.name == "nt" else ""
     # pc3w: subprocess.run(timeout=) only kills the shell; a child that keeps the pipes open (a GUI app from
     # `dotnet run`, a dev server) blocked the tool for 340 s in iter_pc3v. Kill the whole tree on timeout.
-    proc = subprocess.Popen(command, shell=True, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     try:
         so, se = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1109,6 +1323,8 @@ def _run_ro_ps(script: str, timeout: int = 25) -> str:
             ["powershell", "-NoProfile", "-Command", script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:

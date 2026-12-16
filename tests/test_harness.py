@@ -710,3 +710,343 @@ def test_live_session_warmup_and_multi_chat_cache_prefix(ws_env):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_read_file_rejects_binary_fast_and_streams_large_text(ws_env):
+    m = _load_mod("test_mcp_bin", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    mkv = ws_env / "Baby Driver (2017) (1080p).mkv"
+    mkv.write_bytes(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x88matroska\x00\x00" + b"\x00\xff" * 4096)
+    with pytest.raises(Exception, match="binary file"):
+        m.read_file(str(mkv), offset=1, limit=5)
+
+    # Large text file (> 4 MiB) streams cleanly without blowing RAM
+    big = ws_env / "large.log"
+    line = "log entry payload 0123456789abcdef\n"
+    n_lines = (4 * 1024 * 1024 // len(line)) + 500
+    big.write_text(line * n_lines, encoding="utf-8")
+    out = m.read_file("large.log", offset=10, limit=3)
+    assert out.startswith("10\tlog entry payload")
+    assert f"lines 10-12 of {n_lines}." in out
+
+
+def test_list_dir_max_depth_space_safe_digest_and_compact_schema(ws_env):
+    m = _load_mod("test_mcp_depth", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+
+    media = ws_env / "media"
+    (media / "Iron Man 3 (2013) [1080p]").mkdir(parents=True)
+    (media / "Collections" / "F1 The Movie").mkdir(parents=True)
+    (media / "Star Trek" / "Voyager" / "Season 1").mkdir(parents=True)
+    (media / "Single Movies").mkdir(parents=True)
+    (media / "Single Movies" / "Avatar The Way Of Water (2022) (4K).mkv").write_bytes(b"\x00" * 16)
+    (media / "Single Movies" / "Baby Driver (2017) (1080p).mkv").write_bytes(b"\x00" * 16)
+
+    # max_depth=2 shows depth 1 and 2, NOT depth 3
+    d2 = m.list_dir(str(media), max_depth=2)
+    assert "Collections/F1 The Movie/" in d2
+    assert "Star Trek/Voyager/" in d2
+    assert "Star Trek/Voyager/Season 1/" not in d2
+    # max_depth=3 reaches Season 1 in one call
+    d3 = m.list_dir(str(media), max_depth=3)
+    assert "Star Trek/Voyager/Season 1/" in d3
+
+    # digest_result preserves full filenames containing spaces (never truncates to '[1080p]/' or '(4K).mkv')
+    top = m.list_dir(str(media))
+    dig_top = a.digest_result("list_dir", {"path": str(media)}, top)
+    assert "Iron Man 3 (2013) [1080p]/" in dig_top
+    single = m.list_dir(str(media / "Single Movies"))
+    dig_single = a.digest_result("list_dir", {"path": str(media / "Single Movies")}, single)
+    assert "Avatar The Way Of Water (2022) (4K).mkv" in dig_single
+    assert "Baby Driver (2017) (1080p).mkv" in dig_single
+
+    # _compact_schema removes Pydantic 'title' & nullable anyOf; coerce_args strips None optional args
+    raw_schema = {
+        "title": "edit_fileArguments",
+        "type": "object",
+        "properties": {
+            "path": {"title": "Path", "type": "string"},
+            "start_line": {"title": "Start Line", "anyOf": [{"type": "integer"}, {"type": "null"}], "default": None},
+        },
+        "required": ["path"],
+    }
+    comp = a._compact_schema(raw_schema)
+    assert "title" not in comp and "title" not in comp["properties"]["path"]
+    assert comp["properties"]["start_line"] == {"type": "integer"}
+    coerced = a.coerce_args(comp, {"path": "a.py", "start_line": None})
+    assert coerced == {"path": "a.py"}
+    assert a.validate_args("edit_file", comp, coerced) is None
+    assert a.coerce_args(comp, {"path": "a.py", "start_line": "12"}) == {"path": "a.py", "start_line": 12}
+
+
+def test_live_media_folder_organisation_unblocked(ws_env, tmp_path_factory):
+    """Reproduces the Inkling 2 external media-folder failure mode and verifies all fixes:
+    parallel list_dir batching (no skipped calls), no search-without-read block on list_dir,
+    no silent run_command -> grep hijacking, and no forced continuation on confirmation plans."""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    mcp_mod = _load_mod("test_mcp_media", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    media_root = tmp_path_factory.mktemp("external_media")
+    for sub in ("Collections", "Single Movies", "Star Trek", "Reacher S02", "Terra Nova S01"):
+        d = media_root / sub
+        d.mkdir()
+        (d / f"{sub} sample.mkv").write_bytes(b"\x00\x01\x02\x03")
+
+    step = {"n": 0}
+    observed_tools: list[tuple[str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            step["n"] += 1
+            n = step["n"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if n == 1:
+                chunks = [
+                    {"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "id": "l0", "function": {"name": "list_dir", "arguments": json.dumps({"path": str(media_root)})}},
+                    ]}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            elif n == 2:
+                # 5 parallel list_dir calls in one turn: ALL must run (never skipped, never blocked!)
+                tcs = [
+                    {"index": i, "id": f"l{i+1}", "function": {
+                        "name": "list_dir",
+                        "arguments": json.dumps({"path": str(media_root / sub)}),
+                    }}
+                    for i, sub in enumerate(("Collections", "Single Movies", "Star Trek", "Reacher S02", "Terra Nova S01"))
+                ]
+                chunks = [
+                    {"choices": [{"delta": {"tool_calls": tcs}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            elif n == 3:
+                # Explore shell command must execute as run_command, NOT be hijacked into grep!
+                cmd = f'dir "{media_root}"' if os.name == "nt" else f'ls "{media_root}"'
+                chunks = [
+                    {"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "id": "rc1", "function": {"name": "run_command", "arguments": json.dumps({"command": cmd})}},
+                    ]}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            else:
+                # Proposal asking user to confirm, containing "I'll" and no "?" in last 200 chars:
+                # must finish immediately without a forced narration-nudge turn!
+                plan = (
+                    "Here is the proposed Jellyfin folder structure:\n"
+                    "- Movies/ (Collections, Single Movies)\n"
+                    "- TV Shows/ (Star Trek, Reacher, Terra Nova)\n\n"
+                    "Two things I need from you:\n"
+                    "1. Confirm the layout.\n"
+                    "2. Confirm whether to keep all variants.\n\n"
+                    "I won't move anything until you confirm — and I'll flag any ambiguous files rather than guess."
+                )
+                chunks = [
+                    {"choices": [{"delta": {"content": plan}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            for ch in chunks:
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{port}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            ws = a.Workspace(ws_env)
+            tb = a.ToolBox()
+            for fn_name, ro in [("list_dir", True), ("read_file", True), ("grep", True), ("run_command", False)]:
+                fn = getattr(mcp_mod, fn_name)
+                async def _wrap(args, _name=fn_name, _fn=fn):
+                    observed_tools.append((_name, json.dumps(args, sort_keys=True)))
+                    try:
+                        return _fn(**args), False
+                    except Exception as e:
+                        return str(e), True
+                tb.add(a.Tool(fn_name, fn.__doc__ or "", {"type": "object", "properties": {}}, _wrap, read_only=ro))
+
+            # Verify mid-stream prefetch allows list_dir while keeping grep excluded
+            assert live._can_midstream_prefetch(0, "list_dir", [{"function": {"name": "list_dir"}}], tb.tools) is True
+            assert live._can_midstream_prefetch(0, "grep", [{"function": {"name": "grep"}}], tb.tools) is False
+
+            events = []
+            sess = live.LiveSession(cfg, ws, tb, a.Permissions("yolo"), on_event=events.append, think_budget=512)
+            sess.feed(f"Organise my Jellyfin media folder at {media_root}")
+            await sess.wait_idle()
+            await sess.aclose()
+            return events
+
+        evs = asyncio.run(run())
+        # Exactly 4 model turns (no forced extra turn after confirmation proposal!)
+        assert step["n"] == 4
+        # All 6 list_dir calls ran + 1 run_command ran; ZERO phantom grep calls!
+        tool_names = [nm for nm, _ in observed_tools]
+        assert tool_names.count("list_dir") == 6
+        assert tool_names.count("run_command") == 1
+        assert tool_names.count("grep") == 0
+        # Zero tool errors!
+        tool_errors = [e for e in evs if e.get("type") == "tool_result" and e.get("status") == "error"]
+        assert tool_errors == []
+        done = [e for e in evs if e.get("type") == "done"]
+        assert len(done) == 1 and "proposed Jellyfin folder structure" in done[0]["content"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_inproc_mcp_toolbox_and_windows_json_repair(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+
+    # 1) In-process ToolBox loads all 10 built-in tools without spawning a subprocess
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    assert set(tb.tools) == {
+        "glob", "list_dir", "grep", "read_file", "write_file",
+        "edit_file", "run_command", "web_search", "web_fetch", "system_info",
+    }
+    # Schemas are compact: no Pydantic 'title', nullable start_line collapsed to integer
+    assert "title" not in tb.tools["edit_file"].schema
+    assert tb.tools["edit_file"].schema["properties"]["start_line"] == {"type": "integer"}
+
+    async def _call():
+        txt, err = await tb.tools["list_dir"].run({"path": str(ws_env / "app")})
+        assert not err and "main.py" in txt
+        # ToolError maps cleanly to (msg, True)
+        etxt, is_err = await tb.tools["read_file"].run({"path": "does-not-exist.txt"})
+        assert is_err and "does not exist" in etxt
+
+    asyncio.run(_call())
+
+    # 2) repair_json_args fixes Windows backslashes, trailing commas, and missing closing brace
+    rep_win = a.repair_json_args(r'{"path": "D:\Videos\Movies\Star Trek"}')
+    assert rep_win is not None and json.loads(rep_win) == {"path": r"D:\Videos\Movies\Star Trek"}
+    rep_comma = a.repair_json_args('{"path": "app/main.py", "limit": 20,}')
+    assert rep_comma is not None and json.loads(rep_comma) == {"path": "app/main.py", "limit": 20}
+    rep_brace = a.repair_json_args('{"path": "app/main.py"')
+    assert rep_brace is not None and json.loads(rep_brace) == {"path": "app/main.py"}
+    assert a.repair_json_args('{"path": "unterminated') is None
+
+
+def test_live_resilience_overflow_503_repetition_and_sae_tier0(ws_env):
+    """Verifies automatic recovery from HTTP 503, HTTP 400 context overflow, streaming reasoning
+    repetition loops, and Windows-backslash malformed tool JSON, plus Tier-0 fast follow-ups."""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    # Unit checks on new SAE-Think fast paths
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=2,
+        located=False, did_edit=False, verify_state="none", last_finish="length",
+    ) == (True, 0, 0)
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=2,
+        located=False, did_edit=False, verify_state="none", last_step_kind="command_ok",
+    ) == (True, 0, 0)
+
+    calls_seen: list[dict] = []
+    tool_invoked: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            calls_seen.append(body)
+            n = len(calls_seen)
+            if n == 1:
+                # Transient HTTP 503 -> must auto-retry without failing the turn
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"error":"Loading model"}')
+                return
+            if n == 2:
+                # Emit a tool call with invalid unescaped Windows-style backslash JSON!
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                bad_json = r'{"path": "app\main.py"}'
+                ch = {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "c_win", "function": {"name": "read_file", "arguments": bad_json}},
+                ]}, "finish_reason": "tool_calls"}]}
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if n == 3:
+                # Simulate HTTP 400 context overflow -> must compact & auto-retry!
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"request exceeds the available context size (n_ctx=8192)"}')
+                return
+            if n == 4:
+                # Simulate stuck repetition loop inside reasoning -> stream_async must cut early!
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                loop_phrase = "Let me reconsider the directory structure and check every single detail again carefully. " * 2
+                for _ in range(18):
+                    ch = {"choices": [{"delta": {"reasoning_content": loop_phrase}}]}
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            # n == 5: after repetition cut, harness must drop to Tier 0 (enable_thinking=False) and finish cleanly
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            ch = {"choices": [{"delta": {"content": "Recovered cleanly and finished."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{port}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            ws = a.Workspace(ws_env)
+            tb = a.ToolBox()
+
+            async def _fake_read(args):
+                tool_invoked.append(args)
+                return ("line1\n" * 120), False
+
+            tb.add(a.Tool("read_file", "read", {"type": "object", "properties": {"path": {"type": "string"}}}, _fake_read, read_only=True))
+            events = []
+            sess = live.LiveSession(cfg, ws, tb, a.Permissions("yolo"), on_event=events.append, think_budget=1024)
+            sess.feed("Check the file and summarise its contents")
+            await sess.wait_idle()
+            await sess.aclose()
+            return events
+
+        evs = asyncio.run(run())
+        # All 5 requests executed: 503 -> repaired tool call -> 400 overflow -> repetition cut -> Tier-0 finish!
+        assert len(calls_seen) == 5
+        assert tool_invoked == [{"path": r"app\main.py"}]
+        assert any(e.get("type") == "repetition_cut" and e.get("where") == "reasoning" for e in evs)
+        # Final recovery request forced Tier 0 (enable_thinking=False)
+        assert calls_seen[4].get("chat_template_kwargs") == {"enable_thinking": False}
+        done = [e for e in evs if e.get("type") == "done"]
+        assert len(done) == 1 and "Recovered cleanly" in done[0]["content"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

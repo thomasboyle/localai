@@ -203,6 +203,23 @@ describe('AgentBridge', () => {
     assert.equal(b.isRisky('run_command'), true);
     assert.equal(b.isRisky('read_file'), false);
   });
+
+  it('resolves runTurn immediately on done event without polling delay', async () => {
+    const b = new AgentBridge();
+    const writes = [];
+    b.status.running = true;
+    b.proc = {
+      stdin: { writable: true, write: (chunk) => writes.push(JSON.parse(chunk)) },
+    };
+    const t0 = Date.now();
+    const p = b.runTurn({ text: 'hello' });
+    assert.equal(writes.length, 1);
+    const turnId = writes[0].id;
+    b._emit({ type: 'done', turn_id: turnId, content: 'hi' });
+    const res = await p;
+    assert.equal(res.content, 'hi');
+    assert.ok(Date.now() - t0 < 30, 'event-driven runTurn should settle without 50ms poll delay');
+  });
 });
 
 describe('llama launch environment & args', () => {

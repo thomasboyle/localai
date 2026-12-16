@@ -22,6 +22,7 @@ function harnessFiles(agentPath) {
     agentPath,
     path.join(dir, 'live.py'),
     path.join(dir, 'mcp.py'),
+    path.join(dir, 'paad.py'),
   ];
 }
 
@@ -180,8 +181,6 @@ class AgentBridge {
       });
     });
 
-    // Give stdin thread a moment, then init
-    await new Promise((r) => setTimeout(r, 50));
     const init = {
       op: 'init',
       server_path: this.status.serverPath,
@@ -195,9 +194,32 @@ class AgentBridge {
     };
     if (opts.maxTokens) init.max_tokens = opts.maxTokens;
     if (opts.thinkBudget != null && opts.thinkBudget !== '') init.think_budget = opts.thinkBudget;
-    this._write(init);
 
-    const ready = await readyPromise;
+    // Send init immediately once bridge_hello arrives (with a short fallback timer) — no blind sleep or race.
+    let initSent = false;
+    const sendInit = () => {
+      if (initSent || !this.proc) return;
+      initSent = true;
+      try { this._write(init); } catch { /* readyPromise rejects on exit/error */ }
+    };
+    const offHello = this.onEvent((ev) => {
+      if (ev.type === 'bridge_hello') {
+        offHello();
+        sendInit();
+      }
+    });
+    const helloFallback = setTimeout(() => {
+      offHello();
+      sendInit();
+    }, 150);
+
+    let ready;
+    try {
+      ready = await readyPromise;
+    } finally {
+      clearTimeout(helloFallback);
+      offHello();
+    }
     this.status.running = true;
     this.status.error = null;
     this.status.tools = ready.tools || [];
@@ -367,10 +389,25 @@ class AgentBridge {
   async runTurn({ text, datetime, alwaysAllow, thinkBudget, chatId, history, emit, signal }) {
     if (!this.status.running) throw new Error('agent bridge not running');
     const turnId = randomUUID();
-    let done = null;
-    let error = null;
+    let settled = false;
     let interrupted = false;
-    let abortAt = 0;
+    let abortTimer = null;
+    let resolveTurn;
+    let rejectTurn;
+    const turnPromise = new Promise((resolve, reject) => {
+      resolveTurn = resolve;
+      rejectTurn = reject;
+    });
+    const finishOk = (ev) => {
+      if (settled) return;
+      settled = true;
+      resolveTurn(ev);
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      rejectTurn(err instanceof Error ? err : new Error(String(err || 'agent error')));
+    };
     const onEv = (ev) => {
       if (ev.type === 'heartbeat') {
         if (typeof emit === 'function') emit(ev);
@@ -378,23 +415,23 @@ class AgentBridge {
       }
       if (INTERNAL.has(ev.type)) return;
       if (ev.turn_id && ev.turn_id !== turnId && (ev.type === 'done' || ev.type === 'error')) {
-        // ignore other turns
-        if (ev.type === 'done' || (ev.type === 'error' && ev.turn_id)) return;
-      }
-      if (ev.type === 'done' && (!ev.turn_id || ev.turn_id === turnId)) {
-        done = ev;
-      }
-      if (ev.type === 'error' && ev.turn_id === turnId) {
-        error = ev.error || 'agent error';
+        return;
       }
       if (typeof emit === 'function') emit(ev);
+      if (ev.type === 'done' && (!ev.turn_id || ev.turn_id === turnId)) {
+        finishOk(ev);
+      } else if (ev.type === 'error' && ev.turn_id === turnId) {
+        finishErr(ev.error || 'agent error');
+      } else if (ev.type === 'error' && !ev.turn_id && !this.proc) {
+        finishErr('agent bridge exited during turn');
+      }
     };
     const off = this.onEvent(onEv);
     const abort = () => {
       if (interrupted) return;
       interrupted = true;
-      abortAt = Date.now();
       this.interrupt();
+      abortTimer = setTimeout(() => finishErr('aborted'), 15000);
     };
     if (signal) {
       if (signal.aborted) abort();
@@ -402,6 +439,7 @@ class AgentBridge {
     }
     this._turnBusy = true;
     try {
+      if (!this.proc) throw new Error('agent bridge exited during turn');
       const turnMsg = {
         op: 'turn',
         id: turnId,
@@ -413,17 +451,10 @@ class AgentBridge {
       if (chatId) turnMsg.chat_id = String(chatId);
       if (Array.isArray(history)) turnMsg.history = history;
       this._write(turnMsg);
-      while (!done && !error) {
-        if (!this.proc) throw new Error('agent bridge exited during turn');
-        if (interrupted && Date.now() - abortAt > 15000) {
-          throw new Error('aborted');
-        }
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      if (error) throw new Error(error);
-      return done;
+      return await turnPromise;
     } finally {
       this._turnBusy = false;
+      if (abortTimer) clearTimeout(abortTimer);
       off();
       if (signal) signal.removeEventListener('abort', abort);
       if (this._reloadWhenIdle) {

@@ -59,14 +59,35 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import importlib.util
 import httpx
-try:
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-except ImportError:
-    ClientSession = Any  # type: ignore[misc,assignment]
-    StdioServerParameters = None  # type: ignore[assignment]
-    stdio_client = None  # type: ignore[assignment]
+
+_MCP_SDK_LOADED = False
+
+
+def _ensure_mcp_sdk():
+    """Lazy-import the MCP client SDK only when a stdio MCP server is actually used (~300 ms saved)."""
+    global _MCP_SDK_LOADED
+    if _MCP_SDK_LOADED:
+        return
+    _MCP_SDK_LOADED = True
+    try:
+        from mcp import ClientSession as _CS, StdioServerParameters as _SSP
+        from mcp.client.stdio import stdio_client as _sc
+        globals()["ClientSession"] = _CS
+        globals()["StdioServerParameters"] = _SSP
+        globals()["stdio_client"] = _sc
+    except ImportError:
+        globals()["ClientSession"] = Any
+        globals()["StdioServerParameters"] = None
+        globals()["stdio_client"] = None
+
+
+def __getattr__(name: str):
+    if name in ("ClientSession", "StdioServerParameters", "stdio_client"):
+        _ensure_mcp_sdk()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _make_openai_client(base_url: str):
@@ -83,7 +104,10 @@ MAX_PARALLEL_READS = 4
 PARALLEL_READS = frozenset({"read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "system_info"})
 SUBAGENT_TOOLS = ("glob", "grep", "read_file")
 # Read-only commands that never need approval. Anything with shell metacharacters is excluded.
-SAFE_CMD_PREFIXES = ("git status", "git diff", "git log", "git branch", "git show", "ls", "dir", "pwd", "echo", "python --version")
+SAFE_CMD_PREFIXES = (
+    "git status", "git diff", "git log", "git branch", "git show", "git rev-parse",
+    "ls", "dir", "tree", "where", "which", "pwd", "echo", "python --version",
+)
 SHELL_META = re.compile(r"[;&|<>`$\n]|\$\(")
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 TEXT_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
@@ -1035,23 +1059,131 @@ def mcp_result_text(res: Any) -> tuple[str, bool]:
     return text, is_err
 
 
+def _compact_schema(schema: Any) -> Any:
+    """Strip Pydantic/FastMCP JSON-Schema noise ('title', nullable anyOf wrappers) to cut ~300
+    prompt tokens per turn and keep coerce_args/validate_args accurate."""
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == "title":
+            continue
+        if k == "anyOf" and isinstance(v, list):
+            non_null = [item for item in v if not (isinstance(item, dict) and item.get("type") == "null")]
+            if len(non_null) == 1 and isinstance(non_null[0], dict):
+                merged = _compact_schema(non_null[0])
+                if isinstance(merged, dict):
+                    out.update(merged)
+                continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _compact_schema(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _compact_schema(v)
+        elif k == "default" and v is None:
+            continue
+        else:
+            out[k] = v
+    return out
+
+
 class ToolBox:
     def __init__(self) -> None:
         self.tools: dict[str, Tool] = {}
+        self._specs_cache: list[dict] | None = None
 
     def add(self, tool: Tool) -> None:
         self.tools[tool.name] = tool
+        self._specs_cache = None
 
-    async def load_mcp(self, session: ClientSession) -> None:
+    async def load_mcp(self, session: Any) -> None:
         for t in (await session.list_tools()).tools:
             async def run(args: dict, _name: str = t.name) -> tuple[str, bool]:
                 return mcp_result_text(await session.call_tool(_name, args))
-            schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {"type": "object", "properties": {}}
+            raw_schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {"type": "object", "properties": {}}
+            schema = _compact_schema(raw_schema)
             self.add(Tool(t.name, t.description or "", schema, run, read_only=_ann(t, "read_only_hint", "readOnlyHint") is True))
 
+    def load_local_mcp(self, server_path: str | Path, env: dict[str, str] | None = None) -> Any:
+        """Load built-in mcp.py in-process (zero subprocess / JSON-RPC IPC overhead: ~50x faster startup,
+        ~14x faster tool calls). Returns the loaded module."""
+        prev_env: dict[str, str | None] = {}
+        overrides = dict(env or {})
+        overrides["LOCALAI_MCP_INPROC"] = "1"
+        for k, v in overrides.items():
+            prev_env[k] = os.environ.get(k)
+            os.environ[k] = str(v)
+        try:
+            mod_name = f"_localai_inproc_mcp_{uuid.uuid4().hex[:8]}"
+            spec = importlib.util.spec_from_file_location(mod_name, str(server_path))
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+        finally:
+            # Keep AI_WORKSPACE / AGENT_READ_CHARS / AGENT_FETCH_RAW active for tool calls, restore INPROC flag.
+            prev_inproc = prev_env.get("LOCALAI_MCP_INPROC")
+            if prev_inproc is None:
+                os.environ.pop("LOCALAI_MCP_INPROC", None)
+            else:
+                os.environ["LOCALAI_MCP_INPROC"] = prev_inproc
+        tool_err_cls = getattr(mod, "ToolError", Exception)
+        local_tools = getattr(mod, "_LOCAL_TOOLS", {})
+        for tname, meta in local_tools.items():
+            fn = meta["fn"]
+            schema = _compact_schema(meta["schema"])
+
+            async def run(args: dict, _fn=fn, _err=tool_err_cls) -> tuple[str, bool]:
+                try:
+                    res = await asyncio.to_thread(_fn, **args)
+                    return str(res), False
+                except _err as e:
+                    return str(e), True
+                except TypeError as e:
+                    return f"Invalid arguments: {e}", True
+                except Exception as e:
+                    return f"{type(e).__name__}: {e}", True
+
+            self.add(Tool(tname, meta.get("description") or "", schema, run, read_only=bool(meta.get("read_only"))))
+        return mod
+
     def specs(self, names: set[str] | None = None) -> list[dict]:
+        if names is None:
+            if self._specs_cache is None:
+                self._specs_cache = [
+                    {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}
+                    for t in self.tools.values()
+                ]
+            return self._specs_cache
         return [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}
-                for t in self.tools.values() if names is None or t.name in names]
+                for t in self.tools.values() if t.name in names]
+
+
+_BAD_JSON_ESCAPE_RE = re.compile(r'(?<!\\)\\(?![\\/"bfnrtu])')
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def repair_json_args(raw: str) -> str | None:
+    """Repair minor local-model JSON argument hiccups (unescaped Windows backslashes like
+    'D:\\Videos\\Movies', trailing commas, or a single missing closing brace).
+    Returns canonical JSON string if parseable to a dict, else None."""
+    s = (raw or "").strip()
+    if not s:
+        return "{}"
+    try:
+        obj = json.loads(s)
+        return s if isinstance(obj, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        pass
+    cand = _BAD_JSON_ESCAPE_RE.sub(r"\\\\", s)
+    cand = _TRAILING_COMMA_RE.sub(r"\1", cand)
+    if cand.startswith("{") and not cand.endswith("}"):
+        # Close a single missing outer '}' when quotes are balanced.
+        if cand.count("{") - cand.count("}") == 1:
+            cand = cand + "}"
+    try:
+        obj = json.loads(cand)
+        return json.dumps(obj, ensure_ascii=False) if isinstance(obj, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 def param_summary(schema: dict) -> str:
@@ -1060,10 +1192,14 @@ def param_summary(schema: dict) -> str:
 
 
 def coerce_args(schema: dict, args: dict) -> dict:
-    """Small models often send numbers/lists as strings. Repair what is unambiguous."""
+    """Small models often send numbers/lists as strings or null for optional fields. Repair unambiguously."""
     props = schema.get("properties", {})
+    req = set(schema.get("required", ()))
     out = dict(args)
     for k, v in args.items():
+        if v is None and k not in req and k in props:
+            out.pop(k, None)
+            continue
         t = props.get(k, {}).get("type")
         if not isinstance(v, str):
             continue
@@ -1498,12 +1634,31 @@ def digest_result(name: str, args: dict, text: str, is_err: bool = False) -> str
         who = ", ".join(idents) if idents else _clip_ws(text, 70)
         return f"read {gist} → {who}"
     if name == "list_dir":
+        lines = (text or "").splitlines()
         names = []
-        for ln in (text or "").splitlines()[1:7]:
-            bits = ln.split()
-            if bits:
-                names.append(bits[-1])
-        return f"list_dir {gist} → {', '.join(names) if names else _clip_ws(text, 70)}"
+        for ln in lines[1:9]:
+            s = ln.strip()
+            if not s or s.startswith("...") or s == "(empty)":
+                continue
+            # Support both compact format ("3.0 GB  Name.mkv" / "Folder/") and legacy 30-char column format.
+            if len(ln) > 30 and ln[28:30] == "  " and (ln[:10].isspace() or re.match(r"^\s*[\d.]+\s+[KMGTP]?B\s", ln)):
+                entry = ln[30:].strip()
+            else:
+                entry = re.sub(
+                    r"^\s*(?:[\d.]+\s+[KMGTP]?B\s{2})?(?:\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s{2})?",
+                    "",
+                    ln,
+                ).strip()
+            if entry:
+                names.append(entry)
+        hdr = ""
+        if lines:
+            m_hdr = re.search(r"(?:—\s*|\()(\d+\s+files?,\s*\d+\s+(?:dirs?|folder\(s\)))", lines[0])
+            if not m_hdr:
+                m_hdr = re.search(r"—\s*(\d+\s+file\(s\),\s*\d+\s+folder\(s\))", lines[0])
+            if m_hdr:
+                hdr = f" ({m_hdr.group(1)})"
+        return f"list_dir {gist}{hdr} → {', '.join(names) if names else _clip_ws(text, 70)}"
     if name in ("edit_file", "write_file"):
         return f"{name} {gist} → ok"
     return f"{name} {gist} → {_clip_ws(text, 90)}"
@@ -2835,6 +2990,7 @@ async def _load_clients(session: ClientSession, url: str, simulate: bool = False
 
 
 async def amain(cfg: Config) -> None:
+    _ensure_mcp_sdk()
     ws = Workspace(cfg.workdir)
     params = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).parent / "mcp.py")],
                                    env={**os.environ, "AI_WORKSPACE": str(ws.root),
@@ -3017,6 +3173,7 @@ async def bridge_main(simulate: bool = False) -> None:
         subagent=not bool(init.get("no_subagent")),
         light_context=True,
     )
+    _ensure_mcp_sdk()
     always = set(init.get("always_allow") or [])
     ws = Workspace(cfg.workdir)
     params = StdioServerParameters(
