@@ -377,13 +377,22 @@ class EfficiencyMonitor:
         self._last_nudge_step = -10
         self._nudges_sent = 0
         self._ctx_nudged = False
+        self._read_path_counts: dict[str, int] = {}
+        self._paged_path = ""
 
-    def record_step(self, step_records: list[tuple[str, bool, bool, bool]]) -> None:
+    def record_step(self, step_records: list[tuple[str, bool, bool, bool]], read_paths: list[str] | None = None) -> None:
         """Record one completed tool step: list of (tool_name, is_err, is_effectful, is_low_gain)."""
         if not step_records:
             return
         self.tool_steps += 1
         self.tool_calls += len(step_records)
+        self._paged_path = ""
+        for rp in read_paths or ():
+            key = str(rp).replace("\\", "/").strip().lower()
+            if key:
+                self._read_path_counts[key] = self._read_path_counts.get(key, 0) + 1
+                if self._read_path_counts[key] >= 3:
+                    self._paged_path = rp
         if len(step_records) >= 2:
             self.parallel_batches += 1
             self._single_streak = 0
@@ -411,8 +420,8 @@ class EfficiencyMonitor:
         self.zero_gain_streak = 0 if any_gain else self.zero_gain_streak + 1
 
     def think_cap(self) -> int | None:
-        """Suggest a tighter thinking budget during routine trickles, drift, or zero-gain spins."""
-        if self.zero_gain_streak >= 2 or self.readonly_streak >= 3 or self._single_streak >= 3:
+        """Suggest a tighter thinking budget during routine trickles, drift, paging spirals, or zero-gain spins."""
+        if self.zero_gain_streak >= 2 or self.readonly_streak >= 3 or self._single_streak >= 3 or self._paged_path:
             return 256
         return None
 
@@ -427,7 +436,10 @@ class EfficiencyMonitor:
         if step_num - self._last_nudge_step < 3:
             return ""
         msg = ""
-        if self.zero_gain_streak >= 2:
+        if self._paged_path:
+            msg = (f"[efficiency] You paged {self._paged_path} 3+ times. Stop paging line by line — "
+                   "act on the folder structure directly, or inspect/process it with one python -c script in run_command.")
+        elif self.zero_gain_streak >= 2:
             msg = ("[efficiency] Last 2 steps made no new progress. "
                    "Switch approach, combine what you need, or answer plainly with what is known.")
         elif self._single_streak >= 3:
@@ -788,7 +800,6 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
         }
 
     root_node = scan(str(base), "", 1)
-    per_dir = 6 if total_dirs <= 5 else 3
     lines = [f"{base}/ ({total_files} files, {total_dirs} dirs, {_human_size_short(total_bytes)}, depth<={max_depth})"]
     used = len(lines[0])
     truncated = False
@@ -802,40 +813,65 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
         used += len(ln) + 1
         return True
 
+    def _clip_name(nm: str, cap: int = 56) -> str:
+        return nm if len(nm) <= cap else nm[: cap - 1] + "…"
+
+    def _folder_line(indent: str, rel_d: str, cn: dict) -> str:
+        parts = []
+        nd = len(cn["subdirs"])
+        nf = len(cn["files"])
+        if nd:
+            parts.append(f"{nd} dir{'s' if nd != 1 else ''}")
+        if nf:
+            parts.append(f"{nf} file{'s' if nf != 1 else ''}")
+            if cn["dir_bytes"]:
+                parts.append(_human_size_short(cn["dir_bytes"]))
+        if not parts:
+            return f"{indent}{rel_d} (empty)"
+        meta = ", ".join(parts)
+        flist = cn["files"]
+        # Add a compact inline sample of files or leaf subdirs so the model sees contents without multi-line bloat.
+        if nd and not cn["children"]:
+            sub_names = ", ".join(f"{dn}/" for dn, _ in cn["subdirs"][:8])
+            if nd > 8:
+                sub_names += f", +{nd - 8} more"
+            return f"{indent}{rel_d} ({meta}: {sub_names})"
+        if nf == 1 and not nd:
+            return f"{indent}{rel_d} ({meta}: {_clip_name(flist[0][0])})"
+        if 2 <= nf <= 7 and not nd:
+            names_s = ", ".join(_clip_name(fn, 38) for fn, _ in flist)
+            if len(names_s) <= 280:
+                return f"{indent}{rel_d} ({meta}: {names_s})"
+        if nf >= 2 and not nd:
+            return f"{indent}{rel_d} ({meta}: {_clip_name(flist[0][0], 42)} .. {_clip_name(flist[-1][0], 42)})"
+        return f"{indent}{rel_d} ({meta})"
+
     def render(node: dict) -> None:
         indent = "  " * (node["depth"] - 1)
-        flist = node["files"]
-        cap = 12 if node["depth"] == 1 else per_dir
-        if len(flist) <= cap:
-            for fn, fsz in flist:
-                if not emit(f"{indent}{_human_size_short(fsz)}  {fn}"):
+        if node["depth"] == 1:
+            # Structure-first: show top-level files (compact) and every folder + its sub-structure.
+            for fn, fsz in node["files"][:12]:
+                if not emit(f"{_human_size_short(fsz)}  {fn}"):
                     return
-        else:
-            head_n = max(1, cap - 1)
-            for fn, fsz in flist[:head_n]:
-                if not emit(f"{indent}{_human_size_short(fsz)}  {fn}"):
+            if len(node["files"]) > 12:
+                if not emit(f"... (+{len(node['files']) - 12} more top-level files)"):
                     return
-            if not emit(f"{indent}... (+{len(flist) - head_n - 1} more)"):
-                return
-            ln_n, ln_sz = flist[-1]
-            if not emit(f"{indent}{_human_size_short(ln_sz)}  {ln_n}"):
-                return
         cmap = {c["prefix"]: c for c in node["children"]}
         for dname, _ in node["subdirs"]:
             rel_d = node["prefix"] + dname + "/"
             cn = cmap.get(rel_d)
             if cn is not None:
-                parts = []
-                if cn["subdirs"]:
-                    parts.append(f"{len(cn['subdirs'])} dirs")
-                if cn["files"]:
-                    parts.append(f"{len(cn['files'])} files")
-                    if cn["dir_bytes"]:
-                        parts.append(_human_size_short(cn["dir_bytes"]))
-                suf = f" ({', '.join(parts)})" if parts else " (empty)"
-                if not emit(f"{indent}{rel_d}{suf}"):
+                # Collapse leaf-only season/sub-folder lists onto 1 compact line when depth == 2 and all children are leaves.
+                if (cn["depth"] == 2 and cn["subdirs"] and not cn["files"]
+                        and cn["children"] and all(not gc["subdirs"] for gc in cn["children"]) and len(cn["children"]) >= 3):
+                    kid_bits = [f"{gc['prefix'].rstrip('/').rsplit('/', 1)[-1]}/ [{len(gc['files'])}f]" for gc in cn["children"]]
+                    if not emit(f"{indent}{rel_d} ({len(cn['subdirs'])} dirs: {', '.join(kid_bits)})"):
+                        return
+                    continue
+                if not emit(_folder_line(indent, rel_d, cn)):
                     return
-                render(cn)
+                if cn["children"]:
+                    render(cn)
             else:
                 if not emit(f"{indent}{rel_d}"):
                     return
@@ -843,6 +879,8 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
     render(root_node)
     if truncated:
         lines.append("... [preview capped; call list_dir on a specific subfolder only if needed]")
+    else:
+        lines.append("(complete folder structure above — act directly without reading listing files or re-listing)")
     return "\n".join(lines)
 
 
@@ -2571,7 +2609,7 @@ class LiveSession:
                 and not _CONTINUE_RE.match(user_bits[-1] or "")):
             prompt_dirs = _extract_prompt_dirs(" ".join(user_bits))
             if prompt_dirs:
-                per_cap = max(800, 1800 // len(prompt_dirs))
+                per_cap = max(1000, 2400 // len(prompt_dirs))
                 previews: list[str] = []
                 for pdir in prompt_dirs:
                     try:
@@ -2679,16 +2717,20 @@ class LiveSession:
                                     and _est * ratio <= ctx - 1536):
             return view
         self._compaction_fallbacks += 1
-        keep_n = max(4, min(ctx // 1500, 8))
+        keep_n = max(2, min(ctx // 3000, 6))
         self._compact_events_once(keep=keep_n)
         view, post_est = self._build_clean_view()
+        if post_est * ratio > int(ctx * 0.80):
+            # Step down aggressively until guaranteed below n_ctx (prevents 8K HTTP 400 overflows).
+            self._compact_events_once(keep=1, min_clear=120, force=True)
+            view, post_est = self._build_clean_view()
         self._post_compact_est = post_est
         self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": post_est})
-        if post_est * ratio <= int(ctx * 0.92):
+        if post_est * ratio <= int(ctx * 0.88):
             return view
         return self._view_compacted()
 
-    def _compact_events_once(self, keep: int = 5, min_clear: int = 300, *, force: bool = False) -> None:
+    def _compact_events_once(self, keep: int = 3, min_clear: int = 300, *, force: bool = False) -> None:
         """Replace older bulky tool results IN THE LOG with their one-line digest. Costs one cache miss
         now; later steps are append-only on the new base (the old fallback re-cleared every step)."""
         # 1) old reasoning first: biggest block, and the model does not need to re-read anything after.
@@ -2720,32 +2762,58 @@ class LiveSession:
             if changed:
                 self.events[i] = {**m, "tool_calls": new_calls}
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
+        ratio = max(float(getattr(self, "_tok_ratio", 1.0)), 1.0)
         if not force:
             _, post_est = self._build_clean_view()
-            if post_est * getattr(self, "_tok_ratio", 1.0) <= int(ctx * 0.55):
+            if post_est * ratio <= int(ctx * 0.55):
                 return
         tool_idx = [i for i, m in enumerate(self.events) if m.get("role") == "tool"]
-        for i in tool_idx[:-keep] if keep else tool_idx:
-            m = self.events[i]
-            c = str(m.get("content") or "")
-            if len(c) <= min_clear or c.startswith("[cleared]"):
-                continue
-            meta = m.get("_meta") or {}
-            digest = meta.get("digest") or f"{meta.get('name', 'tool')} result ({len(c)} chars)"
-            self.events[i] = {**m, "content": f"[cleared] {digest}. Re-read a file if you need its text again."}
-        if force and keep > 0:
-            # If even the kept tail is still over budget, trim oversized kept tool results to fit n_ctx.
-            ratio = max(float(getattr(self, "_tok_ratio", 1.0)), 1.0)
+
+        def _clear_tools(k: int, mc: int) -> None:
+            targets = tool_idx[:-k] if k > 0 else tool_idx
+            for i in targets:
+                m = self.events[i]
+                c = str(m.get("content") or "")
+                if len(c) <= mc or c.startswith("[cleared]"):
+                    continue
+                meta = m.get("_meta") or {}
+                digest = meta.get("digest") or f"{meta.get('name', 'tool')} result ({len(c)} chars)"
+                self.events[i] = {**m, "content": f"[cleared] {digest}. Re-read a file if you need its text again."}
+
+        _clear_tools(keep, min_clear)
+        if force:
+            # Progressively tighten until estimated prompt tokens safely fit inside 72% of ctx.
+            target_tok = int(ctx * 0.72)
+            for next_k in (min(keep, 1), 0):
+                _, cur_est = self._build_clean_view()
+                if cur_est * ratio <= target_tok:
+                    break
+                if next_k < keep:
+                    _clear_tools(next_k, min(min_clear, 100))
+                _, cur_est = self._build_clean_view()
+                if cur_est * ratio > target_tok and next_k > 0:
+                    max_tool_chars = max(500, int((ctx * 0.20) * 3.2 / ratio))
+                    for i in tool_idx[-next_k:]:
+                        m = self.events[i]
+                        c = str(m.get("content") or "")
+                        if len(c) > max_tool_chars:
+                            cut = c.rfind("\n", 0, max_tool_chars)
+                            head = c[:cut] if cut > 200 else c[:max_tool_chars]
+                            self.events[i] = {**m, "content": head + "\n[trimmed to fit context window]"}
+            # If older user/assistant turns (e.g. long prior chat history) still push past target_tok, drop oldest turns.
             _, cur_est = self._build_clean_view()
-            if cur_est * ratio > int(ctx * 0.78):
-                max_tool_chars = max(600, int((ctx * 0.30) * 3.2 / ratio))
-                for i in tool_idx[-keep:]:
-                    m = self.events[i]
-                    c = str(m.get("content") or "")
-                    if len(c) > max_tool_chars:
-                        cut = c.rfind("\n", 0, max_tool_chars)
-                        head = c[:cut] if cut > 200 else c[:max_tool_chars]
-                        self.events[i] = {**m, "content": head + "\n[trimmed to fit context window]"}
+            if cur_est * ratio > target_tok and len(self.events) > 4:
+                # Find the start of the most recent user message to preserve the active request + tail.
+                last_user = next((i for i in range(len(self.events) - 1, -1, -1) if self.events[i].get("role") == "user"), 0)
+                if last_user > 0:
+                    self.events = self.events[last_user:]
+                else:
+                    # Single long burst: keep the user turn + newest 4 events (assistant/tool pairs).
+                    tail_start = max(1, len(self.events) - 4)
+                    while tail_start < len(self.events) and self.events[tail_start].get("role") == "tool":
+                        tail_start += 1
+                    if tail_start > 1 and tail_start < len(self.events):
+                        self.events = [self.events[0]] + self.events[tail_start:]
         # pc3u: the file being edited most recently is almost always re-read right after a compaction
         # (iter_pc3s/t: 15-20 s per re-read step). Put its CURRENT text into its newest cleared read result
         # instead, so the re-read step is not needed. Generic: any file, any language; small files only.
@@ -2782,9 +2850,14 @@ class LiveSession:
                     break
 
     def _view_compacted(self) -> list[dict]:
-        # System prompt must be a stable KV-cache prefix. Live datetime and the findings
-        # ledger are appended at the END of the view (compile_view also keeps findings late).
-        view = A.compile_view(self.events, self._system(), self.cfg.keep_results)
+        # System prompt must be a stable KV-cache prefix. Step keep_results down until guaranteed to fit ctx.
+        ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
+        ratio = max(float(getattr(self, "_tok_ratio", 1.0)), 1.0)
+        view = A.compile_view(self.events, self._system(), min(self.cfg.keep_results, 2))
+        for kr in (1, 0):
+            if self._est_tokens(view) * ratio <= int(ctx * 0.80):
+                break
+            view = A.compile_view(self.events, self._system(), kr, min_clear=100)
         # Merge consecutive same-role plain messages: some chat templates demand alternation,
         # and mid-task user input can land right after a harness note.
         merged: list[dict] = []
@@ -3170,7 +3243,7 @@ class LiveSession:
             data = resp.json()
             n_ctx = int((data.get("default_generation_settings") or {}).get("n_ctx") or data.get("n_ctx") or 0)
             cur = int(getattr(self.cfg, "ctx", 8192) or 8192)
-            if n_ctx > cur:
+            if n_ctx >= 1024 and n_ctx != cur:
                 self.cfg.ctx = n_ctx
                 self._log({"type": "ctx_synced", "old_ctx": cur, "n_ctx": n_ctx})
         except Exception:
@@ -3316,7 +3389,7 @@ class LiveSession:
                     err_low = str(result.error).lower()
                     # Auto-recover from context-window overflow (HTTP 400 n_ctx / context exceeded)
                     if ("http 400" in err_low and any(k in err_low for k in ("context", "n_ctx", "exceed", "too long", "prompt is too long"))
-                            and self._ctx_recoveries < 2 and len(self.events) > 1):
+                            and self._ctx_recoveries < 3 and len(self.events) > 1):
                         self._ctx_recoveries += 1
                         # Calibrate exact _tok_ratio & n_ctx directly from llama-server's error payload if present.
                         m_pt = _CTX_ERR_TOKENS_RE.search(str(result.error))
@@ -3327,12 +3400,12 @@ class LiveSession:
                                 self.cfg.ctx = err_ctx
                         le = int(getattr(self, "_last_view_est", 0) or 0)
                         if m_pt and le > 100:
-                            exact_ratio = min(2.5, max(1.0, int(m_pt.group(1)) / le))
+                            exact_ratio = min(2.8, max(1.0, int(m_pt.group(1)) / le))
                             self._tok_ratio = max(float(getattr(self, "_tok_ratio", 1.0)), exact_ratio)
                         else:
-                            self._tok_ratio = min(2.5, float(getattr(self, "_tok_ratio", 1.0)) * 1.35)
-                        keep_after = 2 if self._ctx_recoveries == 1 else 1
-                        self._compact_events_once(keep=keep_after, min_clear=100, force=True)
+                            self._tok_ratio = min(2.8, float(getattr(self, "_tok_ratio", 1.0)) * 1.35)
+                        keep_after = 2 if self._ctx_recoveries == 1 else (1 if self._ctx_recoveries == 2 else 0)
+                        self._compact_events_once(keep=keep_after, min_clear=80, force=True)
                         self._post_compact_est = 0
                         self._log({"type": "ctx_overflow_recovery", "attempt": self._ctx_recoveries,
                                    "tok_ratio": round(self._tok_ratio, 3), "error": result.error})
@@ -3350,6 +3423,7 @@ class LiveSession:
                     final_text = f"[model error] {result.error}"
                     break
                 self._transient_retries = 0
+                self._ctx_recoveries = 0
 
                 content = A.strip_think(result.content)
                 calls = [c for c in result.tool_calls if c["function"]["name"]]
@@ -3430,6 +3504,7 @@ class LiveSession:
                 bad_calls = getattr(self, "_bad_calls", set())
                 answered_ids: set[str] = set()
                 step_eff_records: list[tuple[str, bool, bool, bool]] = []
+                step_read_paths: list[str] = []
 
                 def _can_parallel_ro(call_obj: dict) -> bool:
                     if call_obj["id"] in bad_calls:
@@ -3484,6 +3559,8 @@ class LiveSession:
                         or str(text).startswith("[harness] Identical to the output")
                         or (name in ("grep", "glob") and _is_empty_search(name, text))
                     )
+                    if name == "read_file" and _pth:
+                        step_read_paths.append(str(_pth))
                     step_eff_records.append((name, bool(is_err), is_eff, low_gain))
                     self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
                                         "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
@@ -3564,7 +3641,7 @@ class LiveSession:
                         self.events.append({"role": "tool", "tool_call_id": c["id"], "content": "Not run: the user interrupted.",
                                             "_meta": {"name": c["function"]["name"]}})
                 # Task-agnostic efficiency check + throttled freshness stamp (append-only, KV-cache safe).
-                self.efficiency.record_step(step_eff_records)
+                self.efficiency.record_step(step_eff_records, read_paths=step_read_paths)
                 if self.events and self.events[-1].get("role") == "tool":
                     last = self.events[-1]
                     ctx_sz = max(1, int(getattr(self.cfg, "ctx", 8192) or 8192))
@@ -3749,7 +3826,7 @@ async def live_bridge_main(simulate: bool = False) -> None:
         resolved_server = builtin_mcp
     tool_env = {
         "AI_WORKSPACE": str(ws.root),
-        "AGENT_READ_CHARS": str(cfg.inline_limit * 2),
+        "AGENT_READ_CHARS": str(min(cfg.inline_limit * 2, max(2000, int(cfg.ctx * 0.30)))),
         "AGENT_FETCH_RAW": "40000",   # pc3ac: whole page to the excerpt, not its first 6000 chars
     }
 

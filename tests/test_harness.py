@@ -1251,8 +1251,9 @@ def test_fair_budget_list_dir_tree_and_turn1_auto_listing(ws_env, tmp_path_facto
         assert len(seen_user_msgs) == 1
         assert "[auto-listing " in seen_user_msgs[0]
         assert "Reacher.S02/" in seen_user_msgs[0]
-        assert "Star Trek/Voyager/Season 7/" in seen_user_msgs[0]
+        assert "Star Trek/Voyager/" in seen_user_msgs[0] and "Season 7/" in seen_user_msgs[0]
         assert "The Grand Tour S07E01/" in seen_user_msgs[0]
+        assert "complete folder structure above" in seen_user_msgs[0]
         # _last_user_text strips [auto-listing ...] cleanly
         assert "[auto-listing" not in clean_req and str(movies) in clean_req
     finally:
@@ -1312,6 +1313,16 @@ def test_agnostic_efficiency_monitor_and_done_stats(ws_env):
         located=True, did_edit=True, verify_state="failed",
         efficiency_cap=256,
     ) == (False, 1024, 2)
+
+    # 6) Repeatedly paging the same file (e.g. _listing.txt) triggers the paging-spiral cue
+    em_page = live.EfficiencyMonitor()
+    em_page.record_step([("read_file", False, False, False), ("read_file", False, False, False)],
+                        read_paths=["D:\\Videos\\Movies\\_listing.txt", "D:\\Videos\\Movies\\_listing.txt"])
+    em_page.record_step([("read_file", False, False, False)],
+                        read_paths=["D:\\Videos\\Movies\\_listing.txt"])
+    page_cue = em_page.check(2, ctx_fill=0.4)
+    assert "[efficiency]" in page_cue and "paged" in page_cue and "3+ times" in page_cue
+    assert em_page.think_cap() == 256
 
 
 
