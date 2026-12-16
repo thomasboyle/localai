@@ -315,6 +315,38 @@ function extrasHasFlag(extras, names) {
   });
 }
 
+function extrasGetFlagValue(extras, names) {
+  const set = new Set(names);
+  for (let i = 0; i < extras.length; i++) {
+    const s = String(extras[i]);
+    if (set.has(s) && i + 1 < extras.length) {
+      return String(extras[i + 1]).trim();
+    }
+    const eq = s.indexOf('=');
+    if (eq > 0 && set.has(s.slice(0, eq))) {
+      return s.slice(eq + 1).trim();
+    }
+  }
+  return null;
+}
+
+function normalizeKvCacheType(v) {
+  const s = v == null ? '' : String(v).trim().toLowerCase();
+  return s || 'f16';
+}
+
+function resolveKvCacheTypes(settings, extras = null) {
+  const ex = Array.isArray(extras) ? extras : (Array.isArray(settings?.extra_args) ? settings.extra_args : []);
+  const configured = normalizeKvCacheType(settings?.kv_cache_type);
+  const flashAttn = settings?.flash_attn !== false;
+  const unquantized = configured === 'f16' || configured === 'bf16' || configured === 'f32';
+  const defaultCtk = configured;
+  const defaultCtv = (!flashAttn && !unquantized) ? 'f16' : configured;
+  const ctk = extrasGetFlagValue(ex, ['-ctk', '--cache-type-k']) || defaultCtk;
+  const ctv = extrasGetFlagValue(ex, ['-ctv', '--cache-type-v']) || defaultCtv;
+  return { ctk, ctv };
+}
+
 const BOOLEAN_EXTRA_FLAGS = new Set([
   '--no-op-offload',
   '--op-offload',
@@ -323,6 +355,7 @@ const BOOLEAN_EXTRA_FLAGS = new Set([
   '--no-ui',
   '--metrics',
   '--jinja',
+  '--spec-default',
 ]);
 
 function stripExtrasFlags(extras, names, { stripValues = true, dropCpuExpsOt = false } = {}) {
@@ -642,6 +675,31 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('--cache-reuse', '256');
   }
 
+  // Zero-VRAM lossless n-gram speculative decoding (skip if disabled or overridden in extra_args).
+  if (!extrasHasFlag(extras, ['--spec-type', '--spec-default'])) {
+    const specDecode = settings.spec_decode == null ? 'ngram-mod' : String(settings.spec_decode).trim().toLowerCase();
+    if (specDecode && specDecode !== 'none' && specDecode !== 'off' && specDecode !== 'false') {
+      extras.push('--spec-type', specDecode);
+    }
+  }
+
+  // Smaller micro-batch trims Vulkan compute scratch VRAM without affecting B=1 decode.
+  if (!extrasHasFlag(extras, ['-ub', '--ubatch-size'])) {
+    const ub = settings.ubatch_size == null ? 256 : Number(settings.ubatch_size);
+    if (Number.isInteger(ub) && ub > 0) {
+      extras.push('-ub', String(ub));
+    }
+  }
+
+  // Matched KV cache types aligned with the UI/models fit estimator (default f16/f16 on Vulkan).
+  const { ctk, ctv } = resolveKvCacheTypes(settings, extras);
+  if (!extrasHasFlag(extras, ['-ctk', '--cache-type-k'])) {
+    extras.push('-ctk', ctk);
+  }
+  if (!extrasHasFlag(extras, ['-ctv', '--cache-type-v'])) {
+    extras.push('-ctv', ctv);
+  }
+
   // Inject / normalize fit policy for auto offload.
   if (autoNgl) {
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
@@ -664,7 +722,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       }
     }
     if (!extrasHasFlag(extras, ['-fitt', '--fit-target'])) {
-      extras.push('-fitt', '256');
+      extras.push('-fitt', '512');
     }
   } else {
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
@@ -1188,6 +1246,7 @@ module.exports = {
   parsePosixPsOutput,
   discoverVulkanBinDirs,
   buildChildEnv,
+  resolveKvCacheTypes,
   queryGpuFreeVramMib,
   createRuntimeState,
   updateRuntimeFromLogLine,

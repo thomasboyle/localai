@@ -256,9 +256,9 @@ function bytesPerWeightFromName(name) {
 
 /**
  * Estimate KV cache MiB for ctx tokens with given cache types.
- * ctk/ctv: 'q8_0' | 'q4_0' | 'f16' etc.
+ * ctk/ctv: 'f16' | 'q8_0' | 'q4_0' etc.
  */
-function estimateKvMib(meta, ctx, ctk = 'q8_0', ctv = 'q4_0') {
+function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
   if (!meta || !meta.layers || !meta.embeddingLength || !meta.headCount) return null;
   let layers = meta.layers;
   if (meta.loopCount && meta.loopCount > 1 && meta.loopStart != null && meta.loopEnd != null && meta.loopEnd > meta.loopStart) {
@@ -292,9 +292,9 @@ function estimateMoeGpuFit(meta, fileSizeBytes, opts = {}) {
   if (!meta || !meta.isMoE || !meta.layers || !meta.expertCount) return null;
   const vramMib = opts.vramMib || 8192;
   const ctx = opts.contextSize || 32768;
-  const ctk = opts.ctk || 'q8_0';
-  const ctv = opts.ctv || 'q4_0';
-  const computeMarginMib = opts.computeMarginMib || 256;
+  const ctk = opts.ctk || 'f16';
+  const ctv = opts.ctv || 'f16';
+  const computeMarginMib = opts.computeMarginMib || 512;
   const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
   const bpw = bytesPerWeightFromName(opts.fileName || '');
 
@@ -315,6 +315,8 @@ function estimateMoeGpuFit(meta, fileSizeBytes, opts = {}) {
   return {
     vramMib,
     contextSize: ctx,
+    ctk,
+    ctv,
     kvMib,
     computeMarginMib,
     denseMib: Math.round(denseMib),
@@ -325,8 +327,8 @@ function estimateMoeGpuFit(meta, fileSizeBytes, opts = {}) {
     expertsActive: meta.expertUsed,
     bpw,
     note: moeLayersGpu > 0
-      ? `fits ~${moeLayersGpu}/${meta.layers} MoE layers (whole experts) after ${ctx} KV`
-      : `dense+${ctx} KV may leave little room for experts — fit will decide at load`,
+      ? `fits ~${moeLayersGpu}/${meta.layers} MoE layers (whole experts) after ${ctx} ${ctk}/${ctv} KV`
+      : `dense+${ctx} ${ctk}/${ctv} KV may leave little room for experts — fit will decide at load`,
   };
 }
 

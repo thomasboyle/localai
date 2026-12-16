@@ -45,9 +45,10 @@ function pairMmproj(files, opts = {}) {
   const mmprojs = files.filter((f) => isMmproj(f.name));
   const models = files.filter((f) => !isMmproj(f.name) && !isVocabOnly(f.name, f.size));
   const ctx = Number(opts.contextSize) || 32768;
-  const ctk = opts.ctk || 'q8_0';
-  const ctv = opts.ctv || 'q4_0';
+  const ctk = opts.ctk || 'f16';
+  const ctv = opts.ctv || 'f16';
   const vramMib = Number(opts.vramMib) || 8192;
+  const computeMarginMib = Number(opts.computeMarginMib) || 512;
 
   return models.map((m) => {
     const base = m.name.replace(/\.gguf$/i, '').toLowerCase();
@@ -64,23 +65,26 @@ function pairMmproj(files, opts = {}) {
         ctk,
         ctv,
         vramMib,
+        computeMarginMib,
       });
     } else if (meta) {
       const kvMib = estimateKvMib(meta, ctx, ctk, ctv);
       const fileMib = m.size / (1024 * 1024);
-      const weightBudget = vramMib - (kvMib || 0) - 256;
+      const weightBudget = vramMib - (kvMib || 0) - computeMarginMib;
       const layersGpu = meta.layers && fileMib > 0
         ? Math.max(0, Math.min(meta.layers, Math.floor((weightBudget / fileMib) * meta.layers)))
         : null;
       fit = {
         vramMib,
         contextSize: ctx,
+        ctk,
+        ctv,
         kvMib,
         dense: true,
         layersGpu,
         note: layersGpu != null
-          ? `fits ~${layersGpu}/${meta.layers} layers after ${ctx} KV (fit decides at load)`
-          : `fit will pack layers after ${ctx} KV`,
+          ? `fits ~${layersGpu}/${meta.layers} layers after ${ctx} ${ctk}/${ctv} KV (fit decides at load)`
+          : `fit will pack layers after ${ctx} ${ctk}/${ctv} KV`,
       };
     }
     return {

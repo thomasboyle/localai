@@ -41,9 +41,16 @@ or set **Customize > llama-server path** to `llama.cpp\build-vulkan\bin\Release\
 - **Device selection**: LocalAI launches `llama-server` with `--device Vulkan0` by default
   (configurable via **Customize > Vulkan device**; set to `auto` to let `llama-server` choose,
   or `Vulkan1`, `none`, etc.). Run `llama-server --list-devices` to inspect available Vulkan GPUs.
-- **Auto offload**: With **GPU offload** set to `auto`, LocalAI passes `-ngl auto -fit on`
-  so `llama-server` fits dense layers and MoE experts into available Vulkan VRAM after
-  reserving KV cache for the configured context size.
+- **Auto offload**: With **GPU offload** set to `auto`, LocalAI passes `-ngl auto -fit on -fitt 512 -ub 256`
+  so `llama-server` trims Vulkan compute scratch VRAM and keeps a safer Windows WDDM headroom margin while
+  fitting dense layers and MoE experts into available Vulkan VRAM.
+- **KV cache type**: Defaults to matched `-ctk f16 -ctv f16` (fastest decode on Vulkan FlashAttention when
+  the model fits in VRAM). Switch **Customize > KV cache type** to `Q8_0` (`-ctk q8_0 -ctv q8_0`) when a
+  model is tight on VRAM or spilling layers/experts to CPU; the model picker's VRAM fit estimate uses the
+  same effective KV type.
+- **Speculative decoding**: Defaults to `--spec-type ngram-mod` (zero-VRAM, lossless n-gram drafting for
+  faster code/tool-call/edit decode). Configurable via **Customize > Speculative decoding** (`Off` disables
+  it, or pass an explicit `--spec-type` in `extra_args` to override).
 - **Migrating from an older CUDA settings file**: If `interface/data/settings.json` already
   exists from an earlier CUDA setup, update **Customize > llama-server path** to your
   `build-vulkan` binary and save.

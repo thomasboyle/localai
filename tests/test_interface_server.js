@@ -225,6 +225,9 @@ describe('llama Vulkan launch environment & args', () => {
   it('defaults to the Vulkan llama-server build and Vulkan0 device with no model-specific overrides', () => {
     assert.match(DEFAULTS.llama_server_path, /llama\.cpp[\\/]+build-vulkan[\\/]+bin[\\/]+llama-server(?:\.exe)?$/);
     assert.equal(DEFAULTS.vulkan_device, 'Vulkan0');
+    assert.equal(DEFAULTS.spec_decode, 'ngram-mod');
+    assert.equal(DEFAULTS.ubatch_size, 256);
+    assert.equal(DEFAULTS.kv_cache_type, 'f16');
     assert.equal('twil_parallel_single_stream' in DEFAULTS, false);
     assert.equal('twil_ambr' in DEFAULTS, false);
     assert.equal('inkling2_spec_mode' in DEFAULTS, false);
@@ -240,11 +243,78 @@ describe('llama Vulkan launch environment & args', () => {
       assert.equal(args[args.indexOf('-ngl') + 1], 'auto');
       assert.equal(args[args.indexOf('-fit') + 1], 'on');
       assert.equal(args[args.indexOf('-fitc') + 1], '8192');
+      assert.equal(args[args.indexOf('-fitt') + 1], '512');
+      assert.equal(args[args.indexOf('-ub') + 1], '256');
+      assert.equal(args[args.indexOf('-ctk') + 1], 'f16');
+      assert.equal(args[args.indexOf('-ctv') + 1], 'f16');
       assert.equal(args[args.indexOf('-fa') + 1], 'on');
       assert.equal(args[args.indexOf('--checkpoint-min-step') + 1], '512');
       assert.equal(args[args.indexOf('--cache-reuse') + 1], '256');
-      assert.equal(args.includes('--spec-type'), false);
+      assert.equal(args[args.indexOf('--spec-type') + 1], 'ngram-mod');
     }
+
+    // Speculative decoding can be disabled via setting or overridden cleanly in extra_args (no mixing).
+    const noSpecArgs = llama.buildArgs({ ...DEFAULTS, spec_decode: 'none' }, '/models/m.gguf', null);
+    assert.equal(noSpecArgs.includes('--spec-type'), false);
+
+    const customSpecArgs = llama.buildArgs(
+      { ...DEFAULTS, extra_args: ['--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'] },
+      '/models/m.gguf',
+      null
+    );
+    assert.equal(customSpecArgs.filter((a) => a === '--spec-type').length, 1);
+    assert.equal(customSpecArgs[customSpecArgs.indexOf('--spec-type') + 1], 'draft-mtp');
+
+    // Custom ubatch_size / kv_cache_type and explicit extra_args overrides are honored.
+    const q8Args = llama.buildArgs(
+      { ...DEFAULTS, kv_cache_type: 'q8_0', ubatch_size: 128 },
+      '/models/m.gguf',
+      null
+    );
+    assert.equal(q8Args[q8Args.indexOf('-ub') + 1], '128');
+    assert.equal(q8Args[q8Args.indexOf('-ctk') + 1], 'q8_0');
+    assert.equal(q8Args[q8Args.indexOf('-ctv') + 1], 'q8_0');
+
+    // Quantized V cache requires flash attention; disabling flash_attn falls back V to f16 safely.
+    const noFaQ8Args = llama.buildArgs(
+      { ...DEFAULTS, flash_attn: false, kv_cache_type: 'q8_0' },
+      '/models/m.gguf',
+      null
+    );
+    assert.equal(noFaQ8Args[noFaQ8Args.indexOf('-ctk') + 1], 'q8_0');
+    assert.equal(noFaQ8Args[noFaQ8Args.indexOf('-ctv') + 1], 'f16');
+
+    const extraKvUbArgs = llama.buildArgs(
+      { ...DEFAULTS, extra_args: ['--jinja', '-ub', '512', '-fitt', '384', '--cache-type-k=q8_0', '-ctv', 'q8_0'] },
+      '/models/m.gguf',
+      null
+    );
+    assert.equal(extraKvUbArgs.filter((a) => a === '-ub').length, 1);
+    assert.equal(extraKvUbArgs[extraKvUbArgs.indexOf('-ub') + 1], '512');
+    assert.equal(extraKvUbArgs.filter((a) => a === '-fitt').length, 1);
+    assert.equal(extraKvUbArgs[extraKvUbArgs.indexOf('-fitt') + 1], '384');
+    assert.equal(extraKvUbArgs.includes('-ctk'), false);
+    assert.equal(extraKvUbArgs.includes('--cache-type-k=q8_0'), true);
+    assert.equal(extraKvUbArgs.filter((a) => a === '-ctv').length, 1);
+    assert.deepEqual(
+      llama.resolveKvCacheTypes({ ...DEFAULTS, extra_args: ['--cache-type-k=q8_0', '-ctv', 'q8_0'] }),
+      { ctk: 'q8_0', ctv: 'q8_0' }
+    );
+    assert.deepEqual(
+      llama.resolveKvCacheTypes({ ...DEFAULTS, kv_cache_type: 'f16' }),
+      { ctk: 'f16', ctv: 'f16' }
+    );
+
+    // GGUF KV estimator defaults to f16/f16 and halves KV MiB for matched q8_0/q8_0.
+    const sampleMeta = { layers: 32, embeddingLength: 4096, headCount: 32, headCountKv: 8, isMoE: true, expertCount: 8, expertUsed: 2 };
+    const f16Kv = ggufMeta.estimateKvMib(sampleMeta, 8192);
+    const q8Kv = ggufMeta.estimateKvMib(sampleMeta, 8192, 'q8_0', 'q8_0');
+    assert.equal(f16Kv, 1024);
+    assert.equal(q8Kv, 512);
+    const moeFit = ggufMeta.estimateMoeGpuFit(sampleMeta, 8 * 1024 * 1024 * 1024, { contextSize: 8192 });
+    assert.equal(moeFit.ctk, 'f16');
+    assert.equal(moeFit.ctv, 'f16');
+    assert.equal(moeFit.computeMarginMib, 512);
 
     // Setting vulkan_device='auto' omits --device; explicit extra_args -dev/--device overrides default.
     const autoDevArgs = llama.buildArgs({ ...DEFAULTS, vulkan_device: 'auto' }, '/models/m.gguf', null);

@@ -2315,6 +2315,9 @@ const SETTINGS_FIELDS = [
     ['presence_penalty', 'number', 'Presence penalty'],
   ['max_tokens', 'number', 'Max tokens'],
   ['context_size', 'number', 'Context size'],
+  ['ubatch_size', 'number', 'Micro-batch size (-ub)'],
+  ['kv_cache_type', 'kv-cache-type', 'KV cache type (-ctk / -ctv)'],
+  ['spec_decode', 'spec-decode', 'Speculative decoding'],
   ['gpu_layers', 'gpu-offload', 'GPU offload'],
   ['vulkan_device', 'text', 'Vulkan device (e.g. Vulkan0, auto, none)'],
   ['threads', 'number', 'Threads'],
@@ -2395,6 +2398,34 @@ function openSettings() {
         input.appendChild(stub);
         input.value = cur;
       }
+    } else if (type === 'kv-cache-type' || type === 'spec-decode') {
+      input = document.createElement('select');
+      input.name = key;
+      const options = type === 'kv-cache-type'
+        ? [
+            ['f16', 'F16 (fastest Vulkan decode when model fits VRAM)'],
+            ['q8_0', 'Q8_0 (halves KV VRAM; fits more layers/experts on GPU)'],
+          ]
+        : [
+            ['ngram-mod', 'n-gram mod (lossless, 0 VRAM)'],
+            ['none', 'Off'],
+          ];
+      for (const [val, text] of options) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = text;
+        input.appendChild(opt);
+      }
+      const fallback = type === 'kv-cache-type' ? 'f16' : 'ngram-mod';
+      const cur = String(state.settings?.[key] || fallback);
+      input.value = cur;
+      if (cur && input.value !== cur) {
+        const custom = document.createElement('option');
+        custom.value = cur;
+        custom.textContent = cur;
+        input.appendChild(custom);
+        input.value = cur;
+      }
     } else if (type === 'gpu-offload') {
       input = document.createElement('div');
       input.className = 'gpu-offload-field';
@@ -2443,7 +2474,9 @@ function openSettings() {
     }
     input.name = key;
     input.id = lab.htmlFor;
-    if (type !== 'checkbox' && type !== 'model-default') input.value = state.settings?.[key] ?? '';
+    if (type !== 'checkbox' && type !== 'model-default' && type !== 'kv-cache-type' && type !== 'spec-decode') {
+      input.value = state.settings?.[key] ?? '';
+    }
     form.appendChild(input);
   }
   let panel = document.getElementById('mcp-panel');

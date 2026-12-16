@@ -434,13 +434,11 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'GET' && p === '/api/models') {
     const folder = url.searchParams.get('folder') || settings.models_folder;
-    const extras = Array.isArray(settings.extra_args) ? settings.extra_args : [];
-    const ctkIdx = extras.findIndex((a) => a === '-ctk' || a === '--cache-type-k');
-    const ctvIdx = extras.findIndex((a) => a === '-ctv' || a === '--cache-type-v');
+    const { ctk, ctv } = llama.resolveKvCacheTypes(settings);
     const list = models.scan(folder, {
       contextSize: settings.context_size || 32768,
-      ctk: ctkIdx >= 0 ? extras[ctkIdx + 1] : 'q8_0',
-      ctv: ctvIdx >= 0 ? extras[ctvIdx + 1] : 'q4_0',
+      ctk,
+      ctv,
       vramMib: settings.vram_mib || 8192,
     });
     return sendJson(res, 200, { folder, models: list, gpu_layers: settings.gpu_layers });
