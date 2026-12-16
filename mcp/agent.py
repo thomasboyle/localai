@@ -99,7 +99,7 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".agent"}
 EDIT_TOOLS = {"edit_file", "write_file"}
 # Tools that CHANGE something outside the conversation. A turn that claims work was done must
 # have at least one of these in its transcript, or the claim is narration.
-EFFECTFUL_TOOLS = {"write_file", "edit_file", "run_command"}
+EFFECTFUL_TOOLS = {"write_file", "edit_file", "run_command", "file_ops"}
 MAX_PARALLEL_READS = 4
 PARALLEL_READS = frozenset({"read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "system_info"})
 SUBAGENT_TOOLS = ("glob", "grep", "read_file")
@@ -1661,6 +1661,9 @@ def digest_result(name: str, args: dict, text: str, is_err: bool = False) -> str
         return f"list_dir {gist}{hdr} → {', '.join(names) if names else _clip_ws(text, 70)}"
     if name in ("edit_file", "write_file"):
         return f"{name} {gist} → ok"
+    if name == "file_ops":
+        first_line = (text or "").splitlines()[0] if text else "ok"
+        return f"file_ops → {_clip_ws(first_line, 90)}"
     return f"{name} {gist} → {_clip_ws(text, 90)}"
 
 

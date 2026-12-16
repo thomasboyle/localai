@@ -199,6 +199,7 @@ describe('AgentBridge', () => {
     assert.equal(b.isRisky('write_file'), true);
     assert.equal(b.isRisky('edit_file'), true);
     assert.equal(b.isRisky('run_command'), true);
+    assert.equal(b.isRisky('file_ops'), true);
     assert.equal(b.isRisky('read_file'), false);
   });
 

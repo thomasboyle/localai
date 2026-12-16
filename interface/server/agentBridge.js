@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
 
-const RISKY = new Set(['write_file', 'edit_file', 'run_command']);
+const RISKY = new Set(['write_file', 'edit_file', 'run_command', 'file_ops']);
 
 const INTERNAL = new Set([
   'bridge_hello', 'ready', 'log', 'status', 'reset_ok',

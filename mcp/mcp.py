@@ -30,6 +30,7 @@ import platform
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -1188,17 +1189,223 @@ def edit_file(
     return f"Edited {_rel(p)}: replaced {count if replace_all else 1} occurrence(s){copy_note}." + _lint(p)
 
 
+def _resolve_fs_path(raw: str) -> Path:
+    """Resolve a workspace-relative or absolute host path for file_ops (forbids .agent and bare roots)."""
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        raise ToolError("Empty path in file_ops.")
+    if _is_absolute(s):
+        p = Path(_expand_host_path(s))
+        try:
+            p = p.resolve()
+        except OSError:
+            p = Path(_expand_host_path(s))
+        if not p.exists() and re.match(r"(?i)^[a-z]:", s) and any(ch in s for ch in "\t\n\r\b\f"):
+            repaired = Path(_expand_host_path(s.translate(_WIN_CTRL_MAP)))
+            try:
+                repaired = repaired.resolve()
+            except OSError:
+                pass
+            if repaired.exists() or repaired.parent.exists():
+                p = repaired
+    else:
+        p = (ROOT / s).resolve()
+    try:
+        if p.relative_to(ROOT).parts[:1] == (".agent",):
+            raise ToolError("The .agent folder is managed by the harness and cannot be modified.")
+    except ValueError:
+        pass
+    return p
+
+
+def _guard_non_root(p: Path, op: str) -> None:
+    if p == p.parent:
+        raise ToolError(f"Refusing to {op} filesystem/drive root '{p}'.")
+    try:
+        if p == Path.home().resolve():
+            raise ToolError(f"Refusing to {op} home directory '{p}'.")
+    except OSError:
+        pass
+
+
+def _merge_dir_into(src: Path, dst: Path) -> None:
+    """Move all entries from directory `src` into existing directory `dst`, then remove empty `src`."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in list(src.iterdir()):
+        target = dst / child.name
+        if child.is_dir() and target.is_dir():
+            _merge_dir_into(child, target)
+        elif target.exists():
+            raise FileExistsError(f"Destination already exists: {target}")
+        else:
+            shutil.move(str(child), str(target))
+    try:
+        src.rmdir()
+    except OSError:
+        pass
+
+
+@_register_tool(DESTRUCTIVE)
+def file_ops(operations: list) -> str:
+    """Run batch filesystem ops in ONE call (workspace or host paths, no shell escaping needed). operations: list of {op: 'mkdir'|'move'|'copy'|'delete', src, dst, path}. Auto-creates parent dirs and merges folders cleanly."""
+    if not isinstance(operations, list) or not operations:
+        raise ToolError("operations must be a non-empty list of objects, e.g. [{'op': 'move', 'src': '...', 'dst': '...'}].")
+    if len(operations) > 250:
+        raise ToolError("Too many operations in one call (max 250).")
+
+    done: list[str] = []
+    errors: list[str] = []
+    for idx, item in enumerate(operations, 1):
+        if not isinstance(item, dict):
+            errors.append(f"#{idx}: expected object")
+            continue
+        raw_op = str(item.get("op") or item.get("action") or "").strip().lower()
+        if raw_op in ("mkdir", "makedirs", "md"):
+            op = "mkdir"
+        elif raw_op in ("move", "mv", "rename", "ren"):
+            op = "move"
+        elif raw_op in ("copy", "cp"):
+            op = "copy"
+        elif raw_op in ("delete", "del", "remove", "rm", "rmdir"):
+            op = "delete"
+        else:
+            errors.append(f"#{idx}: unknown op {raw_op!r} (use mkdir|move|copy|delete)")
+            continue
+        try:
+            if op == "mkdir":
+                raw_p = str(item.get("path") or item.get("dst") or item.get("dest") or item.get("target") or "")
+                p = _resolve_fs_path(raw_p)
+                p.mkdir(parents=True, exist_ok=True)
+                done.append(f"mkdir {p}")
+            elif op == "move":
+                raw_s = str(item.get("src") or item.get("source") or item.get("from") or "")
+                raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "")
+                src = _resolve_fs_path(raw_s)
+                dst = _resolve_fs_path(raw_d)
+                _guard_non_root(src, "move")
+                if not src.exists():
+                    raise FileNotFoundError(f"Source does not exist: {src}")
+                if src == dst:
+                    done.append(f"skip (same path) {src}")
+                    continue
+                if dst.exists():
+                    if src.is_file() and dst.is_dir():
+                        target = dst / src.name
+                        if target.exists():
+                            raise FileExistsError(f"Destination already exists: {target}")
+                        shutil.move(str(src), str(target))
+                        done.append(f"move {src.name} -> {target}")
+                    elif src.is_dir() and dst.is_dir():
+                        _merge_dir_into(src, dst)
+                        done.append(f"merge {src.name}/ -> {dst}/")
+                    else:
+                        raise FileExistsError(f"Destination already exists: {dst}")
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dst))
+                    done.append(f"move {src.name} -> {dst}")
+            elif op == "copy":
+                raw_s = str(item.get("src") or item.get("source") or item.get("from") or "")
+                raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "")
+                src = _resolve_fs_path(raw_s)
+                dst = _resolve_fs_path(raw_d)
+                if not src.exists():
+                    raise FileNotFoundError(f"Source does not exist: {src}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_dir():
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                else:
+                    target = (dst / src.name) if dst.is_dir() else dst
+                    shutil.copy2(src, target)
+                done.append(f"copy {src.name} -> {dst}")
+            elif op == "delete":
+                raw_p = str(item.get("path") or item.get("src") or item.get("target") or "")
+                p = _resolve_fs_path(raw_p)
+                _guard_non_root(p, "delete")
+                if not p.exists():
+                    done.append(f"skip (already absent) {p}")
+                    continue
+                if p.is_dir():
+                    if item.get("recursive"):
+                        shutil.rmtree(p)
+                    else:
+                        p.rmdir()  # safe: only removes empty directories unless recursive=true
+                else:
+                    p.unlink()
+                done.append(f"delete {p}")
+        except Exception as e:
+            errors.append(f"#{idx} ({op}): {e}")
+
+    lines = [f"file_ops: {len(done)} succeeded, {len(errors)} failed (of {len(operations)})."]
+    for d in done[:40]:
+        lines.append(f"  ok: {d}")
+    if len(done) > 40:
+        lines.append(f"  ... (+{len(done) - 40} more ok)")
+    for er in errors[:20]:
+        lines.append(f"  ERR: {er}")
+    if errors and not done:
+        raise ToolError("\n".join(lines))
+    return "\n".join(lines)
+
+
+def _cmd_env() -> dict[str, str]:
+    """Ensure the harness's own Python (and Node if present) are on PATH and UTF-8 I/O is enabled."""
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    path_key = next((k for k in env if k.lower() == "path"), "PATH")
+    cur_path = env.get(path_key, "")
+    prepend: list[str] = []
+    py_dir = os.path.dirname(sys.executable)
+    if py_dir and py_dir.lower() not in cur_path.lower():
+        prepend.append(py_dir)
+    if os.name == "nt":
+        for extra in (r"C:\Program Files\nodejs",):
+            if os.path.isdir(extra) and extra.lower() not in cur_path.lower():
+                prepend.append(extra)
+    if prepend:
+        env[path_key] = os.pathsep.join(prepend) + (os.pathsep + cur_path if cur_path else "")
+    return env
+
+
+_MULTILINE_PY_C_RE = re.compile(
+    r'^\s*(?:(?:"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?))\s+-c\s+(?P<q>["\'])(?P<code>.*)(?P=q)\s*$',
+    re.S | re.I,
+)
+
+
 @_register_tool(SHELL)
 def run_command(command: str, timeout_seconds: int = 30) -> str:
-    """Run a shell command in workspace (builds, tests, git, file ops, installs). timeout_seconds: 1-300."""
+    """Run a shell command in workspace (builds, tests, git, installs). For batch file moves/renames/mkdir, prefer file_ops. timeout_seconds: 1-300."""
     timeout = max(1, min(timeout_seconds, 300))
     warn = _unix_flag_warning(command) if os.name == "nt" else ""
+    env = _cmd_env()
+    tmp_script: str | None = None
+    popen_cmd: object = command
+    use_shell = True
+
+    if os.name == "nt" and "\n" in (command or ""):
+        # cmd.exe /c silently truncates at the first newline! Unwrap python -c or run via temp .cmd.
+        m_py = _MULTILINE_PY_C_RE.match(command)
+        if m_py:
+            popen_cmd = [sys.executable, "-c", m_py.group("code")]
+            use_shell = False
+        else:
+            fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".cmd")
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write("@echo off\r\n" + command.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
+            popen_cmd = ["cmd.exe", "/d", "/c", tmp_script]
+            use_shell = False
+
     # pc3w: subprocess.run(timeout=) only kills the shell; a child that keeps the pipes open (a GUI app from
     # `dotnet run`, a dev server) blocked the tool for 340 s in iter_pc3v. Kill the whole tree on timeout.
+    # stdin=DEVNULL prevents child processes from inheriting the bridge NDJSON stdin pipe and hanging forever!
     proc = subprocess.Popen(
-        command,
-        shell=True,
+        popen_cmd,
+        shell=use_shell,
         cwd=ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1206,25 +1413,32 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
         errors="replace",
     )
     try:
-        so, se = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-        else:
-            proc.kill()
         try:
-            so, se = proc.communicate(timeout=2)
-        except subprocess.TimeoutExpired:   # an orphaned grandchild still holds the pipes: stop waiting
-            so, se = "", ""
-            for h in (proc.stdout, proc.stderr):
-                try:
-                    h.close()
-                except Exception:
-                    pass
-        tail = ((so or "") + (se or "")).strip()[-1500:]
-        raise ToolError(f"Command timed out after {timeout}s and was stopped (with any programs it started). "
-                        "A command that starts a long-running program (an app window, a server) never finishes here; "
-                        "build or test instead, or raise timeout_seconds (max 300)." + (f"\nLast output:\n{tail}" if tail else ""))
+            so, se = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            else:
+                proc.kill()
+            try:
+                so, se = proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:   # an orphaned grandchild still holds the pipes: stop waiting
+                so, se = "", ""
+                for h in (proc.stdout, proc.stderr):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+            tail = ((so or "") + (se or "")).strip()[-1500:]
+            raise ToolError(f"Command timed out after {timeout}s and was stopped (with any programs it started). "
+                            "A command that starts a long-running program (an app window, a server) never finishes here; "
+                            "build or test instead, or raise timeout_seconds (max 300)." + (f"\nLast output:\n{tail}" if tail else ""))
+    finally:
+        if tmp_script:
+            try:
+                os.unlink(tmp_script)
+            except OSError:
+                pass
     r = subprocess.CompletedProcess(command, proc.returncode, so, se)
     out = (r.stdout + r.stderr)
     if len(out) > MAX_OUT:

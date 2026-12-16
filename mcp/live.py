@@ -134,15 +134,15 @@ _SHELL_HINT = (
 LIVE_PROMPT = f"""Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
 
 Tools:
-- Workspace: glob/grep/read_file/edit_file/write_file/run_command (prefer file tools).
-- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (use exact user path, never its parent; pass max_depth=2 or 3 for a full tree in 1 call) and run_command. Never call read_file on binary/media files (.mkv, .mp4, images, archives).
+- Workspace: glob/grep/read_file/edit_file/write_file/file_ops/run_command (prefer file tools).
+- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (use exact user path, never its parent; pass max_depth=2 or 3 for a full tree in 1 call) and file_ops (batch mkdir/move/copy/delete in ONE call — no shell escaping needed). Never call read_file on binary/media files (.mkv, .mp4, images, archives).
 - Live host (OS/CPU/RAM/net/procs): system_info; report measured facts + unknowns, never "best possible".
 - Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
 - <4 words with no action verb: ask one clarifying question; no workspace tools.
 
 Speed (minimise tool calls — each step is a full model round-trip):
-- Think briefly. If [auto-listing] is already in the user message, act directly — do NOT re-list or run overlapping dir commands.
-- Bulk file moves/renames/organisation: do EVERYTHING in ONE run_command (a single short python -c or PowerShell script that creates folders, moves files safely, and prints the final layout) instead of one call per folder.
+- Think briefly. If [auto-listing] is already in the user message, act directly — do NOT re-list or read listing files.
+- Organising/moving/renaming files or folders: use ONE single file_ops call with the full list of moves/mkdirs (no shell scripts, no one-call-per-folder), then summarise what was organised.
 - Batch independent calls in one reply (list_dir, read_file, grep, edit_file). Never repeat identical searches.
 - Edit tightly: edit_file with start_line/end_line (after read_file) or short old_string; write_file supports <<COPY:path:L1-L2>>. Batch edits + build/test as the LAST call with a short summary; passing ends the turn.
 - Failures: fix the top error's root cause and re-run. Confirm only if a destructive/bulk layout is genuinely ambiguous; otherwise execute directly.
@@ -161,7 +161,7 @@ _PREFETCH_TOOLS = frozenset({"read_file", "list_dir", "system_info"})
 LIVE_MAX_PARALLEL_READS = 8
 READ_TOOLS = frozenset({"read_file", "edit_file", "write_file"})
 WORKSPACE_TOOLS = frozenset({
-    "grep", "glob", "list_dir", "read_file", "edit_file", "write_file", "run_command",
+    "grep", "glob", "list_dir", "read_file", "edit_file", "write_file", "file_ops", "run_command",
 })
 # Full budget on the first step of a request; step down after consecutive tool-error turns.
 _RETRY_THINK_BUDGETS = (512, 256)
@@ -1428,6 +1428,9 @@ class FindingsLedger:
             self.edit_path = _relp(args.get("path"))
             if self.edit_path and self.edit_path not in self.edit_paths:
                 self.edit_paths.append(self.edit_path)
+            self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
+        elif name == "file_ops" and ran and not is_err:
+            self.search_streak = 0
             self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
         elif name == "run_command" and ran and not is_err:
             self.search_streak = 0
@@ -3546,7 +3549,7 @@ class LiveSession:
                             _pth = None
                     dig = self._call_digests.pop(call_obj["id"], text[:160])
                     answered_ids.add(call_obj["id"])
-                    is_eff = name in ("edit_file", "write_file")
+                    is_eff = name in ("edit_file", "write_file", "file_ops")
                     if name == "run_command":
                         try:
                             _ca = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
@@ -3662,6 +3665,9 @@ class LiveSession:
                 names = [c["function"]["name"] for c in calls]
                 if step_err and not step_ok:
                     self._last_step_kind = "error"
+                elif not step_err and names and all(n == "file_ops" for n in names):
+                    # Clean batch file organisation: drop straight to Tier-0 summary!
+                    self._last_step_kind = "command_ok"
                 elif not step_err and names and all(n == "run_command" for n in names):
                     # Clean effectful shell run (e.g. file organisation / build script): allow fast Tier-0 summary.
                     ran_eff = False

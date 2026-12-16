@@ -914,7 +914,7 @@ def test_inproc_mcp_toolbox_and_windows_json_repair(ws_env):
     tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
     assert set(tb.tools) == {
         "glob", "list_dir", "grep", "read_file", "write_file",
-        "edit_file", "run_command", "web_search", "web_fetch", "system_info",
+        "edit_file", "file_ops", "run_command", "web_search", "web_fetch", "system_info",
     }
     # Schemas are compact: no Pydantic 'title', nullable start_line collapsed to integer
     assert "title" not in tb.tools["edit_file"].schema
@@ -1323,6 +1323,48 @@ def test_agnostic_efficiency_monitor_and_done_stats(ws_env):
     page_cue = em_page.check(2, ctx_fill=0.4)
     assert "[efficiency]" in page_cue and "paged" in page_cue and "3+ times" in page_cue
     assert em_page.think_cap() == 256
+
+
+def test_file_ops_batch_organise_and_run_command_hardening(ws_env, tmp_path_factory):
+    """Verifies file_ops organises a media tree in ONE call (move, merge, mkdir, delete, safety)
+    and run_command provides sys.executable on PATH, UTF-8 env, and DEVNULL stdin."""
+    m = _load_mod("test_mcp_fops", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    media = tmp_path_factory.mktemp("jellyfin_media")
+    (media / "Iron Man 3 (2013) [1080p]").mkdir()
+    (media / "Iron Man 3 (2013) [1080p]" / "Iron.Man.3.mp4").write_bytes(b"mp4")
+    (media / "Reacher.S02").mkdir()
+    (media / "Reacher.S02" / "Reacher.2x01.mkv").write_bytes(b"s2")
+    (media / "Reacher.S04").mkdir()
+    (media / "Reacher.S04" / "Reacher.S04E01.mkv").write_bytes(b"s4")
+    (media / "Spider-Man.mkv").write_bytes(b"spidey")
+    (media / "_listing.txt").write_text("old", encoding="utf-8")
+
+    # ONE single file_ops call organises everything cleanly
+    res = m.file_ops([
+        {"op": "move", "src": str(media / "Iron Man 3 (2013) [1080p]"), "dst": str(media / "Movies" / "Iron Man 3 (2013)")},
+        {"op": "move", "src": str(media / "Spider-Man.mkv"), "dst": str(media / "Movies" / "Spider-Man (2026)" / "Spider-Man.mkv")},
+        {"op": "move", "src": str(media / "Reacher.S02"), "dst": str(media / "TV Shows" / "Reacher" / "Season 02")},
+        {"op": "move", "src": str(media / "Reacher.S04"), "dst": str(media / "TV Shows" / "Reacher" / "Season 04")},
+        {"op": "delete", "path": str(media / "_listing.txt")},
+    ])
+    assert "5 succeeded, 0 failed" in res
+    assert (media / "Movies" / "Iron Man 3 (2013)" / "Iron.Man.3.mp4").is_file()
+    assert (media / "Movies" / "Spider-Man (2026)" / "Spider-Man.mkv").is_file()
+    assert (media / "TV Shows" / "Reacher" / "Season 02" / "Reacher.2x01.mkv").is_file()
+    assert (media / "TV Shows" / "Reacher" / "Season 04" / "Reacher.S04E01.mkv").is_file()
+    assert not (media / "_listing.txt").exists()
+
+    # Safety: refuses to modify .agent or delete non-empty dirs without recursive=True
+    with pytest.raises(Exception, match="managed by the harness"):
+        m.file_ops([{"op": "mkdir", "path": ".agent/evil"}])
+    with pytest.raises(Exception, match="0 succeeded, 1 failed"):
+        m.file_ops([{"op": "delete", "path": str(media / "Movies")}])
+
+    # run_command: python on PATH, UTF-8 output, stdin closed (never hangs on input())
+    rc = m.run_command('python -c "import sys; print(sys.stdin.read(), \'Vis.à.Vis\')"')
+    assert "Vis.à.Vis" in rc and "[exit code 0]" in rc
+
 
 
 
