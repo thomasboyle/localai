@@ -64,6 +64,16 @@ function scheduleAgentWarmup(s, { force = false } = {}) {
     .catch(() => { /* best-effort background warmup */ });
 }
 
+function samplingFromSettings(s) {
+  const out = {};
+  for (const k of ['temperature', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'repeat_penalty']) {
+    if (s && s[k] != null && Number.isFinite(Number(s[k]))) {
+      out[k] = Number(s[k]);
+    }
+  }
+  return out;
+}
+
 async function ensureAgentBridge(s, { simulate = false } = {}) {
   const localPython = path.join(REPO_ROOT, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
   const pythonPath = (!s.mcp_python_path || s.mcp_python_path === 'python') && fs.existsSync(localPython)
@@ -101,6 +111,7 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     noThink: s.reasoning === 'off',
     maxTokens: s.max_tokens,
     thinkBudget: budgetFor(s.thinking_level),
+    sampling: samplingFromSettings(s),
   });
   return agentBridge.status;
 }
@@ -321,6 +332,8 @@ async function handleApi(req, res, url) {
         datetime: buildDatetimeBlock(),
         alwaysAllow,
         thinkBudget,
+        noThink: settings.reasoning === 'off',
+        sampling: samplingFromSettings(settings),
         chatId,
         history: chatId ? historyBeforeLastUser(messages) : undefined,
         emit: emitOnce,

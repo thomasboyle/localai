@@ -1552,6 +1552,7 @@ async def stream_async(
     simulate: bool = False,
     client: httpx.AsyncClient | None = None,
     on_tool_call_ready: Callable[[int, str, str, str], None] | None = None,
+    sampling: dict[str, Any] | None = None,
 ) -> None:
     """Stream one completion into `result` (filled in place, so a cancelled call still leaves the
     partial text behind). Cancelling the awaiting task closes the connection, which makes
@@ -1583,6 +1584,14 @@ async def stream_async(
         "timings_per_token": True,
         "cache_prompt": True,
     }
+    if isinstance(sampling, dict):
+        for sk in ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"):
+            sv = sampling.get(sk)
+            if sv is not None:
+                try:
+                    payload[sk] = int(sv) if sk == "top_k" else float(sv)
+                except (TypeError, ValueError):
+                    pass
     if tools:
         payload["tools"] = tools
     if max_tokens:
@@ -1787,6 +1796,7 @@ class LiveSession:
         self._compaction_fallbacks = 0
         self._manifest = workspace_manifest(getattr(ws, "root", None))
         self._agents_md = self._load_agents_md()
+        self.sampling: dict[str, Any] = {}
         self.warmup_task: asyncio.Task | None = None
         self._warmed_key = ""
         self._chat_id = ""
@@ -2747,14 +2757,14 @@ class LiveSession:
         asst = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("reasoning_content")]
         for i in asst[:-1]:
             m = dict(self.events[i]); m.pop("reasoning_content", None); self.events[i] = m
-        # 1b) big arguments of older write/edit calls: the change is on disk already.
+        # 1b) big arguments of older write/edit/run_command calls: already executed.
         calls_idx = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("tool_calls")]
         for i in calls_idx[:-1]:
             m = self.events[i]
             new_calls, changed = [], False
             for c in m["tool_calls"]:
                 fn = c.get("function") or {}
-                if fn.get("name") in ("edit_file", "write_file"):
+                if fn.get("name") in ("edit_file", "write_file", "run_command"):
                     try:
                         a = json.loads(fn.get("arguments") or "{}")
                     except (json.JSONDecodeError, TypeError):
@@ -2762,8 +2772,11 @@ class LiveSession:
                     if isinstance(a, dict):
                         hit = False
                         for k, v in list(a.items()):
-                            if isinstance(v, str) and len(v) > 400:
-                                a[k] = f"[{len(v)} chars, already applied to {a.get('path', 'the file')}; read_file to see it]"
+                            if isinstance(v, str) and len(v) > 300:
+                                if fn.get("name") == "run_command":
+                                    a[k] = v[:120] + f"... [{len(v)} chars, already executed]"
+                                else:
+                                    a[k] = f"[{len(v)} chars, already applied to {a.get('path', 'the file')}; read_file to see it]"
                                 hit = True
                         if hit:
                             c = {**c, "function": {**fn, "arguments": json.dumps(a, ensure_ascii=False)}}
@@ -2871,14 +2884,32 @@ class LiveSession:
                     break
 
     def _view_compacted(self) -> list[dict]:
-        # System prompt must be a stable KV-cache prefix. Step keep_results down until guaranteed to fit ctx.
+        # System prompt must be a stable KV-cache prefix. Step keep_results AND event window down
+        # until mathematically guaranteed to fit inside ctx (never emit 9086 tokens on an 8192 window!).
         ctx = int(getattr(self.cfg, "ctx", 8192) or 8192)
         ratio = max(float(getattr(self, "_tok_ratio", 1.0)), 1.0)
-        view = A.compile_view(self.events, self._system(), min(self.cfg.keep_results, 2))
+        target_tok = int(ctx * 0.78)
+        ev_slice = list(self.events)
+        view = A.compile_view(ev_slice, self._system(), min(self.cfg.keep_results, 2))
         for kr in (1, 0):
-            if self._est_tokens(view) * ratio <= int(ctx * 0.80):
+            if self._est_tokens(view) * ratio <= target_tok:
                 break
-            view = A.compile_view(self.events, self._system(), kr, min_clear=100)
+            view = A.compile_view(ev_slice, self._system(), kr, min_clear=100)
+        # If 20+ assistant/tool stubs + <findings> STILL exceed target_tok, drop oldest middle turns cleanly.
+        while self._est_tokens(view) * ratio > target_tok and len(ev_slice) > 3:
+            # Find the first assistant turn after ev_slice[0] and drop it along with its following tool messages.
+            drop_end = 2
+            while drop_end < len(ev_slice) and ev_slice[drop_end].get("role") == "tool":
+                drop_end += 1
+            if drop_end >= len(ev_slice):
+                break
+            ev_slice = [ev_slice[0]] + ev_slice[drop_end:]
+            view = A.compile_view(ev_slice, self._system(), 0, min_clear=80)
+        # Cap any appended <findings> tail if still tight.
+        if self._est_tokens(view) * ratio > target_tok and view and "<findings>" in str(view[-1].get("content") or ""):
+            flines = str(view[-1]["content"]).splitlines()
+            if len(flines) > 12:
+                view[-1] = {**view[-1], "content": "\n".join(flines[:1] + flines[-9:])}
         # Merge consecutive same-role plain messages: some chat templates demand alternation,
         # and mid-task user input can land right after a harness note.
         merged: list[dict] = []
@@ -3380,7 +3411,8 @@ class LiveSession:
                     no_think=eff_no_think,
                     think_budget=think_budget, on_event=self.emit, iteration=self._steps_done,
                     simulate=self.simulate, client=None if self.simulate else self._get_http_client(),
-                    on_tool_call_ready=_on_midstream_call))
+                    on_tool_call_ready=_on_midstream_call,
+                    sampling=getattr(self, "sampling", None)))
                 try:
                     await self.gen_task
                 except asyncio.CancelledError:
@@ -3899,6 +3931,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
                            idle_limit=float(init.get("idle_limit") or 180),
                            tool_limit=float(init.get("tool_limit") or 900),
                            simulate=simulate)
+        if isinstance(init.get("sampling"), dict):
+            live.sampling = dict(init["sampling"])
         if init.get("datetime"):
             live.datetime_block = str(init["datetime"])
         emit({"type": "ready", "tools": sorted(toolbox.tools), "mode": cfg.mode, "workdir": str(ws.root),
@@ -3924,6 +3958,10 @@ async def live_bridge_main(simulate: bool = False) -> None:
                         perms.always |= set(msg["always_allow"])
                     if msg.get("think_budget") not in (None, ""):
                         live.think_budget = int(msg["think_budget"])
+                    if "no_think" in msg and msg["no_think"] is not None:
+                        live.cfg.no_think = bool(msg["no_think"])
+                    if isinstance(msg.get("sampling"), dict):
+                        live.sampling = dict(msg["sampling"])
                     if op == "turn" and msg.get("chat_id"):
                         live.switch_chat(str(msg["chat_id"]), msg.get("history"))
                     how = live.feed(msg.get("text") or "", host_id=msg.get("id"))

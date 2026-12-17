@@ -1607,6 +1607,92 @@ def test_end_to_end_media_organisation_simulation_all_paths(ws_env, tmp_path_fac
     asyncio.run(_run_c())
 
 
+def test_sampling_forwarding_pattern_glob_tree_heredoc_and_bounded_30turn_compaction(ws_env, tmp_path_factory):
+    """Covers the 4 exact failures from the Nanbeige 4.3 3B run:
+    1. settings.json sampling params (temperature/top_p/top_k/min_p/presence_penalty) forwarded to llama-server.
+    2. list_dir(max_depth=3, pattern='**/*') still uses fair-budget _list_dir_tree (never flat-dumps 82 lines).
+    3. run_command unwraps single-line python3 -c AND bash heredoc `python3 - <<'PYEOF'` cleanly.
+    4. _view_compacted() keeps 30-turn tool loops mathematically below 8192 tokens."""
+    m = _load_mod("test_mcp_nb", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    # 1) list_dir with match-all pattern="**/*" uses fair-budget tree
+    folder = tmp_path_factory.mktemp("nb_media")
+    reacher = folder / "Reacher.S02"
+    reacher.mkdir()
+    for i in range(1, 10):
+        (reacher / f"Reacher.2x0{i}.mkv").write_bytes(b"x")
+    (folder / "Single Movies").mkdir()
+    for i in range(1, 10):
+        (folder / "Single Movies" / f"Movie_{i}.mkv").write_bytes(b"x")
+    tree_out = m.list_dir(str(folder), max_depth=3, pattern="**/*")
+    assert "depth<=3)" in tree_out and "... (+1 more)" in tree_out
+
+    # 2) run_command unwraps python3 heredoc AND single-line python3 -c
+    heredoc_cmd = "python3 - <<'PYEOF'\nprint('heredoc_ok', 2 + 2)\nPYEOF"
+    assert "heredoc_ok 4" in m.run_command(heredoc_cmd)
+    unwrapped = m._unwrap_python_command('python3 -c "print(\'single_ok\')"')
+    assert unwrapped is not None and unwrapped[0][0] == sys.executable
+
+    # 3) _view_compacted() keeps a 30-turn tool loop strictly under 8192 * 0.85 even at tok_ratio=2.0
+    cfg = a.Config(url="http://127.0.0.1:9/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    sess._tok_ratio = 2.0
+    sess.events.append({"role": "user", "content": "Organise D:\\Videos\\Movies"})
+    for i in range(30):
+        sess.events.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": "run_command", "arguments": json.dumps({"command": "python -c " + "x" * 350})}},
+        ]})
+        sess.events.append({"role": "tool", "tool_call_id": f"c{i}", "content": "line\n" * 60, "_meta": {"name": "run_command", "digest": f"run_command step {i} -> ok"}})
+    comp_view = sess._view_compacted()
+    assert sess._est_tokens(comp_view) * sess._tok_ratio <= int(8192 * 0.85)
+
+    # 4) LiveSession forwards settings.json sampling params into /chat/completions payload
+    captured: list[dict] = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            captured.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            ch = {"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        async def _run_sampling():
+            c2 = a.Config(url=f"http://127.0.0.1:{srv.server_address[1]}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            s2 = live.LiveSession(c2, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+            s2.sampling = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.05, "presence_penalty": 1.0, "repeat_penalty": 1.0}
+            s2.feed("hello there friend please explain")
+            await s2.wait_idle()
+            await s2.aclose()
+
+        asyncio.run(_run_sampling())
+        assert len(captured) == 1
+        req = captured[0]
+        assert req["temperature"] == 0.6
+        assert req["top_p"] == 0.95
+        assert req["top_k"] == 20
+        assert req["min_p"] == 0.05
+        assert req["presence_penalty"] == 1.0
+        assert req["repeat_penalty"] == 1.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

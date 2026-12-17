@@ -804,7 +804,8 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
             pass
         raise ToolError(f"'{path}' is a file{size}, not a directory, so there is nothing to list. "
                         f"Use read_file to read it, or list_dir on its parent folder.")
-    rx = _glob_to_regex(pattern.strip()) if pattern.strip() else None
+    pat_clean = (pattern or "").strip().replace("\\", "/")
+    rx = None if pat_clean in ("", "*", "**", "**/*", "**/*.*", "*.*", ".") else _glob_to_regex(pat_clean)
     need_dir_mtime = order == "mtime"
     try:
         md = int(max_depth or 0)
@@ -1474,32 +1475,61 @@ def file_ops(operations: list, base_dir: str = "") -> str:
 
 
 def _cmd_env() -> dict[str, str]:
-    """Ensure the harness's own Python (and Node if present) are on PATH and UTF-8 I/O is enabled."""
+    """Ensure the harness's own Python (and Node if present) sit at the FRONT of PATH (ahead of
+    Windows Store WindowsApps stubs) and UTF-8 I/O is enabled."""
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     path_key = next((k for k in env if k.lower() == "path"), "PATH")
-    cur_path = env.get(path_key, "")
-    prepend: list[str] = []
+    cur_parts = [p for p in env.get(path_key, "").split(os.pathsep) if p]
+    front: list[str] = []
     py_dir = os.path.dirname(sys.executable)
-    if py_dir and py_dir.lower() not in cur_path.lower():
-        prepend.append(py_dir)
+    if py_dir:
+        front.append(py_dir)
     if os.name == "nt":
         for extra in (r"C:\Program Files\nodejs",):
-            if os.path.isdir(extra) and extra.lower() not in cur_path.lower():
-                prepend.append(extra)
-    if prepend:
-        env[path_key] = os.pathsep.join(prepend) + (os.pathsep + cur_path if cur_path else "")
+            if os.path.isdir(extra):
+                front.append(extra)
+    seen = {p.lower() for p in front}
+    merged = front + [p for p in cur_parts if p.lower() not in seen]
+    env[path_key] = os.pathsep.join(merged)
     return env
 
 
-_MULTILINE_PY_C_RE = re.compile(
+_PY_CMD_PREFIX = (
     r'^\s*(?:cd\s+(?:/[dD]\s+)?(?P<cd>"[^"]+"|[^\s&;]+)\s*&&\s*)?'
-    r'(?:(?:"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?))\s+-c\s+'
-    r'(?P<q>["\'])(?P<code>.*)(?P=q)\s*(?:2>&1)?\s*$',
+    r'(?:(?:"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?))\s+'
+)
+_PY_INLINE_C_RE = re.compile(
+    _PY_CMD_PREFIX + r'-c\s+(?P<q>["\'])(?P<code>.*)(?P=q)\s*(?:2>&1)?\s*$',
+    re.S | re.I,
+)
+_PY_HEREDOC_RE = re.compile(
+    _PY_CMD_PREFIX + r'-\s*<<-?\s*["\']?(?P<tag>[A-Za-z_]\w*)["\']?\s*\r?\n(?P<code>.*?)\r?\n(?P=tag)\s*$',
     re.S | re.I,
 )
 _WIN_PYTHON3_RE = re.compile(r'(?i)(^|[;&|]\s*)python3(?=\s)')
+
+
+def _unwrap_python_command(command: str) -> tuple[list[str], Path | None] | None:
+    """Unwrap `python/python3 -c ...` or `python/python3 - <<'EOF' ... EOF` directly to
+    [sys.executable, '-c', code] so cmd.exe quoting/newlines and WindowsApps stubs never break it."""
+    for rx in (_PY_HEREDOC_RE, _PY_INLINE_C_RE):
+        m = rx.match(command or "")
+        if not m:
+            continue
+        code = m.group("code")
+        # For -c "..." wrapped in outer double quotes, unescape \" if present (never touch heredocs).
+        if rx is _PY_INLINE_C_RE and m.group("q") == '"' and '\\"' in code:
+            code = code.replace('\\"', '"')
+        cd_dir: Path | None = None
+        cd_raw = (m.group("cd") or "").strip().strip('"').strip("'")
+        if cd_raw:
+            cand = Path(_expand_host_path(cd_raw))
+            if cand.is_dir():
+                cd_dir = cand
+        return [sys.executable, "-c", code], cd_dir
+    return None
 
 
 @_register_tool(SHELL)
@@ -1513,26 +1543,23 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
     popen_cwd: Path = ROOT
     use_shell = True
 
-    if os.name == "nt":
+    unwrapped = _unwrap_python_command(command) if (os.name == "nt" or "<<'" in (command or "") or '<<"' in (command or "")) else None
+    if unwrapped is not None:
+        popen_cmd, maybe_cwd = unwrapped
+        if maybe_cwd is not None:
+            popen_cwd = maybe_cwd
+        use_shell = False
+    elif os.name == "nt":
+        py3_path = shutil.which("python3", path=env.get("PATH") or env.get("Path") or "") or ""
+        needs_py3_rewrite = (not py3_path) or ("windowsapps" in py3_path.lower())
         if "\n" in (command or ""):
-            # cmd.exe /c silently truncates at the first newline! Unwrap python -c (with optional cd &&) or run via .cmd.
-            m_py = _MULTILINE_PY_C_RE.match(command)
-            if m_py:
-                cd_raw = (m_py.group("cd") or "").strip().strip('"').strip("'")
-                if cd_raw:
-                    cand = Path(_expand_host_path(cd_raw))
-                    if cand.is_dir():
-                        popen_cwd = cand
-                popen_cmd = [sys.executable, "-c", m_py.group("code")]
-                use_shell = False
-            else:
-                cmd_fixed = _WIN_PYTHON3_RE.sub(r'\1python', command)
-                fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".cmd")
-                with os.fdopen(fd, "w", encoding="utf-8") as tf:
-                    tf.write("@echo off\r\n" + cmd_fixed.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
-                popen_cmd = ["cmd.exe", "/d", "/c", tmp_script]
-                use_shell = False
-        elif not shutil.which("python3") and _WIN_PYTHON3_RE.search(command or ""):
+            cmd_fixed = _WIN_PYTHON3_RE.sub(r'\1python', command) if needs_py3_rewrite else command
+            fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".cmd")
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write("@echo off\r\n" + cmd_fixed.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
+            popen_cmd = ["cmd.exe", "/d", "/c", tmp_script]
+            use_shell = False
+        elif needs_py3_rewrite and _WIN_PYTHON3_RE.search(command or ""):
             popen_cmd = _WIN_PYTHON3_RE.sub(r'\1python', command)
 
     # pc3w: subprocess.run(timeout=) only kills the shell; a child that keeps the pipes open (a GUI app from

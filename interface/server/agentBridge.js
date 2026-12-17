@@ -104,11 +104,12 @@ class AgentBridge {
     noThink,
     maxTokens,
     thinkBudget,
+    sampling,
   }) {
     if (this._startPromise) return this._startPromise;
     this._startPromise = this._startInner({
       pythonPath, serverPath, agentPath, workdir, url, ctx, mode, alwaysAllow, datetime,
-      simulate, noThink, maxTokens, thinkBudget,
+      simulate, noThink, maxTokens, thinkBudget, sampling,
     }).finally(() => { this._startPromise = null; });
     return this._startPromise;
   }
@@ -194,6 +195,7 @@ class AgentBridge {
     };
     if (opts.maxTokens) init.max_tokens = opts.maxTokens;
     if (opts.thinkBudget != null && opts.thinkBudget !== '') init.think_budget = opts.thinkBudget;
+    if (opts.sampling && typeof opts.sampling === 'object') init.sampling = opts.sampling;
 
     // Send init immediately once bridge_hello arrives (with a short fallback timer) — no blind sleep or race.
     let initSent = false;
@@ -386,7 +388,7 @@ class AgentBridge {
    * Run one user turn. emit(ev) receives harness SSE-shaped events.
    * No silent fallback — failures throw.
    */
-  async runTurn({ text, datetime, alwaysAllow, thinkBudget, chatId, history, emit, signal }) {
+  async runTurn({ text, datetime, alwaysAllow, thinkBudget, noThink, sampling, chatId, history, emit, signal }) {
     if (!this.status.running) throw new Error('agent bridge not running');
     const turnId = randomUUID();
     let settled = false;
@@ -448,6 +450,8 @@ class AgentBridge {
         always_allow: alwaysAllow || [],
       };
       if (thinkBudget != null && thinkBudget !== '') turnMsg.think_budget = thinkBudget;
+      if (typeof noThink === 'boolean') turnMsg.no_think = noThink;
+      if (sampling && typeof sampling === 'object') turnMsg.sampling = sampling;
       if (chatId) turnMsg.chat_id = String(chatId);
       if (Array.isArray(history)) turnMsg.history = history;
       this._write(turnMsg);
