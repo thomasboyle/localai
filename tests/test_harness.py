@@ -1348,7 +1348,8 @@ def test_file_ops_batch_organise_and_run_command_hardening(ws_env, tmp_path_fact
         {"op": "move", "src": str(media / "Reacher.S04"), "dst": str(media / "TV Shows" / "Reacher" / "Season 04")},
         {"op": "delete", "path": str(media / "_listing.txt")},
     ])
-    assert "5 succeeded, 0 failed" in res
+    assert "5 succeeded (5 changed), 0 failed" in res
+    assert "Result layout" in res
     assert (media / "Movies" / "Iron Man 3 (2013)" / "Iron.Man.3.mp4").is_file()
     assert (media / "Movies" / "Spider-Man (2026)" / "Spider-Man.mkv").is_file()
     assert (media / "TV Shows" / "Reacher" / "Season 02" / "Reacher.2x01.mkv").is_file()
@@ -1358,12 +1359,253 @@ def test_file_ops_batch_organise_and_run_command_hardening(ws_env, tmp_path_fact
     # Safety: refuses to modify .agent or delete non-empty dirs without recursive=True
     with pytest.raises(Exception, match="managed by the harness"):
         m.file_ops([{"op": "mkdir", "path": ".agent/evil"}])
-    with pytest.raises(Exception, match="0 succeeded, 1 failed"):
+    with pytest.raises(Exception, match="0 succeeded \\(0 changed\\), 1 failed"):
         m.file_ops([{"op": "delete", "path": str(media / "Movies")}])
 
     # run_command: python on PATH, UTF-8 output, stdin closed (never hangs on input())
     rc = m.run_command('python -c "import sys; print(sys.stdin.read(), \'Vis.à.Vis\')"')
     assert "Vis.à.Vis" in rc and "[exit code 0]" in rc
+
+
+def test_end_to_end_media_organisation_simulation_all_paths(ws_env, tmp_path_factory):
+    """Full end-to-end simulation of the 250-file Movies organisation task across 3 scenarios:
+    (A) Ideal 1-tool-call flow (Turn-1 auto-listing -> 1 file_ops -> Tier-0 summary),
+    (B) Messy model args from real transcript (path+dst mkdir -> path+relative move into existing year dirs),
+    (C) Adversarial alternating dir/read loop + compaction (proves zero amnesia & instant 2nd-call block)."""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    def _build_movies_replica(tag: str) -> Path:
+        m = tmp_path_factory.mktemp(tag) / "Movies"
+        (m / "Avatar.Fire.And.Ash.2025.2160p").mkdir(parents=True)
+        (m / "Avatar.Fire.And.Ash.2025.2160p" / "Avatar.2025.mkv").write_bytes(b"a")
+        (m / "Collections" / "F1 The Movie").mkdir(parents=True)
+        (m / "Collections" / "F1 The Movie" / "F1.2025.mkv").write_bytes(b"f")
+        (m / "Collections" / "Pacific Rim").mkdir(parents=True)
+        (m / "Collections" / "Pacific Rim" / "Pacific Rim (2013).mp4").write_bytes(b"p1")
+        (m / "Collections" / "Pacific Rim" / "Pacific Rim 2 (2018).mkv").write_bytes(b"p2")
+        (m / "Iron Man 3 (2013) [1080p]").mkdir()
+        (m / "Iron Man 3 (2013) [1080p]" / "Iron.Man.3.mp4").write_bytes(b"im3")
+        (m / "Pulse (2001) [1080p]").mkdir()
+        (m / "Pulse (2001) [1080p]" / "Pulse.2001.mp4").write_bytes(b"pu")
+        (m / "Pulse (2001) [1080p]" / "Pulse.2001.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nhi\n", encoding="utf-8")
+        (m / "Reacher.S02.1080p").mkdir()
+        for ep in range(1, 9):
+            (m / "Reacher.S02.1080p" / f"Reacher.2x0{ep}.mkv").write_bytes(b"r2")
+        (m / "Reacher.S04.1080p").mkdir()
+        for ep in range(1, 9):
+            (m / "Reacher.S04.1080p" / f"Reacher.S04E0{ep}.mkv").write_bytes(b"r4")
+        (m / "Single Movies").mkdir()
+        for fn in ("Avatar The Way Of Water (2022).mkv", "Baby Driver (2017).mkv", "Top Gun Maverick (2022).mkv"):
+            (m / "Single Movies" / fn).write_bytes(b"sm")
+        (m / "Spider-Man.Brand.New.Day.2026.mkv").write_bytes(b"sp")
+        (m / "The Odyssey 2026.mkv").write_bytes(b"od")
+        (m / "Star Trek" / "Films" / "Star Trek (2009) [1080p]").mkdir(parents=True)
+        (m / "Star Trek" / "Films" / "Star Trek (2009) [1080p]" / "Star Trek (2009).mp4").write_bytes(b"st1")
+        for s in range(1, 8):
+            sd = m / "Star Trek" / "Voyager" / f"Season {s}"
+            sd.mkdir(parents=True)
+            for ep in range(1, 10):
+                (sd / f"Voyager.S0{s}E0{ep}.mkv").write_bytes(b"v")
+        (m / "Terra Nova (2011) Season 1").mkdir()
+        for ep in range(1, 13):
+            (m / "Terra Nova (2011) Season 1" / f"Terra Nova S01E{ep:02d}.mkv").write_bytes(b"tn")
+        (m / "www.UIndex.org - The Grand Tour 2016 S07E01").mkdir()
+        (m / "www.UIndex.org - The Grand Tour 2016 S07E01" / "Grand Tour S07E01.mkv").write_bytes(b"gt")
+        (m / "_listing.txt").write_text("stale listing\n" * 50, encoding="utf-8")
+        return m
+
+    # --- SCENARIO A: Ideal 1-tool-call flow ---
+    movies_a = _build_movies_replica("sim_ideal")
+    reqs_a: list[dict] = []
+
+    class HandlerA(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+            reqs_a.append(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if len(reqs_a) == 1:
+                ops = [
+                    {"op": "move", "src": "Avatar.Fire.And.Ash.2025.2160p", "dst": "Movies/Avatar Fire and Ash (2025)"},
+                    {"op": "move", "src": "Collections/F1 The Movie", "dst": "Movies/F1 The Movie (2025)"},
+                    {"op": "move", "src": "Collections/Pacific Rim", "dst": "Movies/Pacific Rim Collection"},
+                    {"op": "move", "src": "Iron Man 3 (2013) [1080p]", "dst": "Movies/Iron Man 3 (2013)"},
+                    {"op": "move", "src": "Pulse (2001) [1080p]", "dst": "Movies/Pulse (2001)"},
+                    {"op": "move", "src": "Single Movies/Avatar The Way Of Water (2022).mkv", "dst": "Movies/Avatar The Way Of Water (2022)/Avatar The Way Of Water (2022).mkv"},
+                    {"op": "move", "src": "Single Movies/Baby Driver (2017).mkv", "dst": "Movies/Baby Driver (2017)/Baby Driver (2017).mkv"},
+                    {"op": "move", "src": "Single Movies/Top Gun Maverick (2022).mkv", "dst": "Movies/Top Gun Maverick (2022)/Top Gun Maverick (2022).mkv"},
+                    {"op": "move", "src": "Spider-Man.Brand.New.Day.2026.mkv", "dst": "Movies/Spider-Man Brand New Day (2026)/Spider-Man.Brand.New.Day.2026.mkv"},
+                    {"op": "move", "src": "The Odyssey 2026.mkv", "dst": "Movies/The Odyssey (2026)/The Odyssey 2026.mkv"},
+                    {"op": "move", "src": "Star Trek/Films/Star Trek (2009) [1080p]", "dst": "Movies/Star Trek (2009)"},
+                    {"op": "move", "src": "Star Trek/Voyager", "dst": "TV Shows/Star Trek Voyager"},
+                    {"op": "move", "src": "Reacher.S02.1080p", "dst": "TV Shows/Reacher/Season 02"},
+                    {"op": "move", "src": "Reacher.S04.1080p", "dst": "TV Shows/Reacher/Season 04"},
+                    {"op": "move", "src": "Terra Nova (2011) Season 1", "dst": "TV Shows/Terra Nova/Season 01"},
+                    {"op": "move", "src": "www.UIndex.org - The Grand Tour 2016 S07E01", "dst": "TV Shows/The Grand Tour/Season 07"},
+                    {"op": "delete", "path": "_listing.txt"},
+                ]
+                ch = {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "fo1", "function": {"name": "file_ops", "arguments": json.dumps({"base_dir": str(movies_a), "operations": ops})}},
+                ]}, "finish_reason": "tool_calls"}]}
+            else:
+                ch = {"choices": [{"delta": {"content": "Organised all movies into Movies/ and all series into TV Shows/."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HandlerA)
+    threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+    try:
+        async def _run_a():
+            cfg = a.Config(url=f"http://127.0.0.1:{srv_a.server_address[1]}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            tb = a.ToolBox()
+            tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+            # Schema for file_ops must expose base_dir AND operations.items!
+            fo_schema = tb.tools["file_ops"].schema
+            assert "base_dir" in fo_schema["properties"]
+            assert "items" in fo_schema["properties"]["operations"]
+            evs = []
+            sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=evs.append, think_budget=1024)
+            sess.feed(f"Organise the files in this folder: {movies_a}")
+            await sess.wait_idle()
+            await sess.aclose()
+            return evs
+
+        evs_a = asyncio.run(_run_a())
+        assert len(reqs_a) == 2
+        assert "[auto-listing " in reqs_a[0]["messages"][-1]["content"]
+        assert "complete folder structure above" in reqs_a[0]["messages"][-1]["content"]
+        # Tool result includes verified post-op Result layout!
+        tr_a = [e for e in evs_a if e.get("type") == "tool_result"]
+        assert len(tr_a) == 1 and tr_a[0]["status"] == "ok" and "Result layout" in tr_a[0]["content"]
+        # Turn 2 dropped directly to Tier-0 summary (enable_thinking=False)
+        assert reqs_a[1].get("chat_template_kwargs") == {"enable_thinking": False}
+        # Disk state is 100% organised
+        assert (movies_a / "Movies" / "Iron Man 3 (2013)" / "Iron.Man.3.mp4").is_file()
+        assert (movies_a / "TV Shows" / "Reacher" / "Season 02" / "Reacher.2x01.mkv").is_file()
+        assert (movies_a / "TV Shows" / "Star Trek Voyager" / "Season 7" / "Voyager.S07E09.mkv").is_file()
+        assert not (movies_a / "_listing.txt").exists()
+        done_a = [e for e in evs_a if e.get("type") == "done"][0]
+        assert done_a["stats"]["efficiency"]["score"] == 100
+        assert done_a["stats"]["efficiency"]["tool_calls"] == 1
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+
+    # --- SCENARIO B: Replays exact quirky path+dst / path+src args from the real failing transcript ---
+    movies_b = _build_movies_replica("sim_quirky")
+    reqs_b: list[dict] = []
+
+    class HandlerB(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+            reqs_b.append(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            n = len(reqs_b)
+            if n == 1:
+                # Exact quirky mkdir pattern from transcript line 224: path=<root>, dst=<subdir>
+                ops = [
+                    {"op": "mkdir", "path": str(movies_b), "src": "", "dst": "Movies/2013"},
+                    {"op": "mkdir", "path": str(movies_b), "src": "", "dst": "Series/Reacher"},
+                ]
+                ch = {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "b1", "function": {"name": "file_ops", "arguments": json.dumps({"operations": ops})}},
+                ]}, "finish_reason": "tool_calls"}]}
+            elif n == 2:
+                # Exact quirky move pattern from transcript line 270: path=<root>, relative src & dst into existing Movies/2013
+                ops = [
+                    {"op": "move", "path": str(movies_b), "src": "Iron Man 3 (2013) [1080p]", "dst": "Movies/2013"},
+                    {"op": "move", "path": str(movies_b), "src": "Collections/Pacific Rim", "dst": "Movies/2013"},
+                    {"op": "move", "path": str(movies_b), "src": "Reacher.S02.1080p", "dst": "Series/Reacher/Season 02"},
+                ]
+                ch = {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "b2", "function": {"name": "file_ops", "arguments": json.dumps({"operations": ops})}},
+                ]}, "finish_reason": "tool_calls"}]}
+            else:
+                ch = {"choices": [{"delta": {"content": "Moved both 2013 movies and Reacher cleanly."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HandlerB)
+    threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+    try:
+        async def _run_b():
+            cfg = a.Config(url=f"http://127.0.0.1:{srv_b.server_address[1]}/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+            tb = a.ToolBox()
+            tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+            evs = []
+            sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=evs.append, think_budget=1024)
+            sess.feed(f"Organise {movies_b}")
+            await sess.wait_idle()
+            await sess.aclose()
+            return evs
+
+        evs_b = asyncio.run(_run_b())
+        assert len(reqs_b) == 3
+        # Step 2 (after mkdir-only step 1) MUST keep thinking enabled (NOT premature Tier 0!)
+        assert reqs_b[1].get("chat_template_kwargs") == {"enable_thinking": True}
+        # Step 3 (after move step 2) drops cleanly to Tier 0 summary
+        assert reqs_b[2].get("chat_template_kwargs") == {"enable_thinking": False}
+        # Both 2013 movies landed in their own subfolders inside Movies/2013 without mixing files!
+        assert (movies_b / "Movies" / "2013" / "Iron Man 3 (2013) [1080p]" / "Iron.Man.3.mp4").is_file()
+        assert (movies_b / "Movies" / "2013" / "Pacific Rim" / "Pacific Rim (2013).mp4").is_file()
+        assert (movies_b / "Series" / "Reacher" / "Season 02" / "Reacher.2x01.mkv").is_file()
+        assert [e for e in evs_b if e.get("type") == "tool_result" and e.get("status") == "error"] == []
+    finally:
+        srv_b.shutdown()
+        srv_b.server_close()
+
+    # --- SCENARIO C: Alternating dir -> read_file -> dir loop under compaction ---
+    async def _run_c():
+        cfg = a.Config(url="http://127.0.0.1:9/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+        tb = a.ToolBox()
+        bulky = ("D:\\Videos\\Movies\\Reacher.S02\\Episode.mkv\n" * 60) + "\n[exit code 0]"
+
+        async def _fake_cmd(args):
+            return bulky, False
+
+        async def _fake_read(args):
+            return "1\tok\n[lines 1-1 of 1.]", False
+
+        tb.add(a.Tool("run_command", "run", {"type": "object", "properties": {"command": {"type": "string"}}}, _fake_cmd, read_only=False))
+        tb.add(a.Tool("read_file", "read", {"type": "object", "properties": {"path": {"type": "string"}}}, _fake_read, read_only=True))
+        sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+        sess.events.append({"role": "user", "content": "organise"})
+
+        t1, e1 = await sess._run_tool("run_command", json.dumps({"command": "dir /b /s D:\\Videos\\Movies"}), "id1")
+        assert not e1
+        sess.events.append({"role": "tool", "tool_call_id": "id1", "content": t1, "_meta": {"name": "run_command", "digest": "dir Movies"}})
+        # Simulate compaction clearing id1 BEFORE the alternating call!
+        sess._compact_events_once(keep=0, min_clear=100, force=True)
+        assert "Already inspected" in sess.events[-1]["content"]
+        assert "Re-read a file" not in sess.events[-1]["content"]
+
+        # Intervening read_file (the exact alternating pattern that bypassed _recent_calls[-3:]!)
+        t2, e2 = await sess._run_tool("read_file", json.dumps({"path": "a.txt"}), "id2")
+        assert not e2
+
+        # 2nd identical dir call MUST be blocked immediately even with read_file in between AND after compaction!
+        t3, e3 = await sess._run_tool("run_command", json.dumps({"command": "dir /b /s D:\\Videos\\Movies"}), "id3")
+        assert e3 and "already ran this exact" in t3
+
+        # Differently-worded dir command returning identical bulky output MUST be caught by _seen_output_heads even after id1 was [cleared]!
+        t4, e4 = await sess._run_tool("run_command", json.dumps({"command": "dir /b /s /d D:\\Videos\\Movies"}), "id4")
+        assert not e4 and "Identical to the output already shown above" in t4
+        await sess.aclose()
+
+    asyncio.run(_run_c())
+
 
 
 

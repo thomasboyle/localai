@@ -1685,15 +1685,15 @@ def compile_view(events: list[dict], system: str, keep_results: int, min_clear: 
             handle = f" Full output saved at {meta['handle']}." if meta.get("handle") else ""
             digest = meta.get("digest")
             if digest:
-                m2["content"] = f"[cleared] {digest}.{handle} Do not re-run; read a cited path if you need more."
+                m2["content"] = f"[cleared] {digest}.{handle} Already inspected — do NOT re-run or re-read; proceed with action or final answer."
             else:
                 m2["content"] = (f"[old {meta.get('name', 'tool')} result cleared to save context "
-                                 f"({len(m['content'])} chars).{handle} See <findings>; do not re-run this call.]")
+                                 f"({len(m['content'])} chars).{handle} See <findings>; do NOT re-run this call.]")
         view.append(m2)
     if digests:
         view.append({"role": "user", "content": (
             "<findings>\n" + "\n".join(f"- {d}" for d in digests[-LEDGER_MAX:])
-            + "\n</findings>\nUse this ledger; do not repeat a listed search. Read a cited path instead of re-running."
+            + "\n</findings>\nAlready inspected above. Do NOT repeat listed calls — act on what you know or reply to the user."
         )})
     return view
 

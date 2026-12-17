@@ -125,12 +125,13 @@ if _INPROC_MODE:
         def tool(self, annotations=None):
             def dec(fn):
                 self._tools[fn.__name__] = fn
-                _LOCAL_TOOLS[fn.__name__] = {
-                    "fn": fn,
-                    "read_only": bool(getattr(annotations, "readOnlyHint", False)),
-                    "description": (fn.__doc__ or "").strip(),
-                    "schema": _schema_from_fn(fn),
-                }
+                if fn.__name__ not in _LOCAL_TOOLS:
+                    _LOCAL_TOOLS[fn.__name__] = {
+                        "fn": fn,
+                        "read_only": bool(getattr(annotations, "readOnlyHint", False)),
+                        "description": (fn.__doc__ or "").strip(),
+                        "schema": _schema_from_fn(fn),
+                    }
                 return fn
             return dec
 
@@ -150,14 +151,14 @@ mcp = FastMCP("local-tools")
 _orig_mcp_tool = mcp.tool
 
 
-def _register_tool(annotations: ToolAnnotations):
+def _register_tool(annotations: ToolAnnotations, schema_override: dict | None = None):
     """Register a tool with FastMCP (or in-process registry) and record direct Python metadata."""
     def dec(fn):
         _LOCAL_TOOLS[fn.__name__] = {
             "fn": fn,
             "read_only": bool(getattr(annotations, "readOnlyHint", False)),
             "description": (fn.__doc__ or "").strip(),
-            "schema": _schema_from_fn(fn),
+            "schema": schema_override if schema_override is not None else _schema_from_fn(fn),
         }
         return _orig_mcp_tool(annotations=annotations)(fn)
     return dec
@@ -1189,8 +1190,8 @@ def edit_file(
     return f"Edited {_rel(p)}: replaced {count if replace_all else 1} occurrence(s){copy_note}." + _lint(p)
 
 
-def _resolve_fs_path(raw: str) -> Path:
-    """Resolve a workspace-relative or absolute host path for file_ops (forbids .agent and bare roots)."""
+def _resolve_fs_path(raw: str, base: Path | None = None) -> Path:
+    """Resolve a workspace-relative, base-relative, or absolute host path for file_ops (forbids .agent)."""
     s = (raw or "").strip().strip('"').strip("'")
     if not s:
         raise ToolError("Empty path in file_ops.")
@@ -1209,7 +1210,8 @@ def _resolve_fs_path(raw: str) -> Path:
             if repaired.exists() or repaired.parent.exists():
                 p = repaired
     else:
-        p = (ROOT / s).resolve()
+        anchor = base if base is not None else ROOT
+        p = (anchor / s).resolve()
     try:
         if p.relative_to(ROOT).parts[:1] == (".agent",):
             raise ToolError("The .agent folder is managed by the harness and cannot be modified.")
@@ -1245,16 +1247,85 @@ def _merge_dir_into(src: Path, dst: Path) -> None:
         pass
 
 
-@_register_tool(DESTRUCTIVE)
-def file_ops(operations: list) -> str:
-    """Run batch filesystem ops in ONE call (workspace or host paths, no shell escaping needed). operations: list of {op: 'mkdir'|'move'|'copy'|'delete', src, dst, path}. Auto-creates parent dirs and merges folders cleanly."""
+_FILE_OPS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "base_dir": {
+            "type": "string",
+            "description": "Optional base folder (e.g. 'D:\\Videos\\Movies') so relative src/dst/path values resolve inside it.",
+            "default": "",
+        },
+        "operations": {
+            "type": "array",
+            "description": "Ordered list of filesystem operations.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["mkdir", "move", "copy", "delete"]},
+                    "src": {"type": "string"},
+                    "dst": {"type": "string"},
+                    "path": {"type": "string"},
+                    "recursive": {"type": "boolean"},
+                },
+                "required": ["op"],
+            },
+        },
+    },
+    "required": ["operations"],
+}
+
+
+def _compact_post_layout(folder: Path, max_chars: int = 900) -> str:
+    """Compact 2-level post-op layout summary so the model sees the verified result with 0 extra calls."""
+    if not folder.is_dir():
+        return ""
+    lines = [f"Result layout ({folder}/):"]
+    used = len(lines[0])
+    try:
+        top = sorted(os.scandir(folder), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+    except OSError:
+        return ""
+    for entry in top:
+        try:
+            is_d = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if is_d:
+            ln = f"  {entry.name}/{_peek_subdir(entry.path, max_scan=100)}"
+        else:
+            ln = f"  {entry.name}"
+        if used + len(ln) + 1 > max_chars:
+            lines.append("  ...")
+            break
+        lines.append(ln)
+        used += len(ln) + 1
+    return "\n".join(lines)
+
+
+@_register_tool(DESTRUCTIVE, schema_override=_FILE_OPS_SCHEMA)
+def file_ops(operations: list, base_dir: str = "") -> str:
+    """Run ALL batch mkdir/move/copy/delete ops in ONE call (no shell escaping). Pass base_dir='<target folder>' (or full paths in src/dst/path). Move auto-creates parent dirs and places moved dirs inside existing target dirs safely."""
     if not isinstance(operations, list) or not operations:
         raise ToolError("operations must be a non-empty list of objects, e.g. [{'op': 'move', 'src': '...', 'dst': '...'}].")
     if len(operations) > 250:
         raise ToolError("Too many operations in one call (max 250).")
 
+    top_base: Path | None = _resolve_fs_path(base_dir) if (base_dir or "").strip() else None
     done: list[str] = []
     errors: list[str] = []
+    changed_count = 0
+    touched_bases: list[Path] = []
+    if top_base is not None:
+        touched_bases.append(top_base)
+
+    def _fmt(p: Path, anchor: Path | None) -> str:
+        if anchor is not None:
+            try:
+                return p.relative_to(anchor).as_posix()
+            except ValueError:
+                pass
+        return _disp(p)
+
     for idx, item in enumerate(operations, 1):
         if not isinstance(item, dict):
             errors.append(f"#{idx}: expected object")
@@ -1271,22 +1342,50 @@ def file_ops(operations: list) -> str:
         else:
             errors.append(f"#{idx}: unknown op {raw_op!r} (use mkdir|move|copy|delete)")
             continue
+
+        # Support models passing per-item base folder in `base_dir`/`cwd` OR `path` alongside `src`/`dst`.
+        item_base = top_base
+        raw_item_base = str(item.get("base_dir") or item.get("cwd") or "").strip()
+        if raw_item_base:
+            item_base = _resolve_fs_path(raw_item_base)
+            touched_bases.append(item_base)
+
         try:
             if op == "mkdir":
-                raw_p = str(item.get("path") or item.get("dst") or item.get("dest") or item.get("target") or "")
-                p = _resolve_fs_path(raw_p)
+                raw_path = str(item.get("path") or "").strip()
+                raw_dst = str(item.get("dst") or item.get("dest") or item.get("target") or "").strip()
+                if raw_path and raw_dst and not _is_absolute(raw_dst):
+                    # Model passed {"op": "mkdir", "path": "D:\\Videos\\Movies", "dst": "Movies"} -> join them!
+                    anchor = _resolve_fs_path(raw_path, item_base)
+                    touched_bases.append(anchor)
+                    p = _resolve_fs_path(raw_dst, anchor)
+                else:
+                    p = _resolve_fs_path(raw_path or raw_dst, item_base)
+                existed = p.exists()
                 p.mkdir(parents=True, exist_ok=True)
-                done.append(f"mkdir {p}")
+                if not existed:
+                    changed_count += 1
+                    done.append(f"mkdir {_fmt(p, item_base)}")
+                else:
+                    done.append(f"mkdir (exists) {_fmt(p, item_base)}")
             elif op == "move":
-                raw_s = str(item.get("src") or item.get("source") or item.get("from") or "")
-                raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "")
-                src = _resolve_fs_path(raw_s)
-                dst = _resolve_fs_path(raw_d)
+                raw_s = str(item.get("src") or item.get("source") or item.get("from") or "").strip()
+                raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "").strip()
+                raw_p = str(item.get("path") or "").strip()
+                op_base = item_base
+                if raw_p and (not _is_absolute(raw_s) or not _is_absolute(raw_d)):
+                    op_base = _resolve_fs_path(raw_p, item_base)
+                    touched_bases.append(op_base)
+                src = _resolve_fs_path(raw_s, op_base)
+                dst = _resolve_fs_path(raw_d, op_base)
                 _guard_non_root(src, "move")
                 if not src.exists():
-                    raise FileNotFoundError(f"Source does not exist: {src}")
+                    hint = ""
+                    if op_base is None and not _is_absolute(raw_s):
+                        hint = " (Pass full absolute paths in src/dst, or pass base_dir='<target folder>'.)"
+                    raise FileNotFoundError(f"Source does not exist: {src}{hint}")
                 if src == dst:
-                    done.append(f"skip (same path) {src}")
+                    done.append(f"skip (same path) {_fmt(src, op_base)}")
                     continue
                 if dst.exists():
                     if src.is_file() and dst.is_dir():
@@ -1294,36 +1393,56 @@ def file_ops(operations: list) -> str:
                         if target.exists():
                             raise FileExistsError(f"Destination already exists: {target}")
                         shutil.move(str(src), str(target))
-                        done.append(f"move {src.name} -> {target}")
+                        changed_count += 1
+                        done.append(f"move {src.name} -> {_fmt(target, op_base)}")
                     elif src.is_dir() and dst.is_dir():
-                        _merge_dir_into(src, dst)
-                        done.append(f"merge {src.name}/ -> {dst}/")
+                        sub_target = dst / src.name
+                        if item.get("merge") or sub_target.exists():
+                            merged_dst = sub_target if sub_target.exists() else dst
+                            _merge_dir_into(src, merged_dst)
+                            changed_count += 1
+                            done.append(f"merge {src.name}/ -> {_fmt(merged_dst, op_base)}/")
+                        else:
+                            shutil.move(str(src), str(sub_target))
+                            changed_count += 1
+                            done.append(f"move {src.name}/ -> {_fmt(sub_target, op_base)}/")
                     else:
                         raise FileExistsError(f"Destination already exists: {dst}")
                 else:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(src), str(dst))
-                    done.append(f"move {src.name} -> {dst}")
+                    changed_count += 1
+                    done.append(f"move {src.name} -> {_fmt(dst, op_base)}")
+                if not touched_bases:
+                    touched_bases.append(src.parent)
             elif op == "copy":
-                raw_s = str(item.get("src") or item.get("source") or item.get("from") or "")
-                raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "")
-                src = _resolve_fs_path(raw_s)
-                dst = _resolve_fs_path(raw_d)
+                raw_s = str(item.get("src") or item.get("source") or item.get("from") or "").strip()
+                raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "").strip()
+                raw_p = str(item.get("path") or "").strip()
+                op_base = _resolve_fs_path(raw_p, item_base) if (raw_p and (not _is_absolute(raw_s) or not _is_absolute(raw_d))) else item_base
+                src = _resolve_fs_path(raw_s, op_base)
+                dst = _resolve_fs_path(raw_d, op_base)
                 if not src.exists():
-                    raise FileNotFoundError(f"Source does not exist: {src}")
+                    hint = " (Pass full absolute paths or base_dir='<target folder>'.)" if (op_base is None and not _is_absolute(raw_s)) else ""
+                    raise FileNotFoundError(f"Source does not exist: {src}{hint}")
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if src.is_dir():
                     shutil.copytree(src, dst, dirs_exist_ok=True)
                 else:
                     target = (dst / src.name) if dst.is_dir() else dst
                     shutil.copy2(src, target)
-                done.append(f"copy {src.name} -> {dst}")
+                changed_count += 1
+                done.append(f"copy {src.name} -> {_fmt(dst, op_base)}")
             elif op == "delete":
-                raw_p = str(item.get("path") or item.get("src") or item.get("target") or "")
-                p = _resolve_fs_path(raw_p)
+                raw_path = str(item.get("path") or "").strip()
+                raw_src = str(item.get("src") or item.get("target") or "").strip()
+                if raw_path and raw_src and not _is_absolute(raw_src):
+                    p = _resolve_fs_path(raw_src, _resolve_fs_path(raw_path, item_base))
+                else:
+                    p = _resolve_fs_path(raw_path or raw_src, item_base)
                 _guard_non_root(p, "delete")
                 if not p.exists():
-                    done.append(f"skip (already absent) {p}")
+                    done.append(f"skip (already absent) {_fmt(p, item_base)}")
                     continue
                 if p.is_dir():
                     if item.get("recursive"):
@@ -1332,11 +1451,12 @@ def file_ops(operations: list) -> str:
                         p.rmdir()  # safe: only removes empty directories unless recursive=true
                 else:
                     p.unlink()
-                done.append(f"delete {p}")
+                changed_count += 1
+                done.append(f"delete {_fmt(p, item_base)}")
         except Exception as e:
             errors.append(f"#{idx} ({op}): {e}")
 
-    lines = [f"file_ops: {len(done)} succeeded, {len(errors)} failed (of {len(operations)})."]
+    lines = [f"file_ops: {len(done)} succeeded ({changed_count} changed), {len(errors)} failed (of {len(operations)})."]
     for d in done[:40]:
         lines.append(f"  ok: {d}")
     if len(done) > 40:
@@ -1345,6 +1465,11 @@ def file_ops(operations: list) -> str:
         lines.append(f"  ERR: {er}")
     if errors and not done:
         raise ToolError("\n".join(lines))
+    if changed_count > 0 and not errors and touched_bases:
+        summary_dir = top_base if top_base is not None else touched_bases[0]
+        layout = _compact_post_layout(summary_dir)
+        if layout:
+            lines.append(layout)
     return "\n".join(lines)
 
 
@@ -1369,9 +1494,12 @@ def _cmd_env() -> dict[str, str]:
 
 
 _MULTILINE_PY_C_RE = re.compile(
-    r'^\s*(?:(?:"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?))\s+-c\s+(?P<q>["\'])(?P<code>.*)(?P=q)\s*$',
+    r'^\s*(?:cd\s+(?:/[dD]\s+)?(?P<cd>"[^"]+"|[^\s&;]+)\s*&&\s*)?'
+    r'(?:(?:"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?))\s+-c\s+'
+    r'(?P<q>["\'])(?P<code>.*)(?P=q)\s*(?:2>&1)?\s*$',
     re.S | re.I,
 )
+_WIN_PYTHON3_RE = re.compile(r'(?i)(^|[;&|]\s*)python3(?=\s)')
 
 
 @_register_tool(SHELL)
@@ -1382,20 +1510,30 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
     env = _cmd_env()
     tmp_script: str | None = None
     popen_cmd: object = command
+    popen_cwd: Path = ROOT
     use_shell = True
 
-    if os.name == "nt" and "\n" in (command or ""):
-        # cmd.exe /c silently truncates at the first newline! Unwrap python -c or run via temp .cmd.
-        m_py = _MULTILINE_PY_C_RE.match(command)
-        if m_py:
-            popen_cmd = [sys.executable, "-c", m_py.group("code")]
-            use_shell = False
-        else:
-            fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".cmd")
-            with os.fdopen(fd, "w", encoding="utf-8") as tf:
-                tf.write("@echo off\r\n" + command.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
-            popen_cmd = ["cmd.exe", "/d", "/c", tmp_script]
-            use_shell = False
+    if os.name == "nt":
+        if "\n" in (command or ""):
+            # cmd.exe /c silently truncates at the first newline! Unwrap python -c (with optional cd &&) or run via .cmd.
+            m_py = _MULTILINE_PY_C_RE.match(command)
+            if m_py:
+                cd_raw = (m_py.group("cd") or "").strip().strip('"').strip("'")
+                if cd_raw:
+                    cand = Path(_expand_host_path(cd_raw))
+                    if cand.is_dir():
+                        popen_cwd = cand
+                popen_cmd = [sys.executable, "-c", m_py.group("code")]
+                use_shell = False
+            else:
+                cmd_fixed = _WIN_PYTHON3_RE.sub(r'\1python', command)
+                fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".cmd")
+                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                    tf.write("@echo off\r\n" + cmd_fixed.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
+                popen_cmd = ["cmd.exe", "/d", "/c", tmp_script]
+                use_shell = False
+        elif not shutil.which("python3") and _WIN_PYTHON3_RE.search(command or ""):
+            popen_cmd = _WIN_PYTHON3_RE.sub(r'\1python', command)
 
     # pc3w: subprocess.run(timeout=) only kills the shell; a child that keeps the pipes open (a GUI app from
     # `dotnet run`, a dev server) blocked the tool for 340 s in iter_pc3v. Kill the whole tree on timeout.
@@ -1403,7 +1541,7 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
     proc = subprocess.Popen(
         popen_cmd,
         shell=use_shell,
-        cwd=ROOT,
+        cwd=popen_cwd,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,

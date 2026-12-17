@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import importlib.util
 import json
 import math
@@ -135,15 +136,15 @@ LIVE_PROMPT = f"""Fast, hands-on local agent beside the user in real time. Briti
 
 Tools:
 - Workspace: glob/grep/read_file/edit_file/write_file/file_ops/run_command (prefer file tools).
-- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (use exact user path, never its parent; pass max_depth=2 or 3 for a full tree in 1 call) and file_ops (batch mkdir/move/copy/delete in ONE call — no shell escaping needed). Never call read_file on binary/media files (.mkv, .mp4, images, archives).
+- Host/external folders (e.g. D:\\..., ~/Downloads): list_dir (use exact user path, never its parent; pass max_depth=2 or 3 for a full tree in 1 call) and file_ops (pass base_dir='<target folder>' + operations=[{{op:'move'|'mkdir'|'copy'|'delete', src, dst, path}}]). Never call read_file on binary/media files or directories.
 - Live host (OS/CPU/RAM/net/procs): system_info; report measured facts + unknowns, never "best possible".
 - Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
 - <4 words with no action verb: ask one clarifying question; no workspace tools.
 
 Speed (minimise tool calls — each step is a full model round-trip):
 - Think briefly. If [auto-listing] is already in the user message, act directly — do NOT re-list or read listing files.
-- Organising/moving/renaming files or folders: use ONE single file_ops call with the full list of moves/mkdirs (no shell scripts, no one-call-per-folder), then summarise what was organised.
-- Batch independent calls in one reply (list_dir, read_file, grep, edit_file). Never repeat identical searches.
+- Organising/moving/renaming files or folders: do EVERYTHING in ONE single file_ops(base_dir=..., operations=[...]) call (move auto-creates parent folders — no separate mkdir call needed, and file_ops returns the verified final layout). Then write your concise final summary.
+- Batch independent calls in one reply (list_dir, read_file, grep, edit_file). Never repeat identical calls.
 - Edit tightly: edit_file with start_line/end_line (after read_file) or short old_string; write_file supports <<COPY:path:L1-L2>>. Batch edits + build/test as the LAST call with a short summary; passing ends the turn.
 - Failures: fix the top error's root cause and re-run. Confirm only if a destructive/bulk layout is genuinely ambiguous; otherwise execute directly.
 
@@ -1431,7 +1432,9 @@ class FindingsLedger:
             self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
         elif name == "file_ops" and ran and not is_err:
             self.search_streak = 0
-            self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
+            # Only invalidate cached list_dir entries if file_ops actually changed disk (not no-op mkdirs).
+            if "(0 changed)" not in (text or ""):
+                self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
         elif name == "run_command" and ran and not is_err:
             self.search_streak = 0
             # An effectful shell command may have moved/created/deleted files; allow re-listing folders to verify.
@@ -2018,6 +2021,8 @@ class LiveSession:
         self._think_repeat_notes = 0
         self._low_signal = False
         self._last_stamp_ts = 0.0
+        self._call_counts: dict[str, int] = {}
+        self._seen_output_heads: dict[str, tuple[str, int]] = {}
 
     def _system(self) -> str:
         parts = [LIVE_PROMPT]
@@ -2604,6 +2609,8 @@ class LiveSession:
                 self._prev_think_words = []
                 self._think_repeat_notes = 0
                 self._low_signal = is_low_signal(it.get("text") or "")
+                self._call_counts = {}
+                self._seen_output_heads = {}
         text_out = "\n".join(lines)
         user_bits = [it["text"] for it in items if it["kind"] != "observed"]
         # Auto-inspect explicit existing directories named in the user prompt (~3-8 ms) so Turn 1
@@ -2781,7 +2788,10 @@ class LiveSession:
                     continue
                 meta = m.get("_meta") or {}
                 digest = meta.get("digest") or f"{meta.get('name', 'tool')} result ({len(c)} chars)"
-                self.events[i] = {**m, "content": f"[cleared] {digest}. Re-read a file if you need its text again."}
+                self.events[i] = {
+                    **m,
+                    "content": f"[cleared] {digest}. Already inspected — do NOT re-run or re-read; act on what you know.",
+                }
 
         _clear_tools(keep, min_clear)
         if force:
@@ -2803,20 +2813,28 @@ class LiveSession:
                             cut = c.rfind("\n", 0, max_tool_chars)
                             head = c[:cut] if cut > 200 else c[:max_tool_chars]
                             self.events[i] = {**m, "content": head + "\n[trimmed to fit context window]"}
-            # If older user/assistant turns (e.g. long prior chat history) still push past target_tok, drop oldest turns.
+            # If older user/assistant turns still push past target_tok, drop oldest turns while preserving
+            # a compact ledger of already-completed steps so the model NEVER develops amnesia.
             _, cur_est = self._build_clean_view()
             if cur_est * ratio > target_tok and len(self.events) > 4:
-                # Find the start of the most recent user message to preserve the active request + tail.
                 last_user = next((i for i in range(len(self.events) - 1, -1, -1) if self.events[i].get("role") == "user"), 0)
                 if last_user > 0:
                     self.events = self.events[last_user:]
                 else:
-                    # Single long burst: keep the user turn + newest 4 events (assistant/tool pairs).
                     tail_start = max(1, len(self.events) - 4)
                     while tail_start < len(self.events) and self.events[tail_start].get("role") == "tool":
                         tail_start += 1
                     if tail_start > 1 and tail_start < len(self.events):
-                        self.events = [self.events[0]] + self.events[tail_start:]
+                        first_u = dict(self.events[0])
+                        if self.ledger.lines:
+                            recap = "\n".join(f"- {d}" for d in self.ledger.lines[-10:])
+                            base_u = str(first_u.get("content") or "").split("\n\n[earlier steps already completed]", 1)[0]
+                            first_u["content"] = (
+                                base_u
+                                + "\n\n[earlier steps already completed — do NOT repeat them]\n"
+                                + recap
+                            )
+                        self.events = [first_u] + self.events[tail_start:]
         # pc3u: the file being edited most recently is almost always re-read right after a compaction
         # (iter_pc3s/t: 15-20 s per re-read step). Put its CURRENT text into its newest cleared read result
         # instead, so the re-read step is not needed. Generic: any file, any language; small files only.
@@ -3062,9 +3080,18 @@ class LiveSession:
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": err, "status": "error", "ms": 0})
             return err, True
         sig = name + json.dumps(args, sort_keys=True, default=str)
-        if self._recent_calls[-3:].count(sig) >= 2:
-            msg = ("Blocked: you already made this exact call twice and got the same result. "
-                   "Change approach, or answer with what you have and say what is unknown.")
+        call_counts = getattr(self, "_call_counts", None)
+        if not isinstance(call_counts, dict):
+            call_counts = self._call_counts = {}
+        is_ro_or_explore = bool(getattr(tool, "read_only", False)) or (
+            name == "run_command" and is_explore_command(str(args.get("command") or ""))
+        )
+        prior_n = call_counts.get(sig, 0)
+        # Stop alternating identical read/explore loops (e.g. dir -> read -> dir) on the 2nd call,
+        # surviving compaction! Non-explore effectful calls still allow up to 2 repeats.
+        if (is_ro_or_explore and prior_n >= 1) or self._recent_calls[-3:].count(sig) >= 2:
+            msg = (f"Blocked: you already ran this exact {name} call earlier in this request and got its result. "
+                   "Do NOT repeat it — proceed with file_ops/edit_file/run_command, or reply to the user.")
             msg += self._refusal_note(name)
             self._call_digests[call_id] = self.ledger.record(name, args, msg, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
@@ -3085,6 +3112,7 @@ class LiveSession:
                 self.emit({"type": "tool_result", "id": call_id, "name": name, "content": msg, "status": "error", "ms": 0})
                 return msg, True
         self._recent_calls.append(sig)
+        call_counts[sig] = prior_n + 1
         nudge = getattr(self.ledger, "search_nudge", "") or ""
         self.ledger.search_nudge = ""
         t0 = time.time()
@@ -3140,11 +3168,13 @@ class LiveSession:
         if nudge:
             text = nudge + "\n" + text
         # read_file is already bounded by AGENT_READ_CHARS with explicit offset pagination in mcp.py.
-        # Give list_dir and run_command a generous line-boundary inline cap so full trees/logs fit in one turn.
-        eff_limit = (
-            min(4500, max(self.cfg.inline_limit, int(getattr(self.cfg, "ctx", 8192) * 0.45)))
-            if name in ("list_dir", "run_command") else self.cfg.inline_limit
-        )
+        # Give list_dir and run_command generous line-boundary inline caps so 60-80 line listings never spill 4 lines short.
+        if name == "list_dir":
+            eff_limit = min(5500, max(self.cfg.inline_limit, int(getattr(self.cfg, "ctx", 8192) * 0.55)))
+        elif name in ("run_command", "file_ops"):
+            eff_limit = min(4500, max(self.cfg.inline_limit, int(getattr(self.cfg, "ctx", 8192) * 0.45)))
+        else:
+            eff_limit = self.cfg.inline_limit
         spilled_handle = ""
         spilled_next_offset = 1
         if name != "read_file" and len(text) > eff_limit and not (name == "web_fetch" and len(text) <= 6400):
@@ -3184,23 +3214,35 @@ class LiveSession:
                         f"\n[truncated: showed lines 1-{shown_lines} of {total_lines}; full output saved at {handle}. "
                         f"Call read_file(path={handle!r}, offset={spilled_next_offset}) to see the rest — do NOT use type/cat.]"
                     )
-        # Append-only duplicate large-output guard: if this bulky output starts identically to an earlier
-        # tool result still in context, emit a compact pointer instead of duplicating thousands of tokens.
+        # Burst-wide duplicate large-output guard (survives compaction!): hash the first 400 chars
+        # so identical outputs are never repeated into context even after earlier events were [cleared].
         deduped_out = False
+        seen_heads = getattr(self, "_seen_output_heads", None)
+        if not isinstance(seen_heads, dict):
+            seen_heads = self._seen_output_heads = {}
         if not is_err and len(text) > 800 and name in ("run_command", "list_dir", "glob", "grep"):
-            sig_head = text[:400]
-            for prev_ev in reversed(self.events[-12:]):
-                if prev_ev.get("role") != "tool":
-                    continue
-                prev_c = str(prev_ev.get("content") or "")
-                if len(prev_c) > 800 and prev_c.startswith(sig_head):
-                    deduped_out = True
-                    if spilled_handle:
-                        text = (f"[harness] Identical to the output already shown above. Full output is at {spilled_handle}; "
-                                f"call read_file(path={spilled_handle!r}, offset={spilled_next_offset}) to read the remaining lines.")
-                    else:
-                        text = "[harness] Identical to the output already shown above (omitted to save context)."
-                    break
+            head_hash = hashlib.sha1(text[:400].encode("utf-8", errors="ignore")).hexdigest()[:16]
+            prev_hit = seen_heads.get(head_hash)
+            if prev_hit is not None:
+                deduped_out = True
+                prev_handle, prev_off = prev_hit
+                use_handle = spilled_handle or prev_handle
+                use_off = spilled_next_offset if spilled_handle else prev_off
+                if use_handle:
+                    text = (f"[harness] Identical to the output already shown above. Full output is at {use_handle}; "
+                            f"call read_file(path={use_handle!r}, offset={use_off}) to read the remaining lines.")
+                else:
+                    text = "[harness] Identical to the output already shown above (omitted to save context)."
+            else:
+                seen_heads[head_hash] = (spilled_handle, spilled_next_offset)
+        # Clear burst read/output dedup caches after an actual disk mutation so verification reads still work.
+        if not is_err and (
+            name in ("edit_file", "write_file")
+            or (name == "file_ops" and "(0 changed)" not in (text or ""))
+            or (name == "run_command" and not A.command_is_safe(str(args.get("command") or "")) and not is_explore_command(str(args.get("command") or "")))
+        ):
+            call_counts.clear()
+            seen_heads.clear()
         self._call_digests[call_id] = self.ledger.record(name, args, text, is_err)
         root = getattr(self.ws, "root", None)
         request = self._last_user_text()
@@ -3666,8 +3708,19 @@ class LiveSession:
                 if step_err and not step_ok:
                     self._last_step_kind = "error"
                 elif not step_err and names and all(n == "file_ops" for n in names):
-                    # Clean batch file organisation: drop straight to Tier-0 summary!
-                    self._last_step_kind = "command_ok"
+                    # Drop straight to Tier-0 summary ONLY when file_ops performed real moves/copies/deletes
+                    # (never disable thinking after a mkdir-only prep step!).
+                    did_real_ops = False
+                    for c in calls:
+                        try:
+                            ops = (json.loads(c["function"].get("arguments") or "{}")).get("operations") or []
+                            if any(str(o.get("op") or o.get("action") or "").lower() in ("move", "mv", "rename", "ren", "copy", "cp", "delete", "del", "remove", "rm")
+                                   for o in ops if isinstance(o, dict)):
+                                did_real_ops = True
+                                break
+                        except Exception:
+                            pass
+                    self._last_step_kind = "command_ok" if did_real_ops else "edit_ok"
                 elif not step_err and names and all(n == "run_command" for n in names):
                     # Clean effectful shell run (e.g. file organisation / build script): allow fast Tier-0 summary.
                     ran_eff = False
