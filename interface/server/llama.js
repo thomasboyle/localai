@@ -344,11 +344,14 @@ function normalizeKvCacheType(v) {
 
 function resolveKvCacheTypes(settings, extras = null) {
   const ex = Array.isArray(extras) ? extras : (Array.isArray(settings?.extra_args) ? settings.extra_args : []);
-  const configured = normalizeKvCacheType(settings?.kv_cache_type);
+  const rawConfigured = normalizeKvCacheType(settings?.kv_cache_type);
+  const splitParts = rawConfigured.split(/[/:,]/).map((s) => s.trim()).filter(Boolean);
+  const configuredK = splitParts[0] || 'f16';
+  const configuredV = splitParts[1] || configuredK;
   const flashAttn = settings?.flash_attn !== false;
-  const unquantized = configured === 'f16' || configured === 'bf16' || configured === 'f32';
-  const defaultCtk = configured;
-  const defaultCtv = (!flashAttn && !unquantized) ? 'f16' : configured;
+  const unquantizedV = configuredV === 'f16' || configuredV === 'bf16' || configuredV === 'f32';
+  const defaultCtk = configuredK;
+  const defaultCtv = (!flashAttn && !unquantizedV) ? 'f16' : configuredV;
   const ctk = extrasGetFlagValue(ex, ['-ctk', '--cache-type-k']) || defaultCtk;
   const ctv = extrasGetFlagValue(ex, ['-ctv', '--cache-type-v']) || defaultCtv;
   return { ctk, ctv };
@@ -362,13 +365,31 @@ function effectiveSpecType(extras, settings) {
   return 'none';
 }
 
-/** Nanbeige / dense Vulkan defaults when ngram-mod is enabled (override via extra_args). */
-function appendNgramModDefaults(extras) {
-  const defaults = [
-    [['--spec-ngram-mod-n-match'], '12'],
-    [['--spec-ngram-mod-n-min'], '3'],
-    [['--spec-ngram-mod-n-max'], '6'],
-  ];
+function parseSpecTypes(specTypeStr) {
+  return String(specTypeStr || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && s !== 'none' && s !== 'off' && s !== 'false');
+}
+
+/**
+ * Defaults when ngram-mod is active (override via extra_args).
+ * When chained before DFlash/DFlash2, require n_min=8 so short matches fall through
+ * to DFlash2's 7-token block while >=8-token exact repeats skip the draft model and
+ * verify up to 16 tokens in one target pass.
+ */
+function appendNgramModDefaults(extras, { chainedWithDflash = false } = {}) {
+  const defaults = chainedWithDflash
+    ? [
+      [['--spec-ngram-mod-n-match'], '12'],
+      [['--spec-ngram-mod-n-min'], '8'],
+      [['--spec-ngram-mod-n-max'], '16'],
+    ]
+    : [
+      [['--spec-ngram-mod-n-match'], '12'],
+      [['--spec-ngram-mod-n-min'], '3'],
+      [['--spec-ngram-mod-n-max'], '6'],
+    ];
   for (const [names, val] of defaults) {
     if (!extrasHasFlag(extras, names)) {
       extras.push(names[0], val);
@@ -519,6 +540,9 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (platform === 'win32' && !hasEnvKey(childEnv, 'GGML_CUDA_WDDM_SPIN_US')) {
       childEnv.GGML_CUDA_WDDM_SPIN_US = '2000';
+    }
+    if (!hasEnvKey(childEnv, 'LLAMA_SPEC_DFLASH_NGRAM_EXTEND')) {
+      childEnv.LLAMA_SPEC_DFLASH_NGRAM_EXTEND = '1';
     }
   }
   return childEnv;
@@ -782,7 +806,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('--cache-reuse', '256');
   }
 
-  // Opt-in lossless speculative decoding (n-gram or draft / DFlash2 sidecar model).
+  // Opt-in lossless speculative decoding (n-gram, draft / DFlash2 sidecar, or hybrid ngram-mod,draft-dflash2).
   const rawSpecSetting = settings.spec_decode == null ? 'none' : String(settings.spec_decode).trim().toLowerCase();
   const specExplicitlyDisabled = rawSpecSetting === 'off' || rawSpecSetting === 'false';
   const draftModelPath = specExplicitlyDisabled
@@ -794,23 +818,37 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       extras.push('--spec-type', rawSpecSetting);
     } else if (draftModelPath && !hasExplicitDraftFlag) {
       const dn = path.basename(String(draftModelPath)).toLowerCase();
-      const inferredSpec = dn.includes('dflash2') ? 'draft-dflash2' : (dn.includes('dflash') ? 'draft-dflash' : 'draft');
+      // Chain zero-cost ngram-mod before DFlash2 so >=8-token exact repeats skip the draft GPU pass
+      // and verify up to 16 tokens in one pass while non-repeats fall through to DFlash2.
+      const inferredSpec = dn.includes('dflash2')
+        ? 'ngram-mod,draft-dflash2'
+        : (dn.includes('dflash') ? 'ngram-mod,draft-dflash' : 'draft');
       extras.push('--spec-type', inferredSpec);
     }
   }
   const activeSpecType = effectiveSpecType(extras, settings);
-  if (activeSpecType === 'ngram-mod') {
-    appendNgramModDefaults(extras);
+  const activeSpecTypes = parseSpecTypes(activeSpecType);
+  const hasDflashSpec = activeSpecTypes.some((t) => t === 'draft-dflash2' || t === 'draft-dflash');
+  const hasNgramModSpec = activeSpecTypes.includes('ngram-mod');
+  const isDraftSpec = activeSpecTypes.some((t) => t.startsWith('draft') || t.startsWith('eagle'));
+  if (hasNgramModSpec) {
+    appendNgramModDefaults(extras, { chainedWithDflash: hasDflashSpec });
   }
-  const isDraftSpec = activeSpecType.startsWith('draft') || activeSpecType.startsWith('eagle');
   if (draftModelPath && !hasExplicitDraftFlag && isDraftSpec) {
     extras.push('-md', String(draftModelPath));
     if (!extrasHasFlag(extras, ['-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft'])) {
       extras.push('-ngld', '99');
     }
-    if ((activeSpecType === 'draft-dflash2' || activeSpecType === 'draft-dflash')
-      && !extrasHasFlag(extras, ['--spec-draft-n-max', '--draft-max'])) {
+    if (hasDflashSpec && !extrasHasFlag(extras, ['--spec-draft-n-max', '--draft-max'])) {
       extras.push('--spec-draft-n-max', '7');
+    }
+    if (settings.flash_attn !== false) {
+      if (!extrasHasFlag(extras, ['-ctkd', '--spec-draft-type-k', '--cache-type-k-draft'])) {
+        extras.push('-ctkd', 'q8_0');
+      }
+      if (!extrasHasFlag(extras, ['-ctvd', '--spec-draft-type-v', '--cache-type-v-draft'])) {
+        extras.push('-ctvd', 'q8_0');
+      }
     }
   }
 

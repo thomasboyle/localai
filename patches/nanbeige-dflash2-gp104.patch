@@ -1,0 +1,118 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 6d66bb1..cf32a54 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -12,6 +12,7 @@
+ #include "sampling.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
+@@ -216,6 +217,11 @@ struct common_speculative_impl {
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
++
++    // (optional) append zero-cost suffix tokens onto an existing draft (e.g. ngram-mod tail extension after DFlash2).
++    virtual size_t extend_draft(llama_seq_id /*seq_id*/, common_speculative_draft_params & /*dparams*/, int32_t /*max_total*/) {
++        return 0;
++    }
+ };
+ 
+ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -2740,6 +2746,66 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         sinfo.n_draft_last = result.size();
+     }
+ 
++    size_t extend_draft(
++            llama_seq_id seq_id,
++            common_speculative_draft_params & dparams,
++            int32_t max_total) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || !dparams.prompt || !dparams.result) {
++            return 0;
++        }
++        auto & result = *dparams.result;
++        const int32_t limit = std::min(max_total, params.n_max);
++        if (result.empty() || (int32_t) result.size() >= limit) {
++            return 0;
++        }
++
++        auto & sinfo = sinfos[seq_id];
++        const auto & prompt = *dparams.prompt;
++        const size_t n = mod.get_n();
++        const size_t cur_len = prompt.size();
++        if (cur_len + 1 + result.size() < n) {
++            return 0;
++        }
++
++        // Keep ngram table up to date with prompt history (same chunked refresh as draft_one).
++        if (cur_len >= n && sinfo.i_last + 32 < cur_len) {
++            for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
++                mod.add(prompt.data() + i);
++            }
++            sinfo.i_last = cur_len - n;
++        }
++
++        // Assemble trailing n tokens from [prompt..., id_last, result...] and greedily extend.
++        llama_tokens window(n);
++        const size_t total_avail = cur_len + 1 + result.size();
++        const size_t start_idx   = total_avail - n;
++        for (size_t j = 0; j < n; ++j) {
++            const size_t idx = start_idx + j;
++            if (idx < cur_len) {
++                window[j] = prompt[idx];
++            } else if (idx == cur_len) {
++                window[j] = dparams.id_last;
++            } else {
++                window[j] = result[idx - cur_len - 1];
++            }
++        }
++
++        size_t added = 0;
++        while ((int32_t) result.size() < limit) {
++            const llama_token next_tok = mod.get(window.data());
++            if (next_tok == common_ngram_mod::EMPTY) {
++                break;
++            }
++            result.push_back(next_tok);
++            added++;
++            for (size_t j = 1; j < n; ++j) {
++                window[j - 1] = window[j];
++            }
++            window[n - 1] = next_tok;
++        }
++        return added;
++    }
++
+     bool process(const common_batch & /*batch*/) override {
+         // TODO: implement
+         return true;
+@@ -3663,6 +3729,26 @@ void common_speculative_draft(common_speculative * spec) {
+             if (dp.drafting && !result.empty()) {
+                 dp.drafting = false;
+ 
++                // Optional zero-GPU suffix tail extension: when DFlash/DFlash2 finishes a block
++                // and ngram-mod is also active (e.g. --spec-type ngram-mod,draft-dflash2), extend
++                // deterministic drafts up to the verified buffer ceiling in the same target pass.
++                static const bool dflash_ngram_extend = []() {
++                    const char * v = std::getenv("LLAMA_SPEC_DFLASH_NGRAM_EXTEND");
++                    return v && v[0] == '1';
++                }();
++                const bool is_dflash_impl =
++                    impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
++                    impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
++                if (dflash_ngram_extend && is_dflash_impl && (!dp.result_q || dp.result_q->empty())) {
++                    const int32_t cap = dp.n_max > 0 ? dp.n_max : common_speculative_n_max(spec);
++                    for (auto & ext : spec->impls) {
++                        if (ext->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
++                            ext->extend_draft(seq_id, dp, cap);
++                            break;
++                        }
++                    }
++                }
++
+                 if (dp.n_max > 0) {
+                     if (!result.empty() && (int) result.size() > dp.n_max) {
+                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);

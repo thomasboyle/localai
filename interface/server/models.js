@@ -20,6 +20,21 @@ function inferDraftSpecType(name) {
   return 'draft';
 }
 
+function rankDraftCandidate(name) {
+  const n = String(name || '').toLowerCase();
+  let score = 0;
+  // Prefer reduced-vocab d2t shortlist heads (5x-10x less draft LM-head VRAM traffic, 0% target loss).
+  if (n.includes('shortlist') || n.includes('d2t')) score += 100;
+  // Prefer DFlash2 over older DFlash/generic drafts.
+  if (n.includes('dflash2')) score += 40;
+  else if (n.includes('dflash')) score += 20;
+  // Prefer compact 3-bit/4-bit drafts over heavier Q6/Q8/BF16 drafts (draft quant cannot degrade target quality).
+  if (/(?:^|[-_.])(?:q4_k_m|q4_k_s|q4_0|iq4_xs|iq4_nl|q3_k|iq3)/.test(n)) score += 30;
+  else if (/(?:^|[-_.])(?:q5_k|q6_k)/.test(n)) score += 15;
+  else if (/(?:^|[-_.])(?:q8_0)/.test(n)) score += 5;
+  return score;
+}
+
 function isVocabOnly(name, size) {
   const n = name.toLowerCase();
   if (n.includes('ggml-vocab')) return true;
@@ -69,12 +84,15 @@ function pairMmproj(files, opts = {}) {
     // Prefer mmproj in same folder whose name shares a token with the model
     let paired = mmprojs.find((p) => p.dir === m.dir && p.name.toLowerCase().includes(base.slice(0, 12)));
     if (!paired) paired = mmprojs.find((p) => p.dir === m.dir);
-    // Pair sidecar speculative draft GGUF (e.g. Nanbeige4.3-3B-DFlash2-Q8_0.gguf) in same folder by shared prefix.
-    let pairedDraft = drafts.find((d) => {
+    // Pair sidecar speculative draft GGUF (e.g. Nanbeige4.3-3B-Dflash2-Q4_K_M-shortlist32k.gguf) in same folder by shared prefix.
+    // When multiple draft quants exist, prefer shortlisted (d2t) and 4-bit drafts for minimum draft VRAM bandwidth.
+    const matchingDrafts = drafts.filter((d) => {
       if (d.dir !== m.dir) return false;
       const dn = d.name.toLowerCase();
       return dn.includes(base.slice(0, 12)) || (familyToken.length >= 6 && dn.replace(/[-_.]/g, '').includes(familyToken));
     });
+    matchingDrafts.sort((a, b) => rankDraftCandidate(b.name) - rankDraftCandidate(a.name) || a.size - b.size);
+    const pairedDraft = matchingDrafts[0] || null;
     const summary = summarizeModel(m.path, m.size, m.name, m.mtimeMs != null ? { size: m.size, mtimeMs: m.mtimeMs } : null);
     const meta = summary.meta;
     let fit = null;
@@ -134,4 +152,4 @@ function scan(modelsFolder, opts = {}) {
   return pairMmproj(files, opts).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-module.exports = { scan, walkGguf, isMmproj, isDraftModel, inferDraftSpecType };
+module.exports = { scan, walkGguf, isMmproj, isDraftModel, inferDraftSpecType, rankDraftCandidate };

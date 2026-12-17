@@ -576,6 +576,7 @@ describe('llama Vulkan launch environment & args', () => {
     );
     assert.equal(cudaEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
     assert.equal(cudaEnv.GGML_CUDA_WDDM_SPIN_US, '2000');
+    assert.equal(cudaEnv.LLAMA_SPEC_DFLASH_NGRAM_EXTEND, '1');
     assert.match(cudaEnv.Path, /^D:\\LocalAI\\llama\.cpp\\build-cuda-inkling2\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12\.8\\bin;/);
 
     const cudaRt = llama.createRuntimeState({ freeMib: 6219, totalMib: 8192, name: 'GTX 1070 Ti' }, 'cuda');
@@ -638,39 +639,71 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(tightPlan.offloadEmbeddingToCpu, true);
     assert.deepEqual(tightPlan.overrides, ['^token_embd\\.weight$=CPU']);
 
-    // DFlash2 draft model pairing in models.scan + launch flags in llama.buildArgs.
+    // DFlash2 draft model pairing (prefers shortlist & Q4_K_M over Q8_0) + hybrid ngram-mod,draft-dflash2 + split KV in llama.buildArgs.
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-dflash2-'));
     try {
-      const targetPath = path.join(tmpDir, 'Nanbeige4.3-3B-Q4_K_M.gguf');
-      const draftPath = path.join(tmpDir, 'Nanbeige4.3-3B-DFlash2-Q8_0.gguf');
+      const targetPath = path.join(tmpDir, 'Nanbeige4.3-3B-Q6_K.gguf');
+      const draftQ8Path = path.join(tmpDir, 'Nanbeige4.3-3B-DFlash2-Q8_0.gguf');
+      const draftQ4Path = path.join(tmpDir, 'Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf');
+      const draftShortlistPath = path.join(tmpDir, 'Nanbeige4.3-3B-Dflash2-Q4_K_M-shortlist32k.gguf');
       const stub = Buffer.alloc(3 * 1024 * 1024);
       fs.writeFileSync(targetPath, stub);
-      fs.writeFileSync(draftPath, stub);
+      fs.writeFileSync(draftQ8Path, stub);
+      fs.writeFileSync(draftQ4Path, stub);
+      fs.writeFileSync(draftShortlistPath, stub);
       const scanned = models.scan(tmpDir);
       assert.equal(scanned.length, 1);
-      assert.equal(scanned[0].name, 'Nanbeige4.3-3B-Q4_K_M.gguf');
-      assert.equal(scanned[0].draftModel, draftPath);
+      assert.equal(scanned[0].name, 'Nanbeige4.3-3B-Q6_K.gguf');
+      assert.equal(scanned[0].draftModel, draftShortlistPath);
       assert.equal(scanned[0].draftSpecType, 'draft-dflash2');
+
+      // Without shortlist present, Q4_K_M must win over Q8_0.
+      fs.unlinkSync(draftShortlistPath);
+      const scannedNoShortlist = models.scan(tmpDir);
+      assert.equal(scannedNoShortlist[0].draftModel, draftQ4Path);
 
       const dfArgs = llama.buildArgs(
         {
           ...DEFAULTS,
-          llama_server_path: 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe',
+          llama_server_path: 'D:\\LocalAI\\llama.cpp\\build-cuda-gp104\\bin\\llama-server.exe',
           gpu_layers: 'auto',
           context_size: 8192,
-          kv_cache_type: 'q5_1',
+          kv_cache_type: 'q8_0/q5_1',
           spec_decode: 'none',
         },
         targetPath,
         null,
-        { meta: nanbeigeLooped, freeVramMib: 6800, draftModelPath: draftPath, draftFileSizeBytes: 500 * 1024 * 1024 }
+        { meta: nanbeigeLooped, freeVramMib: 6800, draftModelPath: draftQ4Path, draftFileSizeBytes: 500 * 1024 * 1024 }
       );
       assert.equal(dfArgs.includes('--device'), false);
-      assert.equal(dfArgs[dfArgs.indexOf('-md') + 1], draftPath);
-      assert.equal(dfArgs[dfArgs.indexOf('--spec-type') + 1], 'draft-dflash2');
+      assert.equal(dfArgs[dfArgs.indexOf('-md') + 1], draftQ4Path);
+      assert.equal(dfArgs[dfArgs.indexOf('--spec-type') + 1], 'ngram-mod,draft-dflash2');
+      assert.equal(dfArgs[dfArgs.indexOf('--spec-ngram-mod-n-min') + 1], '8');
+      assert.equal(dfArgs[dfArgs.indexOf('--spec-ngram-mod-n-max') + 1], '16');
       assert.equal(dfArgs[dfArgs.indexOf('-ngld') + 1], '99');
       assert.equal(dfArgs[dfArgs.indexOf('--spec-draft-n-max') + 1], '7');
+      assert.equal(dfArgs[dfArgs.indexOf('-ctk') + 1], 'q8_0');
+      assert.equal(dfArgs[dfArgs.indexOf('-ctv') + 1], 'q5_1');
+      assert.equal(dfArgs[dfArgs.indexOf('-ctkd') + 1], 'q8_0');
+      assert.equal(dfArgs[dfArgs.indexOf('-ctvd') + 1], 'q8_0');
       assert.equal(dfArgs[dfArgs.indexOf('-ngl') + 1], '999');
+
+      // Explicit single draft-dflash2 still honored without ngram-mod.
+      const pureDfArgs = llama.buildArgs(
+        {
+          ...DEFAULTS,
+          llama_server_path: 'D:\\LocalAI\\llama.cpp\\build-cuda-gp104\\bin\\llama-server.exe',
+          gpu_layers: 'auto',
+          context_size: 8192,
+          kv_cache_type: 'q5_1',
+          spec_decode: 'draft-dflash2',
+        },
+        targetPath,
+        null,
+        { meta: nanbeigeLooped, freeVramMib: 6800, draftModelPath: draftQ4Path, draftFileSizeBytes: 500 * 1024 * 1024 }
+      );
+      assert.equal(pureDfArgs[pureDfArgs.indexOf('--spec-type') + 1], 'draft-dflash2');
+      assert.equal(pureDfArgs.includes('--spec-ngram-mod-n-max'), false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

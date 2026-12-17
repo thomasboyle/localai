@@ -303,18 +303,28 @@ def test_nanbeige_loop_physics_cuda_logs_and_live_only_roofline(tmp_path: Path) 
     assert live_rf["inferred_split"] is False
     assert live_rf["cpu_read_mib_per_tok"] == 0.0
 
-    # CUDA variant matrix includes Pascal CUDA graphs, fusion check, Q5_1 KV, and DFlash2 when draft provided.
+    # CUDA variant matrix includes Pascal CUDA graphs, fusion check, Q8_0/Q5_1 KV, and hybrid ngram-mod,draft-dflash2.
     cuda_vars = pvd.build_variant_matrix(
         ["-m", str(gguf_path), "-c", "8192", "-ngl", "999", "-ctk", "q8_0", "-ctv", "q8_0"],
         info,
         mode="standard",
         backend="cuda",
-        draft_model="/models/Nanbeige4.3-3B-DFlash2-Q8_0.gguf",
+        draft_model="/models/Nanbeige4.3-3B-Dflash2-Q4_K_M-shortlist32k.gguf",
     )
     by_name = {v["name"]: v for v in cuda_vars}
-    assert {"cuda_pascal_graphs", "cuda_no_fusion", "kv_f16", "kv_q5_1", "draft_dflash2"}.issubset(by_name.keys())
+    assert {
+        "cuda_pascal_graphs", "cuda_no_fusion", "kv_f16", "kv_q8_q5_1", "kv_q5_1",
+        "draft_dflash2", "draft_dflash2_ngram",
+    }.issubset(by_name.keys())
     assert by_name["cuda_pascal_graphs"]["env"]["GGML_CUDA_ALLOW_PASCAL_GRAPHS"] == "1"
     assert by_name["draft_dflash2"]["args"][by_name["draft_dflash2"]["args"].index("--spec-type") + 1] == "draft-dflash2"
+    assert by_name["draft_dflash2"]["args"][by_name["draft_dflash2"]["args"].index("-ctkd") + 1] == "q8_0"
+    hyb_args = by_name["draft_dflash2_ngram"]["args"]
+    assert hyb_args[hyb_args.index("--spec-type") + 1] == "ngram-mod,draft-dflash2"
+    assert hyb_args[hyb_args.index("--spec-ngram-mod-n-min") + 1] == "8"
+    assert hyb_args[hyb_args.index("--spec-ngram-mod-n-max") + 1] == "16"
+    assert by_name["draft_dflash2_ngram"]["env"]["LLAMA_SPEC_DFLASH_NGRAM_EXTEND"] == "1"
+    assert pvd._split_kv_type("q8_0/q5_1") == ("q8_0", "q5_1")
     assert "vk_no_host_vis_vidmem" not in by_name
 
 

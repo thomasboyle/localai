@@ -1562,13 +1562,21 @@ def build_base_args(
         args.extend(["--spec-type", spec])
     ub = int(s_copy.get("ubatch_size") or 512)
     args.extend(["-ub", str(ub)])
-    kv = str(s_copy.get("kv_cache_type") or "f16").strip().lower()
-    args.extend(["-ctk", kv, "-ctv", kv])
+    kv_k, kv_v = _split_kv_type(s_copy.get("kv_cache_type"))
+    args.extend(["-ctk", kv_k, "-ctv", kv_v])
     if auto_ngl:
         args.extend(["-fit", "on", "-fitc", str(ctx), "-fitt", "256"])
     else:
         args.extend(["-fit", "off"])
     return args
+
+
+def _split_kv_type(raw: Any) -> tuple[str, str]:
+    s = str(raw or "f16").strip().lower()
+    parts = [p.strip() for p in re.split(r"[/:,]", s) if p.strip()]
+    if not parts:
+        return "f16", "f16"
+    return parts[0], (parts[1] if len(parts) > 1 else parts[0])
 
 
 def _infer_backend(server_path: str | None) -> str:
@@ -1699,11 +1707,20 @@ def build_variant_matrix(
                 ctk="f16",
                 ctv="f16",
             )
+        a_q8_q51 = _set_or_replace_flag(list(base_args), ("-ctk", "--cache-type-k"), "q8_0")
+        a_q8_q51 = _set_or_replace_flag(a_q8_q51, ("-ctv", "--cache-type-v"), "q5_1")
+        add(
+            "kv_q8_q5_1",
+            "-ctk q8_0 -ctv q5_1 (Nanbeige Q6_K QAD+RL-QAT trained KV quant)",
+            a_q8_q51,
+            ctk="q8_0",
+            ctv="q5_1",
+        )
         a_q51 = _set_or_replace_flag(list(base_args), ("-ctk", "--cache-type-k"), "q5_1")
         a_q51 = _set_or_replace_flag(a_q51, ("-ctv", "--cache-type-v"), "q5_1")
         add(
             "kv_q5_1",
-            "-ctk q5_1 -ctv q5_1 (Nanbeige QAD/RL-QAT native KV quant)",
+            "-ctk q5_1 -ctv q5_1 (Nanbeige Q4_K_M QAD+RL-QAT trained KV quant)",
             a_q51,
             ctk="q5_1",
             ctv="q5_1",
@@ -1716,14 +1733,30 @@ def build_variant_matrix(
         a_df = _set_or_replace_flag(a_df, ("--spec-type",), spec_type)
         a_df = _set_or_replace_flag(a_df, ("-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft"), "99")
         a_df = _set_or_replace_flag(a_df, ("--spec-draft-n-max", "--draft-max"), "7")
+        a_df = _set_or_replace_flag(a_df, ("-ctkd", "--spec-draft-type-k", "--cache-type-k-draft"), "q8_0")
+        a_df = _set_or_replace_flag(a_df, ("-ctvd", "--spec-draft-type-v", "--cache-type-v-draft"), "q8_0")
+        cuda_env = {"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1", "GGML_CUDA_WDDM_SPIN_US": "2000"} if backend == "cuda" else {}
         add(
             "draft_dflash2",
-            f"Speculative decoding with {Path(draft_model).name} (--spec-type {spec_type} n_max=7)",
+            f"Speculative decoding with {Path(draft_model).name} (--spec-type {spec_type} n_max=7 -ctkd/-ctvd q8_0)",
             a_df,
-            env={"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1", "GGML_CUDA_WDDM_SPIN_US": "2000"} if backend == "cuda" else {},
+            env=cuda_env,
             ctk=cur_ctk,
             ctv=cur_ctv,
         )
+        if spec_type in ("draft-dflash2", "draft-dflash"):
+            a_hyb = _set_or_replace_flag(list(a_df), ("--spec-type",), f"ngram-mod,{spec_type}")
+            a_hyb = _set_or_replace_flag(a_hyb, ("--spec-ngram-mod-n-match",), "12")
+            a_hyb = _set_or_replace_flag(a_hyb, ("--spec-ngram-mod-n-min",), "8")
+            a_hyb = _set_or_replace_flag(a_hyb, ("--spec-ngram-mod-n-max",), "16")
+            add(
+                "draft_dflash2_ngram",
+                f"Hybrid ngram-mod,{spec_type} (skip draft on >=8-tok repeats + tail extend to 16 tok)",
+                a_hyb,
+                env={**cuda_env, "LLAMA_SPEC_DFLASH_NGRAM_EXTEND": "1"},
+                ctk=cur_ctk,
+                ctv=cur_ctv,
+            )
 
     if mode != "quick":
         # 6. --poll 100
@@ -2145,8 +2178,10 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
         for label, var in [
             ("CUDA Pascal Graphs + WDDM spin", by_name.get("cuda_pascal_graphs")),
             ("CUDA disable fusion", by_name.get("cuda_no_fusion")),
+            ("Hybrid ngram-mod + DFlash2", by_name.get("draft_dflash2_ngram")),
             ("DFlash2 speculative draft", by_name.get("draft_dflash2")),
             ("F16 KV cache", by_name.get("kv_f16")),
+            ("Q8_0/Q5_1 KV cache", by_name.get("kv_q8_q5_1")),
             ("Q5_1 KV cache", by_name.get("kv_q5_1")),
             ("Q8_0 KV cache", q8),
             ("-fa off", fa_off),
@@ -2378,11 +2413,11 @@ def main(argv: list[str] | None = None) -> int:
         prose = run_decode_probe(ui_llama_port, PROSE_PROMPT, max_tokens=args.tokens, cache_prompt=False)
         code = run_decode_probe(ui_llama_port, CODE_EDIT_PROMPT, max_tokens=args.tokens, cache_prompt=False)
         metrics = http_get_metrics(ui_llama_port)
-        ctk = str(settings.get("kv_cache_type") or "f16")
+        ctk, ctv = _split_kv_type(settings.get("kv_cache_type"))
         rf = compute_roofline(
             model_info, log_rt, hw,
             ctx_pos=int(prose.get("prompt_n") or 128) + int(prose.get("predicted_n") or 0),
-            ctk=ctk, ctv=ctk, measured_tok_s=prose.get("decode_tok_s"),
+            ctk=ctk, ctv=ctv, measured_tok_s=prose.get("decode_tok_s"),
             gpu_telemetry=prose.get("gpu_telemetry"),
             is_live_only=True,
         ) if model_info else {}
@@ -2395,7 +2430,7 @@ def main(argv: list[str] | None = None) -> int:
                 "name": "live_server",
                 "description": f"Running llama-server on :{ui_llama_port}",
                 "ctk": ctk,
-                "ctv": ctk,
+                "ctv": ctv,
                 "build_info": props.get("build_info") if isinstance(props, dict) else None,
                 "metrics": metrics or None,
                 "log_runtime": log_rt,
