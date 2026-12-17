@@ -14,8 +14,9 @@ const DEFAULTS = {
   max_tokens: 2048,
   context_size: 8192,
   ubatch_size: 512, // avoids splitting prompts across CPU-offloaded MoE layers
-  kv_cache_type: 'f16', // matched -ctk/-ctv ('f16' fastest on Vulkan; 'q8_0' halves KV VRAM for tight fits)
-  spec_decode: 'none', // opt-in lossless n-gram speculative decoding ('none' | 'ngram-mod')
+  kv_cache_type: 'f16', // matched -ctk/-ctv ('f16' fastest on Vulkan; 'q8_0'/'q5_1' saves KV VRAM for tight fits)
+  spec_decode: 'none', // opt-in lossless speculative decoding ('none' | 'ngram-mod' | 'draft-dflash2' | 'draft-dflash' | 'draft')
+  draft_model: null, // optional path to speculative draft GGUF (e.g. Nanbeige4.3-3B-DFlash2-Q8_0.gguf)
   gpu_layers: 'auto', // auto = -ngl auto + -fit (or core-first -ot on looped MoE)
   vulkan_device: 'Vulkan0', // Vulkan device name passed via --device (empty or 'auto' lets llama-server decide)
   threads: 8,

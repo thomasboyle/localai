@@ -481,6 +481,7 @@ async function handleApi(req, res, url) {
     const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
     const modelPath = body.modelPath;
     const mmprojPath = body.mmprojPath || null;
+    const draftModelPath = body.draftModelPath || null;
     const s = settingsStore.save({ ...settings, selected_model: modelPath });
 
     res.writeHead(200, {
@@ -509,7 +510,7 @@ async function handleApi(req, res, url) {
 
     writeEv({ phase: 'queued', message: 'accepted', status: llama.status() });
 
-    llama.selectModel(s, modelPath, mmprojPath)
+    llama.selectModel(s, modelPath, mmprojPath, { draftModelPath })
       .then((result) => {
         if (result && result.cancelled) {
           if (!closed) writeEv({ phase: 'cancelled', ...result });

@@ -234,6 +234,90 @@ def test_variant_matrix_and_findings_report() -> None:
     assert "39.50" in md
 
 
+def test_nanbeige_loop_physics_cuda_logs_and_live_only_roofline(tmp_path: Path) -> None:
+    # Synthetic Nanbeige whole-model 2x looped transformer (num_loops=2, no loop.start/end).
+    kvs: list[tuple[str, int, bytes]] = [
+        ("general.architecture", 8, _pack_str("nanbeige")),
+        ("general.name", 8, _pack_str("Nanbeige4.3-3B-Test")),
+        ("nanbeige.block_count", 4, struct.pack("<I", 22)),
+        ("nanbeige.num_loops", 4, struct.pack("<I", 2)),
+        ("nanbeige.embedding_length", 4, struct.pack("<I", 3072)),
+        ("nanbeige.attention.head_count", 4, struct.pack("<I", 48)),
+        ("nanbeige.attention.head_count_kv", 4, struct.pack("<I", 8)),
+        ("nanbeige.attention.key_length", 4, struct.pack("<I", 128)),
+        ("nanbeige.attention.value_length", 4, struct.pack("<I", 128)),
+    ]
+    tensors = [
+        ("token_embd.weight", [3072, 166144], 8),  # Q8_0 (34 B / 32 elems)
+        ("blk.0.attn_q.weight", [3072, 6144], 8),
+        ("blk.0.ffn_gate.weight", [3072, 8192], 8),
+        ("output.weight", [3072, 166144], 8),
+    ]
+    header = bytearray(b"GGUF")
+    header += struct.pack("<IQQ", 3, len(tensors), len(kvs))
+    for k, vt, vb in kvs:
+        header += _pack_str(k) + struct.pack("<I", vt) + vb
+    offset = 0
+    for tname, dims, ttype in tensors:
+        header += _pack_str(tname) + struct.pack("<I", len(dims))
+        for d in dims:
+            header += struct.pack("<Q", d)
+        header += struct.pack("<IQ", ttype, offset)
+        offset += 1024
+    gguf_path = tmp_path / "nanbeige.gguf"
+    gguf_path.write_bytes(bytes(header))
+
+    info = pvd.inspect_gguf_model(gguf_path)
+    assert info["loop_count"] == 2
+    assert info["total_kv_head_layers"] == 22 * 8 * 2  # 44 effective KV layers
+    attn_b = ((3072 * 6144) // 32) * 34
+    ffn_b = ((3072 * 8192) // 32) * 34
+    out_b = ((3072 * 166144) // 32) * 34
+    # Layers run 2x, output head runs 1x, token_embd excluded.
+    assert info["active_weight_bytes_per_token"] == out_b + (attn_b + ffn_b) * 2
+    assert pvd.estimate_kv_read_bytes_per_token(info, 8192, "f16", "f16") == 1408 * 1024 * 1024
+
+    # CUDA log parsing + --live-only must not falsely infer CPU offload when nvidia-smi reflects live server VRAM.
+    cuda_log = "\n".join([
+        "ggml_cuda_init: found 1 CUDA devices:",
+        "  Device 0: NVIDIA GeForce GTX 1070 Ti, compute capability 6.1",
+        "load_tensors: offloaded 45/45 layers to GPU",
+        "load_tensors:        CUDA0 model buffer size =  4225.56 MiB",
+        "llama_kv_cache:      CUDA0 KV buffer size =   748.00 MiB",
+        "llama_context:      CUDA0 compute buffer size =   320.00 MiB",
+    ])
+    rt = pvd.parse_llama_server_log(cuda_log)
+    assert rt["gpu_devices"] == 1
+    assert rt["gpu_device_name"] == "NVIDIA GeForce GTX 1070 Ti"
+    assert rt["gpu_model_mib"] == 4225.56
+    assert rt["gpu_kv_mib"] == 748.0
+
+    live_rf = pvd.compute_roofline(
+        info,
+        {"gpu_model_mib": 0.0, "cpu_model_mib": 0.0},
+        {"gpu_peak_bw_gbs": 256.3, "ram_peak_bw_gbs": 51.2, "nvidia_smi": {"vram_used_mib": 6625.0, "max_mem_clock_mhz": 4004.0}},
+        ctx_pos=132, ctk="f16", ctv="f16", measured_tok_s=26.0,
+        gpu_telemetry={"vram_used_mib": {"median": 6614.0}, "mem_clock_mhz": {"median": 4455.0}},
+        is_live_only=True,
+    )
+    assert live_rf["inferred_split"] is False
+    assert live_rf["cpu_read_mib_per_tok"] == 0.0
+
+    # CUDA variant matrix includes Pascal CUDA graphs, fusion check, Q5_1 KV, and DFlash2 when draft provided.
+    cuda_vars = pvd.build_variant_matrix(
+        ["-m", str(gguf_path), "-c", "8192", "-ngl", "999", "-ctk", "q8_0", "-ctv", "q8_0"],
+        info,
+        mode="standard",
+        backend="cuda",
+        draft_model="/models/Nanbeige4.3-3B-DFlash2-Q8_0.gguf",
+    )
+    by_name = {v["name"]: v for v in cuda_vars}
+    assert {"cuda_pascal_graphs", "cuda_no_fusion", "kv_f16", "kv_q5_1", "draft_dflash2"}.issubset(by_name.keys())
+    assert by_name["cuda_pascal_graphs"]["env"]["GGML_CUDA_ALLOW_PASCAL_GRAPHS"] == "1"
+    assert by_name["draft_dflash2"]["args"][by_name["draft_dflash2"]["args"].index("--spec-type") + 1] == "draft-dflash2"
+    assert "vk_no_host_vis_vidmem" not in by_name
+
+
 def test_run_decode_probe_against_mock_sse_server() -> None:
     class MockHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002

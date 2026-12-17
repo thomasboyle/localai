@@ -231,7 +231,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
     const ctxLen = num(kv[p + 'context_length']);
     const loopStart = num(kv[p + 'loop.start'] ?? kv[p + 'loop_start']);
     const loopEnd = num(kv[p + 'loop.end'] ?? kv[p + 'loop_end']);
-    const loopCount = num(kv[p + 'loop.count'] ?? kv[p + 'loop_count']);
+    const loopCount = num(kv[p + 'loop.count'] ?? kv[p + 'loop_count'] ?? kv[p + 'num_loops'] ?? kv['num_loops']);
     const isMoE = Boolean(expertCount && expertCount > 0);
 
     // Optional tensor-table scan (header only) for exact dense vs per-layer MoE expert byte accounting.
@@ -377,8 +377,13 @@ function bytesPerWeightFromName(name) {
 function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
   if (!meta || !meta.layers || !meta.embeddingLength || !meta.headCount) return null;
   let layers = meta.layers;
-  if (meta.loopCount && meta.loopCount > 1 && meta.loopStart != null && meta.loopEnd != null && meta.loopEnd > meta.loopStart) {
-    layers += (meta.loopCount - 1) * (meta.loopEnd - meta.loopStart);
+  if (meta.loopCount && meta.loopCount > 1) {
+    if (meta.loopStart != null && meta.loopEnd != null && meta.loopEnd > meta.loopStart) {
+      layers += (meta.loopCount - 1) * (meta.loopEnd - meta.loopStart);
+    } else {
+      // Whole-model looped transformer (e.g. Nanbeige4.3-3B: 22 physical layers x 2 loops = 44 KV layers).
+      layers = meta.layers * meta.loopCount;
+    }
   }
   const nHead = meta.headCount;
   const fallbackHeadDim = Math.max(1, Math.round(meta.embeddingLength / nHead));
@@ -393,6 +398,7 @@ function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
   const bytesType = (t) => {
     const s = String(t || '').toLowerCase();
     if (s.includes('q8')) return 1;
+    if (s.includes('q5')) return 0.75;
     if (s.includes('q4')) return 0.5;
     if (s.includes('f32')) return 4;
     return 2; // f16/bf16 default
@@ -534,11 +540,13 @@ function planLoopedMoePlacement(meta, opts = {}) {
 /**
  * When a dense (non-MoE) GGUF fits entirely in free VRAM, skip stock `-ngl auto -fit on`
  * and launch with `-ngl 999 -fit off` so all layers stay on GPU without fit probing.
- * Returns null when MoE, looped, VRAM unknown, or the model does not fit.
+ * Supports whole-model looped dense transformers (e.g. Nanbeige4.3-3B) using their
+ * loop-expanded KV cache estimate, and can offload untied `token_embd.weight` (1-row lookup)
+ * to CPU when doing so prevents WDDM spill on tight 8 GB cards.
+ * Returns null when MoE, VRAM unknown, or the model does not fit.
  */
 function planDenseFullGpuLaunch(meta, opts = {}) {
   if (!meta || meta.isMoE) return null;
-  if (meta.loopCount && meta.loopCount > 1) return null;
 
   const freeVramMib = Number(opts.freeVramMib);
   if (!Number.isFinite(freeVramMib) || freeVramMib <= 0) return null;
@@ -548,15 +556,20 @@ function planDenseFullGpuLaunch(meta, opts = {}) {
   const ctv = opts.ctv || 'f16';
   const ubatchSize = Number(opts.ubatchSize) || 512;
   const fitTargetMib = Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 256;
+  const draftReserveMib = Number.isFinite(Number(opts.draftReserveMib)) && Number(opts.draftReserveMib) > 0
+    ? Number(opts.draftReserveMib)
+    : 0;
   const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
   const computeAndDriverMib = Math.round(380 + (Math.min(2048, ubatchSize) / 512) * 50);
 
   const layout = meta.tensorLayout;
   let denseNonEmbMib;
   let embeddingMib;
+  let hasSeparateOutputHead = false;
   if (layout && (layout.denseNonEmbMib > 0 || layout.totalTensorMib > 0)) {
     denseNonEmbMib = layout.denseNonEmbMib || 0;
     embeddingMib = layout.embeddingMib || 0;
+    hasSeparateOutputHead = Boolean(layout.hasSeparateOutputHead);
   } else if (opts.fileSizeBytes && opts.fileSizeBytes > 0) {
     const fileMib = opts.fileSizeBytes / (1024 * 1024);
     denseNonEmbMib = fileMib * 0.88;
@@ -565,16 +578,37 @@ function planDenseFullGpuLaunch(meta, opts = {}) {
     return null;
   }
 
-  const fullGpuNeedMib = denseNonEmbMib + embeddingMib + kvMib + computeAndDriverMib + fitTargetMib;
   const safetyMib = Number.isFinite(Number(opts.safetyMib)) ? Number(opts.safetyMib) : 128;
-  if (fullGpuNeedMib + safetyMib > freeVramMib) return null;
+  const fullGpuNeedMib = denseNonEmbMib + embeddingMib + kvMib + computeAndDriverMib + fitTargetMib + draftReserveMib;
+  if (fullGpuNeedMib + safetyMib <= freeVramMib) {
+    return {
+      fullGpuNeedMib,
+      kvMib,
+      computeAndDriverMib,
+      draftReserveMib,
+      offloadEmbeddingToCpu: false,
+      overrides: [],
+      freeVramMib: Math.round(freeVramMib),
+    };
+  }
 
-  return {
-    fullGpuNeedMib,
-    kvMib,
-    computeAndDriverMib,
-    freeVramMib: Math.round(freeVramMib),
-  };
+  // Tight-VRAM rescue: untied token_embd.weight is a 1-row lookup/tok (~0.001 ms on CPU).
+  if (hasSeparateOutputHead && embeddingMib > 0) {
+    const needNoEmbMib = fullGpuNeedMib - embeddingMib;
+    if (needNoEmbMib + safetyMib <= freeVramMib) {
+      return {
+        fullGpuNeedMib: needNoEmbMib,
+        kvMib,
+        computeAndDriverMib,
+        draftReserveMib,
+        offloadEmbeddingToCpu: true,
+        overrides: ['^token_embd\\.weight$=CPU'],
+        freeVramMib: Math.round(freeVramMib),
+      };
+    }
+  }
+
+  return null;
 }
 
 /**

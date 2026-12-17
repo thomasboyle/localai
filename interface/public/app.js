@@ -2854,7 +2854,7 @@ async function selectModelAuto(modelPath, { reason } = {}) {
     const res = await fetch('/api/llama/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({ modelPath, mmprojPath: mod?.mmproj || null }),
+      body: JSON.stringify({ modelPath, mmprojPath: mod?.mmproj || null, draftModelPath: mod?.draftModel || null }),
       signal: ac.signal,
     });
     if (!res.ok) throw new Error(await res.text());

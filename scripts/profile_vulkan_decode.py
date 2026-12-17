@@ -511,7 +511,7 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
     ssm_state_size = _avg_num(get_arch("ssm.state_size"))
     loop_start = _avg_num(get_arch("loop.start", "loop_start"))
     loop_end = _avg_num(get_arch("loop.end", "loop_end"))
-    loop_count = _avg_num(get_arch("loop.count", "loop_count"))
+    loop_count = _avg_num(get_arch("loop.count", "loop_count", "num_loops"))
 
     role_bytes: dict[str, int] = {}
     quant_bytes: dict[str, int] = {}
@@ -534,7 +534,8 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
     # - Token embedding is a single-row lookup, not a full matrix scan.
     # - Output head (LM head) runs once per token (NOT loop_count times).
     # - MTP head only runs when draft-mtp is active.
-    # - Routed MoE experts read expert_used / expert_count per pass; looped core layers run loop_count times.
+    # - Routed MoE experts read expert_used / expert_count per pass; looped core layers
+    #   (or all layers when num_loops > 1 with no loop_start/loop_end, e.g. Nanbeige) run loop_count times.
     out_head_bytes = role_bytes.get("output_head", 0)
     non_emb_dense_bytes = max(0, total_tensor_bytes - emb_bytes - mtp_bytes - routed_exps_bytes)
     per_layer_dense_bytes = max(0, non_emb_dense_bytes - out_head_bytes)
@@ -545,9 +546,14 @@ def inspect_gguf_model(model_path: str | Path) -> dict[str, Any]:
         active_exps_bytes = float(routed_exps_bytes)
 
     loop_multiplier_extra = 0.0
-    if loop_count and loop_count > 1 and loop_start is not None and loop_end is not None and layers > 0:
-        looped_frac = max(0.0, min(1.0, (loop_end - loop_start) / layers))
-        loop_multiplier_extra = (loop_count - 1.0) * looped_frac
+    if loop_count and loop_count > 1 and layers > 0:
+        if loop_start is not None and loop_end is not None:
+            looped_frac = max(0.0, min(1.0, (loop_end - loop_start) / layers))
+            loop_multiplier_extra = (loop_count - 1.0) * looped_frac
+        else:
+            # Whole-model looped transformer (e.g. Nanbeige4.3-3B: all 22 layers run 2x = 44 logical layers & 44 KV layers).
+            loop_multiplier_extra = loop_count - 1.0
+            total_kv_head_layers *= loop_count
 
     active_weight_bytes_per_token = int(round(
         out_head_bytes + (per_layer_dense_bytes + active_exps_bytes) * (1.0 + loop_multiplier_extra)
@@ -978,9 +984,14 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
         if not s:
             continue
 
-        m = re.search(r"ggml_vulkan:\s+found\s+(\d+)\s+Vulkan\s+devices?", s, re.I)
+        m = re.search(r"ggml_(?:vulkan|cuda_init):\s+found\s+(\d+)\s+(?:Vulkan|CUDA)\s+devices?", s, re.I)
         if m:
             rt["gpu_devices"] = int(m.group(1))
+            continue
+
+        m = re.search(r"Device\s+0:\s+([^,]+),\s+compute\s+capability\s+[\d.]+", s, re.I)
+        if m:
+            rt["gpu_device_name"] = m.group(1).strip()
             continue
 
         m = re.search(r"ggml_vulkan:\s+\d+\s*=\s*([^|]+)\|\s*(.+)$", s, re.I)
@@ -1004,13 +1015,13 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
                 rt["matrix_cores"] = mm.group(1).strip()
             continue
 
-        m = re.search(r"using\s+device\s+Vulkan\d+\s*\(([^)]+)\).*?(\d+)\s*MiB\s+free", s, re.I)
+        m = re.search(r"using\s+device\s+(?:Vulkan|CUDA)\d+\s*\(([^)]+)\).*?(\d+)\s*MiB\s+free", s, re.I)
         if m:
             rt["gpu_device_name"] = m.group(1).strip()
             rt["vram_free_mib"] = float(m.group(2))
             continue
 
-        m = re.search(r"\bVulkan\d+\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free", s, re.I)
+        m = re.search(r"\b(?:Vulkan|CUDA)\d+\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free", s, re.I)
         if m:
             rt["vram_total_mib"] = float(m.group(1))
             rt["vram_free_mib"] = float(m.group(2))
@@ -1022,32 +1033,32 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
             rt["total_layers"] = int(m.group(2))
             continue
 
-        m = re.search(r"\bVulkan\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(?:Vulkan|CUDA)\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["gpu_model_mib"] += float(m.group(1))
             continue
 
-        m = re.search(r"\b(?:CPU(?:_Mapped)?|Vulkan_Host)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(?:CPU(?:_Mapped)?|Vulkan_Host|CUDA_Host)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["cpu_model_mib"] += float(m.group(1))
             continue
 
-        m = re.search(r"\bVulkan\d+\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(?:Vulkan|CUDA)\d+\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["gpu_kv_mib"] += float(m.group(1))
             continue
 
-        m = re.search(r"\b(?:CPU(?:_Mapped)?|Vulkan_Host)\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(?:CPU(?:_Mapped)?|Vulkan_Host|CUDA_Host)\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["cpu_kv_mib"] += float(m.group(1))
             continue
 
-        m = re.search(r"\bVulkan\d+\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(?:Vulkan|CUDA)\d+\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["gpu_compute_mib"] = max(rt["gpu_compute_mib"], float(m.group(1)))
             continue
 
-        m = re.search(r"\bVulkan\d+\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(?:Vulkan|CUDA)\d+\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["gpu_other_mib"] += float(m.group(1))
             continue
@@ -1091,6 +1102,7 @@ def compute_roofline(
     ctv: str,
     measured_tok_s: float | None = None,
     gpu_telemetry: dict[str, Any] | None = None,
+    is_live_only: bool = False,
 ) -> dict[str, Any]:
     """Compute exact all-GPU and actual-split hardware decode ceilings (tok/s)."""
     gpu_bw_gbs = hw.get("gpu_peak_bw_gbs")
@@ -1111,8 +1123,10 @@ def compute_roofline(
     total_m = gpu_m + cpu_m
 
     # Fallback when llama-server hid load_tensors lines: infer GPU/CPU weight split from nvidia-smi VRAM delta.
+    # In --live-only mode, `hw.nvidia_smi.vram_used_mib` already includes the running llama-server, so
+    # subtracting it would yield ~0 delta and falsely classify a full-GPU server as 100% CPU.
     inferred_split = False
-    if total_m <= 0 and model_info.get("tensor_bytes"):
+    if total_m <= 0 and not is_live_only and model_info.get("tensor_bytes"):
         model_total_mib = float(model_info["tensor_bytes"]) / (1024 ** 2)
         vram_used = (gpu_telemetry or {}).get("vram_used_mib", {}).get("median") if isinstance(gpu_telemetry, dict) else None
         idle_vram = (hw.get("nvidia_smi") or {}).get("vram_used_mib") or 0.0
@@ -1531,7 +1545,7 @@ def build_base_args(
     if s_copy.get("flash_attn", True):
         args.extend(["-fa", "on"])
     vk_dev = str(s_copy.get("vulkan_device") or "Vulkan0").strip()
-    if vk_dev and vk_dev.lower() != "auto":
+    if _infer_backend(s_copy.get("llama_server_path")) != "cuda" and vk_dev and vk_dev.lower() != "auto":
         args.extend(["--device", vk_dev])
     if s_copy.get("parallel_slots"):
         args.extend(["-np", str(s_copy["parallel_slots"])])
@@ -1557,6 +1571,13 @@ def build_base_args(
     return args
 
 
+def _infer_backend(server_path: str | None) -> str:
+    p = str(server_path or "").lower().replace("\\", "/")
+    if "cuda" in p or "cublas" in p:
+        return "cuda"
+    return "vulkan"
+
+
 def build_variant_matrix(
     base_args: list[str],
     model_info: dict[str, Any],
@@ -1564,6 +1585,8 @@ def build_variant_matrix(
     mode: str = "standard",
     only_names: list[str] | None = None,
     q8_base_args: list[str] | None = None,
+    backend: str = "vulkan",
+    draft_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Construct controlled A/B variants that isolate each decode lever cleanly."""
     variants: list[dict[str, Any]] = []
@@ -1626,13 +1649,13 @@ def build_variant_matrix(
         ctv="q8_0",
     )
 
-    # 4. FlashAttention OFF (checks if Vulkan FA shader is slower than standard attn on this GPU/driver)
+    # 4. FlashAttention OFF (checks if FA shader/kernel is slower than standard attn on this GPU/driver)
     a_nofa = _set_or_replace_flag(list(base_args), ("-fa", "--flash-attn"), "off")
     a_nofa = _set_or_replace_flag(a_nofa, ("-ctk", "--cache-type-k"), "f16")
     a_nofa = _set_or_replace_flag(a_nofa, ("-ctv", "--cache-type-v"), "f16")
     add(
         "fa_off",
-        "Current defaults with -fa off + f16 KV (checks Vulkan FlashAttention decode overhead)",
+        f"Current defaults with -fa off + f16 KV (checks {backend.upper()} FlashAttention decode overhead)",
         a_nofa,
         ctk="f16",
         ctv="f16",
@@ -1647,6 +1670,60 @@ def build_variant_matrix(
         ctk=cur_ctk,
         ctv=cur_ctv,
     )
+
+    if backend == "cuda":
+        # CUDA GP104-specific levers: Pascal CUDA graphs + WDDM spin-poll, fusion guard, and F16/Q5_1 KV A/B.
+        add(
+            "cuda_pascal_graphs",
+            "GGML_CUDA_ALLOW_PASCAL_GRAPHS=1 + GGML_CUDA_WDDM_SPIN_US=2000 (eliminates WDDM kernel launch overhead on sm_61)",
+            list(base_args),
+            env={"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1", "GGML_CUDA_WDDM_SPIN_US": "2000"},
+            ctk=cur_ctk,
+            ctv=cur_ctv,
+        )
+        add(
+            "cuda_no_fusion",
+            "GGML_CUDA_DISABLE_FUSION=1 (checks sm_61 mmvq fusion regression ggml-org/llama.cpp#32229)",
+            list(base_args),
+            env={"GGML_CUDA_DISABLE_FUSION": "1"},
+            ctk=cur_ctk,
+            ctv=cur_ctv,
+        )
+        if cur_ctk != "f16" or cur_ctv != "f16":
+            a_f16 = _set_or_replace_flag(list(base_args), ("-ctk", "--cache-type-k"), "f16")
+            a_f16 = _set_or_replace_flag(a_f16, ("-ctv", "--cache-type-v"), "f16")
+            add(
+                "kv_f16",
+                "-ctk f16 -ctv f16 (avoids sm_61 quantized-KV FP16 dequant stall in FA)",
+                a_f16,
+                ctk="f16",
+                ctv="f16",
+            )
+        a_q51 = _set_or_replace_flag(list(base_args), ("-ctk", "--cache-type-k"), "q5_1")
+        a_q51 = _set_or_replace_flag(a_q51, ("-ctv", "--cache-type-v"), "q5_1")
+        add(
+            "kv_q5_1",
+            "-ctk q5_1 -ctv q5_1 (Nanbeige QAD/RL-QAT native KV quant)",
+            a_q51,
+            ctk="q5_1",
+            ctv="q5_1",
+        )
+
+    if draft_model:
+        dn = Path(draft_model).name.lower()
+        spec_type = "draft-dflash2" if "dflash2" in dn else ("draft-dflash" if "dflash" in dn else "draft")
+        a_df = _set_or_replace_flag(list(base_args), ("-md", "--model-draft"), draft_model)
+        a_df = _set_or_replace_flag(a_df, ("--spec-type",), spec_type)
+        a_df = _set_or_replace_flag(a_df, ("-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft"), "99")
+        a_df = _set_or_replace_flag(a_df, ("--spec-draft-n-max", "--draft-max"), "7")
+        add(
+            "draft_dflash2",
+            f"Speculative decoding with {Path(draft_model).name} (--spec-type {spec_type} n_max=7)",
+            a_df,
+            env={"GGML_CUDA_ALLOW_PASCAL_GRAPHS": "1", "GGML_CUDA_WDDM_SPIN_US": "2000"} if backend == "cuda" else {},
+            ctk=cur_ctk,
+            ctv=cur_ctv,
+        )
 
     if mode != "quick":
         # 6. --poll 100
@@ -1679,15 +1756,16 @@ def build_variant_matrix(
             ctv=cur_ctv,
         )
 
-        # 9. Windows ReBAR guard: GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
-        add(
-            "vk_no_host_vis_vidmem",
-            "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 (prevents WDDM ReBAR system-RAM spill)",
-            list(base_args),
-            env={"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM": "1"},
-            ctk=cur_ctk,
-            ctv=cur_ctv,
-        )
+        if backend != "cuda":
+            # 9. Windows ReBAR guard: GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
+            add(
+                "vk_no_host_vis_vidmem",
+                "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 (prevents WDDM ReBAR system-RAM spill)",
+                list(base_args),
+                env={"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM": "1"},
+                ctk=cur_ctk,
+                ctv=cur_ctv,
+            )
 
     if mode == "full":
         # 10. Small-draft ngram-mod (8..16 tokens)
@@ -1741,10 +1819,16 @@ def _build_child_env(server_path: str, extra_env: dict[str, str] | None = None) 
     sep = ";" if os.name == "nt" else ":"
     path_key = "Path" if (os.name == "nt" and "Path" in env) else "PATH"
     prepend = [bin_dir]
-    if os.name == "nt" and env.get("VULKAN_SDK"):
-        vk_bin = str(Path(env["VULKAN_SDK"]) / "Bin")
-        if Path(vk_bin).is_dir():
-            prepend.append(vk_bin)
+    backend = _infer_backend(server_path)
+    if os.name == "nt":
+        if backend == "cuda" and env.get("CUDA_PATH"):
+            cuda_bin = str(Path(env["CUDA_PATH"]) / "bin")
+            if Path(cuda_bin).is_dir():
+                prepend.append(cuda_bin)
+        elif env.get("VULKAN_SDK"):
+            vk_bin = str(Path(env["VULKAN_SDK"]) / "Bin")
+            if Path(vk_bin).is_dir():
+                prepend.append(vk_bin)
     existing = env.get(path_key, "")
     env[path_key] = sep.join(prepend + ([existing] if existing else []))
     if extra_env:
@@ -2059,6 +2143,11 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
     if base_cmp and prose_tps(base_cmp):
         bt = prose_tps(base_cmp) or 1.0
         for label, var in [
+            ("CUDA Pascal Graphs + WDDM spin", by_name.get("cuda_pascal_graphs")),
+            ("CUDA disable fusion", by_name.get("cuda_no_fusion")),
+            ("DFlash2 speculative draft", by_name.get("draft_dflash2")),
+            ("F16 KV cache", by_name.get("kv_f16")),
+            ("Q5_1 KV cache", by_name.get("kv_q5_1")),
             ("Q8_0 KV cache", q8),
             ("-fa off", fa_off),
             ("-t 6", t6),
@@ -2238,9 +2327,10 @@ def _resolve_model_path(args_model: str | None, settings: dict[str, Any]) -> str
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="LocalAI Vulkan Decode Roofline & A/B Profiler")
-    ap.add_argument("--server", help="Path to Vulkan llama-server binary (defaults to settings.json)")
+    ap.add_argument("--server", help="Path to llama-server binary (Vulkan or CUDA; defaults to settings.json)")
     ap.add_argument("--model", help="Path to GGUF model (defaults to selected_model in settings.json)")
     ap.add_argument("--mmproj", help="Optional multimodal projector GGUF")
+    ap.add_argument("--draft-model", help="Optional speculative draft GGUF (e.g. Nanbeige4.3-3B-DFlash2-Q8_0.gguf)")
     ap.add_argument("--ctx", type=int, help="Override context size (-c)")
     ap.add_argument("--tokens", type=int, default=128, help="Decode tokens per probe (default: 128)")
     ap.add_argument("--bench-port", type=int, default=DEFAULT_BENCH_PORT, help=f"Isolated port for A/B runs (default: {DEFAULT_BENCH_PORT})")
@@ -2294,6 +2384,7 @@ def main(argv: list[str] | None = None) -> int:
             ctx_pos=int(prose.get("prompt_n") or 128) + int(prose.get("predicted_n") or 0),
             ctk=ctk, ctv=ctk, measured_tok_s=prose.get("decode_tok_s"),
             gpu_telemetry=prose.get("gpu_telemetry"),
+            is_live_only=True,
         ) if model_info else {}
         report: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2338,7 +2429,16 @@ def main(argv: list[str] | None = None) -> int:
         q8_settings = {**settings, "kv_cache_type": "q8_0"}
         q8_base_args = build_base_args(q8_settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
         only = args.variants.split(",") if args.variants else None
-        variants = build_variant_matrix(base_args, model_info, mode=mode, only_names=only, q8_base_args=q8_base_args)
+        backend = _infer_backend(server_path)
+        variants = build_variant_matrix(
+            base_args,
+            model_info,
+            mode=mode,
+            only_names=only,
+            q8_base_args=q8_base_args,
+            backend=backend,
+            draft_model=args.draft_model or settings.get("draft_model"),
+        )
 
         results: list[dict[str, Any]] = []
         for idx, var in enumerate(variants, 1):

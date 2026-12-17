@@ -434,14 +434,48 @@ function discoverVulkanBinDirs(baseEnv = process.env, platform = process.platfor
   return dirs;
 }
 
+function discoverCudaBinDirs(baseEnv = process.env, platform = process.platform) {
+  const dirs = [];
+  const seen = new Set();
+  const pushIfDir = (p) => {
+    if (!p) return;
+    const norm = platform === 'win32' ? p.toLowerCase() : p;
+    if (seen.has(norm)) return;
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+        seen.add(norm);
+        dirs.push(p);
+      }
+    } catch { /* ignore */ }
+  };
+
+  if (platform !== 'win32') return dirs;
+
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (v && /^CUDA_PATH(?:_V\d+_\d+)?$/i.test(k)) {
+      pushIfDir(path.win32.join(String(v), 'bin'));
+    }
+  }
+  return dirs;
+}
+
+function hasEnvKey(env, name) {
+  const low = name.toLowerCase();
+  return Object.keys(env).some((k) => k.toLowerCase() === low && env[k] != null && String(env[k]).trim() !== '');
+}
+
 /**
- * Build the child process environment for the Vulkan llama-server.
+ * Build the child process environment for the llama-server (Vulkan or CUDA).
  * - Preserves existing Windows `Path` case-insensitively without creating duplicate `PATH` keys
- *   that shadow system directories or Vulkan runtime DLLs.
+ *   that shadow system directories or GPU runtime DLLs.
+ * - On CUDA builds, opts into Pascal CUDA graphs (`GGML_CUDA_ALLOW_PASCAL_GRAPHS=1`) and
+ *   bounded Windows WDDM spin-poll (`GGML_CUDA_WDDM_SPIN_US=2000`) when not already overridden.
  */
 function buildChildEnv(baseEnv, binDir, {
   platform = process.platform,
   vulkanDirs = null,
+  cudaDirs = null,
+  backend = null,
 } = {}) {
   const childEnv = { ...(baseEnv || {}) };
   const sep = platform === 'win32' ? ';' : ':';
@@ -456,10 +490,13 @@ function buildChildEnv(baseEnv, binDir, {
     }
   }
 
-  const extraVulkan = Array.isArray(vulkanDirs) ? vulkanDirs : discoverVulkanBinDirs(baseEnv, platform);
+  const isCuda = backend === 'cuda';
+  const extraBackendDirs = isCuda
+    ? (Array.isArray(cudaDirs) ? cudaDirs : discoverCudaBinDirs(baseEnv, platform))
+    : (Array.isArray(vulkanDirs) ? vulkanDirs : discoverVulkanBinDirs(baseEnv, platform));
   const prepend = [];
   if (binDir) prepend.push(binDir);
-  for (const d of extraVulkan) {
+  for (const d of extraBackendDirs) {
     if (d) prepend.push(d);
   }
   const merged = [];
@@ -475,6 +512,15 @@ function buildChildEnv(baseEnv, binDir, {
     }
   }
   childEnv[pathKey] = merged.join(sep);
+
+  if (isCuda) {
+    if (!hasEnvKey(childEnv, 'GGML_CUDA_ALLOW_PASCAL_GRAPHS')) {
+      childEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS = '1';
+    }
+    if (platform === 'win32' && !hasEnvKey(childEnv, 'GGML_CUDA_WDDM_SPIN_US')) {
+      childEnv.GGML_CUDA_WDDM_SPIN_US = '2000';
+    }
+  }
   return childEnv;
 }
 
@@ -504,9 +550,9 @@ function queryGpuFreeVramMib() {
   });
 }
 
-function createRuntimeState(preLaunchVram = null) {
+function createRuntimeState(preLaunchVram = null, backend = 'vulkan') {
   return {
-    backend: 'vulkan',
+    backend: backend || 'vulkan',
     gpuDevices: null,
     gpuDeviceName: preLaunchVram?.name || null,
     vramTotalMib: preLaunchVram?.totalMib || null,
@@ -530,30 +576,41 @@ function updateRuntimeFromLogLine(runtime, line) {
   const s = String(line).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
   if (!s) return;
 
-  let m = s.match(/ggml_vulkan:\s+found\s+(\d+)\s+Vulkan\s+devices?/i);
+  let m = s.match(/ggml_(?:vulkan|cuda_init):\s+found\s+(\d+)\s+(Vulkan|CUDA)\s+devices?/i);
   if (m) {
     runtime.gpuDevices = Number(m[1]);
+    runtime.backend = m[2].toLowerCase();
     return;
   }
 
   m = s.match(/ggml_vulkan:\s+0\s*=\s*([^|]+?)(?:\s*\||$)/i);
   if (m) {
+    runtime.backend = 'vulkan';
     runtime.gpuDeviceName = m[1].trim();
     return;
   }
 
-  m = s.match(/using\s+device\s+Vulkan\d+\s*\(([^)]+)\).*?(\d+)\s*MiB\s+free/i);
+  m = s.match(/Device\s+0:\s+([^,]+),\s+compute\s+capability\s+[\d.]+/i);
   if (m) {
+    runtime.backend = 'cuda';
     runtime.gpuDeviceName = m[1].trim();
-    runtime.vramFreeMib = Number(m[2]);
+    return;
+  }
+
+  m = s.match(/using\s+device\s+(Vulkan|CUDA)\d+\s*\(([^)]+)\).*?(\d+)\s*MiB\s+free/i);
+  if (m) {
+    runtime.backend = m[1].toLowerCase();
+    runtime.gpuDeviceName = m[2].trim();
+    runtime.vramFreeMib = Number(m[3]);
     runtime.freeVramMib = runtime.vramFreeMib;
     return;
   }
 
-  m = s.match(/\bVulkan\d+\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free/i);
+  m = s.match(/\b(Vulkan|CUDA)\d+\b.*?(\d+)\s*MiB\s+total.*?(\d+)\s*MiB\s+free/i);
   if (m) {
-    runtime.vramTotalMib = Number(m[1]);
-    runtime.vramFreeMib = Number(m[2]);
+    runtime.backend = m[1].toLowerCase();
+    runtime.vramTotalMib = Number(m[2]);
+    runtime.vramFreeMib = Number(m[3]);
     runtime.freeVramMib = runtime.vramFreeMib;
     return;
   }
@@ -565,36 +622,40 @@ function updateRuntimeFromLogLine(runtime, line) {
     return;
   }
 
-  m = s.match(/\bVulkan\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(Vulkan|CUDA)\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.gpuModelMib += Number(m[1]);
+    runtime.backend = m[1].toLowerCase();
+    runtime.gpuModelMib += Number(m[2]);
     runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
     return;
   }
 
-  m = s.match(/\b(?:CPU(?:_Mapped)?|Vulkan_Host)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(?:CPU(?:_Mapped)?|Vulkan_Host|CUDA_Host)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.cpuModelMib += Number(m[1]);
     return;
   }
 
-  m = s.match(/\bVulkan\d+\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(Vulkan|CUDA)\d+\s+(?:KV|RS|SWA|recurrent|memory)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.gpuKvMib += Number(m[1]);
+    runtime.backend = m[1].toLowerCase();
+    runtime.gpuKvMib += Number(m[2]);
     runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
     return;
   }
 
-  m = s.match(/\bVulkan\d+\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(Vulkan|CUDA)\d+\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.gpuComputeMib = Math.max(runtime.gpuComputeMib, Number(m[1]));
+    runtime.backend = m[1].toLowerCase();
+    runtime.gpuComputeMib = Math.max(runtime.gpuComputeMib, Number(m[2]));
     runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
     return;
   }
 
-  m = s.match(/\bVulkan\d+\s+(?:output|layer input)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(Vulkan|CUDA)\d+\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
-    runtime.gpuOtherMib += Number(m[1]);
+    runtime.backend = m[1].toLowerCase();
+    runtime.gpuOtherMib += Number(m[2]);
     runtime.totalGpuMib = runtime.gpuModelMib + runtime.gpuKvMib + runtime.gpuComputeMib + runtime.gpuOtherMib;
   }
 }
@@ -622,11 +683,16 @@ function evaluateRuntimeHealth(runtime) {
     vramOverflowMib = Math.round(totalGpuMib - (freeMib - 256));
   }
 
+  const isCuda = runtime && runtime.backend === 'cuda';
+  const backendLabel = isCuda ? 'CUDA' : 'Vulkan';
+  const devLabel = isCuda ? 'CUDA0' : 'Vulkan0';
+  const dllHint = isCuda ? 'ggml-cuda.dll and CUDA drivers' : 'ggml-vulkan.dll and Vulkan drivers';
+
   let warning = null;
   if (cpuFallback) {
-    warning = 'GPU offload failed (0 layers on Vulkan — running on CPU). Verify ggml-vulkan.dll and Vulkan drivers in data/server.log.';
+    warning = `GPU offload failed (0 layers on ${backendLabel} — running on CPU). Verify ${dllHint} in data/server.log.`;
   } else if (vramOverflowMib > 0) {
-    warning = `VRAM overflow: Vulkan0 allocated ${Math.round(totalGpuMib)} MiB vs ${Math.round(freeMib)} MiB free VRAM (Windows WDDM spills over PCIe, collapsing prefill/decode). Reduce context_size or GPU layers.`;
+    warning = `VRAM overflow: ${devLabel} allocated ${Math.round(totalGpuMib)} MiB vs ${Math.round(freeMib)} MiB free VRAM (Windows WDDM spills over PCIe, collapsing prefill/decode). Reduce context_size or GPU layers.`;
   }
 
   return {
@@ -716,15 +782,36 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('--cache-reuse', '256');
   }
 
-  // Opt-in zero-VRAM lossless n-gram speculative decoding (skip if disabled or overridden in extra_args).
+  // Opt-in lossless speculative decoding (n-gram or draft / DFlash2 sidecar model).
+  const rawSpecSetting = settings.spec_decode == null ? 'none' : String(settings.spec_decode).trim().toLowerCase();
+  const specExplicitlyDisabled = rawSpecSetting === 'off' || rawSpecSetting === 'false';
+  const draftModelPath = specExplicitlyDisabled
+    ? null
+    : ((opts && opts.draftModelPath) || settings.draft_model || null);
+  const hasExplicitDraftFlag = extrasHasFlag(extras, ['-md', '--model-draft']);
   if (!extrasHasFlag(extras, ['--spec-type', '--spec-default'])) {
-    const specDecode = settings.spec_decode == null ? 'none' : String(settings.spec_decode).trim().toLowerCase();
-    if (specDecode && specDecode !== 'none' && specDecode !== 'off' && specDecode !== 'false') {
-      extras.push('--spec-type', specDecode);
+    if (rawSpecSetting && rawSpecSetting !== 'none' && !specExplicitlyDisabled) {
+      extras.push('--spec-type', rawSpecSetting);
+    } else if (draftModelPath && !hasExplicitDraftFlag) {
+      const dn = path.basename(String(draftModelPath)).toLowerCase();
+      const inferredSpec = dn.includes('dflash2') ? 'draft-dflash2' : (dn.includes('dflash') ? 'draft-dflash' : 'draft');
+      extras.push('--spec-type', inferredSpec);
     }
   }
-  if (effectiveSpecType(extras, settings) === 'ngram-mod') {
+  const activeSpecType = effectiveSpecType(extras, settings);
+  if (activeSpecType === 'ngram-mod') {
     appendNgramModDefaults(extras);
+  }
+  const isDraftSpec = activeSpecType.startsWith('draft') || activeSpecType.startsWith('eagle');
+  if (draftModelPath && !hasExplicitDraftFlag && isDraftSpec) {
+    extras.push('-md', String(draftModelPath));
+    if (!extrasHasFlag(extras, ['-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft'])) {
+      extras.push('-ngld', '99');
+    }
+    if ((activeSpecType === 'draft-dflash2' || activeSpecType === 'draft-dflash')
+      && !extrasHasFlag(extras, ['--spec-draft-n-max', '--draft-max'])) {
+      extras.push('--spec-draft-n-max', '7');
+    }
   }
 
   // Micro-batch size (default 512 avoids splitting prompts across CPU-offloaded MoE layers).
@@ -756,6 +843,17 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   const freeVramMib = opts && opts.freeVramMib != null ? Number(opts.freeVramMib) : null;
   const fittOverride = Number(extrasGetFlagValue(extras, ['-fitt', '--fit-target']));
   const fitTargetMib = Number.isFinite(fittOverride) && fittOverride > 0 ? fittOverride : 256;
+  let draftReserveMib = 0;
+  const effectiveDraftPath = draftModelPath || extrasGetFlagValue(extras, ['-md', '--model-draft']);
+  if (effectiveDraftPath) {
+    let draftBytes = opts && opts.draftFileSizeBytes != null ? Number(opts.draftFileSizeBytes) : null;
+    if (draftBytes == null) {
+      try { draftBytes = fs.statSync(effectiveDraftPath).size; } catch { /* ignore */ }
+    }
+    if (Number.isFinite(draftBytes) && draftBytes > 0) {
+      draftReserveMib = Math.round(draftBytes / (1024 * 1024)) + 180;
+    }
+  }
   let loopPlan = null;
   let denseFullGpu = null;
   if (autoNgl && !userHasOt && ggufInfo && freeVramMib != null && freeVramMib > 0) {
@@ -780,6 +878,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         ctv,
         ubatchSize: effectiveUb,
         fitTargetMib,
+        draftReserveMib,
         fileSizeBytes,
       });
     }
@@ -804,6 +903,9 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   } else if (denseFullGpu) {
     const nglIdx = args.indexOf('-ngl');
     if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
+    for (const ov of denseFullGpu.overrides || []) {
+      extras.push('-ot', ov);
+    }
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'off');
     } else {
@@ -964,7 +1066,7 @@ async function stopServerOnPort(port, gen) {
  * Begin a model select/load. Returns loadGen immediately semantics via emit.
  * Stale gens are ignored.
  */
-async function selectModel(settings, modelPath, mmprojPath) {
+async function selectModel(settings, modelPath, mmprojPath, opts = null) {
   const gen = ++state.loadGen;
   state.starting = true;
   state.lastError = null;
@@ -1060,17 +1162,19 @@ async function selectModel(settings, modelPath, mmprojPath) {
     const preLaunchVram = await queryGpuFreeVramMib();
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    const childEnv = buildChildEnv(process.env, binDir);
+    const backend = inferLlamaBackend(serverPath);
+    const childEnv = buildChildEnv(process.env, binDir, { backend });
     const args = buildArgs(settings, modelPath, mmprojPath, {
       freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
+      draftModelPath: (opts && opts.draftModelPath) || settings.draft_model || null,
     });
-    const runtime = createRuntimeState(preLaunchVram);
+    const runtime = createRuntimeState(preLaunchVram, backend || 'vulkan');
     state.runtime = runtime;
 
     const vramNote = preLaunchVram
       ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB]`
       : '';
-    const backendTag = inferLlamaBackend(serverPath) || 'gpu';
+    const backendTag = backend || 'gpu';
     fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()} [${backendTag}]${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };

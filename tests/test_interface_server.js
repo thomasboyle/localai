@@ -10,6 +10,7 @@ const reasoning = require('../interface/server/reasoning');
 const datetime = require('../interface/server/datetime');
 const llama = require('../interface/server/llama');
 const ggufMeta = require('../interface/server/ggufMeta');
+const models = require('../interface/server/models');
 const { DEFAULTS } = require('../interface/server/settings');
 const { AgentBridge } = require('../interface/server/agentBridge');
 const presence = require('../interface/server/presence');
@@ -565,6 +566,114 @@ describe('llama Vulkan launch environment & args', () => {
     const cpuHealth = llama.evaluateRuntimeHealth(cpuRt);
     assert.equal(cpuHealth.cpuFallback, true);
     assert.match(cpuHealth.warning, /0 layers on Vulkan/i);
+  });
+
+  it('parses CUDA backend logs cleanly, injects Pascal CUDA env defaults, and supports Nanbeige 2x loop + DFlash2 draft', () => {
+    const cudaEnv = llama.buildChildEnv(
+      { Path: 'C:\\Windows\\System32' },
+      'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin',
+      { platform: 'win32', backend: 'cuda', cudaDirs: ['C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8\\bin'] }
+    );
+    assert.equal(cudaEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
+    assert.equal(cudaEnv.GGML_CUDA_WDDM_SPIN_US, '2000');
+    assert.match(cudaEnv.Path, /^D:\\LocalAI\\llama\.cpp\\build-cuda-inkling2\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12\.8\\bin;/);
+
+    const cudaRt = llama.createRuntimeState({ freeMib: 6219, totalMib: 8192, name: 'GTX 1070 Ti' }, 'cuda');
+    for (const line of [
+      'ggml_cuda_init: found 1 CUDA devices:',
+      '  Device 0: NVIDIA GeForce GTX 1070 Ti, compute capability 6.1, VMM: yes',
+      'load_tensors: offloaded 45/45 layers to GPU',
+      'load_tensors:        CUDA0 model buffer size =  4225.56 MiB',
+      'llama_kv_cache:      CUDA0 KV buffer size =   748.00 MiB',
+      'llama_context:      CUDA0 compute buffer size =   320.00 MiB',
+    ]) {
+      llama.updateRuntimeFromLogLine(cudaRt, line);
+    }
+    assert.equal(cudaRt.backend, 'cuda');
+    assert.equal(cudaRt.gpuDevices, 1);
+    assert.equal(cudaRt.gpuDeviceName, 'NVIDIA GeForce GTX 1070 Ti');
+    assert.equal(cudaRt.gpuModelMib, 4225.56);
+    const cudaHealth = llama.evaluateRuntimeHealth(cudaRt);
+    assert.equal(cudaHealth.cpuFallback, false);
+    assert.equal(cudaHealth.warning, null);
+
+    // Whole-model looped dense transformer (Nanbeige4.3-3B: 22 physical layers x num_loops=2 = 44 KV layers).
+    const nanbeigeLooped = {
+      architecture: 'nanbeige',
+      layers: 22,
+      loopCount: 2,
+      loopStart: null,
+      loopEnd: null,
+      embeddingLength: 3072,
+      headCount: 48,
+      headCountKv: 8,
+      keyLength: 128,
+      valueLength: 128,
+      isMoE: false,
+      tensorLayout: {
+        totalTensorMib: 4225.56,
+        embeddingMib: 517.17,
+        outputHeadMib: 517.17,
+        hasSeparateOutputHead: true,
+        denseNonEmbMib: 3708.39,
+        routedExpertsMib: 0,
+      },
+    };
+    const kvF16 = ggufMeta.estimateKvMib(nanbeigeLooped, 8192, 'f16', 'f16');
+    const kvQ8 = ggufMeta.estimateKvMib(nanbeigeLooped, 8192, 'q8_0', 'q8_0');
+    const kvQ51 = ggufMeta.estimateKvMib(nanbeigeLooped, 8192, 'q5_1', 'q5_1');
+    assert.equal(kvF16, 1408);
+    assert.equal(kvQ8, 704);
+    assert.equal(kvQ51, 528);
+
+    // Tight VRAM rescue: 5500 MiB free fits 3708 + 704 + 430 + 256 + 128 = 5226 MiB only by offloading untied token_embd.
+    const tightPlan = ggufMeta.planDenseFullGpuLaunch(nanbeigeLooped, {
+      freeVramMib: 5500,
+      ctx: 8192,
+      ctk: 'q8_0',
+      ctv: 'q8_0',
+      ubatchSize: 512,
+    });
+    assert.ok(tightPlan);
+    assert.equal(tightPlan.offloadEmbeddingToCpu, true);
+    assert.deepEqual(tightPlan.overrides, ['^token_embd\\.weight$=CPU']);
+
+    // DFlash2 draft model pairing in models.scan + launch flags in llama.buildArgs.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-dflash2-'));
+    try {
+      const targetPath = path.join(tmpDir, 'Nanbeige4.3-3B-Q4_K_M.gguf');
+      const draftPath = path.join(tmpDir, 'Nanbeige4.3-3B-DFlash2-Q8_0.gguf');
+      const stub = Buffer.alloc(3 * 1024 * 1024);
+      fs.writeFileSync(targetPath, stub);
+      fs.writeFileSync(draftPath, stub);
+      const scanned = models.scan(tmpDir);
+      assert.equal(scanned.length, 1);
+      assert.equal(scanned[0].name, 'Nanbeige4.3-3B-Q4_K_M.gguf');
+      assert.equal(scanned[0].draftModel, draftPath);
+      assert.equal(scanned[0].draftSpecType, 'draft-dflash2');
+
+      const dfArgs = llama.buildArgs(
+        {
+          ...DEFAULTS,
+          llama_server_path: 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe',
+          gpu_layers: 'auto',
+          context_size: 8192,
+          kv_cache_type: 'q5_1',
+          spec_decode: 'none',
+        },
+        targetPath,
+        null,
+        { meta: nanbeigeLooped, freeVramMib: 6800, draftModelPath: draftPath, draftFileSizeBytes: 500 * 1024 * 1024 }
+      );
+      assert.equal(dfArgs.includes('--device'), false);
+      assert.equal(dfArgs[dfArgs.indexOf('-md') + 1], draftPath);
+      assert.equal(dfArgs[dfArgs.indexOf('--spec-type') + 1], 'draft-dflash2');
+      assert.equal(dfArgs[dfArgs.indexOf('-ngld') + 1], '99');
+      assert.equal(dfArgs[dfArgs.indexOf('--spec-draft-n-max') + 1], '7');
+      assert.equal(dfArgs[dfArgs.indexOf('-ngl') + 1], '999');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('parses llama-server port flags without false-matching -np and parses POSIX ps output', () => {
