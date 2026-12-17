@@ -1253,7 +1253,8 @@ def test_fair_budget_list_dir_tree_and_turn1_auto_listing(ws_env, tmp_path_facto
         assert "Reacher.S02/" in seen_user_msgs[0]
         assert "Star Trek/Voyager/" in seen_user_msgs[0] and "Season 7/" in seen_user_msgs[0]
         assert "The Grand Tour S07E01/" in seen_user_msgs[0]
-        assert "complete folder structure above" in seen_user_msgs[0]
+        assert "complete exact folder inventory above" in seen_user_msgs[0]
+        assert "…" not in seen_user_msgs[0]
         # _last_user_text strips [auto-listing ...] cleanly
         assert "[auto-listing" not in clean_req and str(movies) in clean_req
     finally:
@@ -1479,12 +1480,15 @@ def test_end_to_end_media_organisation_simulation_all_paths(ws_env, tmp_path_fac
         evs_a = asyncio.run(_run_a())
         assert len(reqs_a) == 2
         assert "[auto-listing " in reqs_a[0]["messages"][-1]["content"]
-        assert "complete folder structure above" in reqs_a[0]["messages"][-1]["content"]
+        assert "complete exact folder inventory above" in reqs_a[0]["messages"][-1]["content"]
+        assert "…" not in reqs_a[0]["messages"][-1]["content"]
         # Tool result includes verified post-op Result layout!
         tr_a = [e for e in evs_a if e.get("type") == "tool_result"]
         assert len(tr_a) == 1 and tr_a[0]["status"] == "ok" and "Result layout" in tr_a[0]["content"]
-        # Turn 2 dropped directly to Tier-0 summary (enable_thinking=False)
-        assert reqs_a[1].get("chat_template_kwargs") == {"enable_thinking": False}
+        # Turn 2 gets Verification Thinking (384-token budget + [verify] cue) so model verifies Result layout accurately
+        assert reqs_a[1].get("chat_template_kwargs") == {"enable_thinking": True}
+        assert reqs_a[1].get("reasoning_budget_tokens") == 384
+        assert "[verify]" in reqs_a[1]["messages"][-1]["content"]
         # Disk state is 100% organised
         assert (movies_a / "Movies" / "Iron Man 3 (2013)" / "Iron.Man.3.mp4").is_file()
         assert (movies_a / "TV Shows" / "Reacher" / "Season 02" / "Reacher.2x01.mkv").is_file()
@@ -1552,11 +1556,14 @@ def test_end_to_end_media_organisation_simulation_all_paths(ws_env, tmp_path_fac
             return evs
 
         evs_b = asyncio.run(_run_b())
-        assert len(reqs_b) == 3
-        # Step 2 (after mkdir-only step 1) MUST keep thinking enabled (NOT premature Tier 0!)
+        # Scenario B intentionally left 12 items unmoved at root -> _audit_file_ops_layout + _completion_gaps()
+        # catches the leftovers and triggers 1 automatic self-correction turn (4 total requests).
+        assert len(reqs_b) == 4
+        # Step 2 (after mkdir-only step 1) MUST keep thinking enabled
         assert reqs_b[1].get("chat_template_kwargs") == {"enable_thinking": True}
-        # Step 3 (after move step 2) drops cleanly to Tier 0 summary
-        assert reqs_b[2].get("chat_template_kwargs") == {"enable_thinking": False}
+        # Step 3 (after move step 2 with [check] unmoved warnings) keeps full Tier-2 think budget to fix them!
+        assert reqs_b[2].get("chat_template_kwargs") == {"enable_thinking": True}
+        assert reqs_b[2].get("reasoning_budget_tokens") == 1024
         # Both 2013 movies landed in their own subfolders inside Movies/2013 without mixing files!
         assert (movies_b / "Movies" / "2013" / "Iron Man 3 (2013) [1080p]" / "Iron.Man.3.mp4").is_file()
         assert (movies_b / "Movies" / "2013" / "Pacific Rim" / "Pacific Rim (2013).mp4").is_file()
@@ -1690,6 +1697,405 @@ def test_sampling_forwarding_pattern_glob_tree_heredoc_and_bounded_30turn_compac
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_file_ops_multi_dst_container_and_exact_unclipped_preview(ws_env, tmp_path_factory):
+    """Prevents two subtle bugs from the first successful Nanbeige 4.3 3B run:
+    1. Moving multiple folders to a non-existent dst='Movies' must create Movies/ as a container
+       (never rename the first folder Iron Man 3 into Movies!).
+    2. _preview_dir_tree must never clip filenames with '…' (which broke file_ops on Avatar 4K.mkv)."""
+    m = _load_mod("test_mcp_cont", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    root = tmp_path_factory.mktemp("cont_test")
+    (root / "Iron Man 3 (2013) [1080p]").mkdir()
+    (root / "Iron Man 3 (2013) [1080p]" / "Iron.Man.3.mp4").write_bytes(b"im3")
+    (root / "Pulse (2001) [1080p]").mkdir()
+    (root / "Pulse (2001) [1080p]" / "Pulse.2001.mp4").write_bytes(b"pu")
+    (root / "Single Movies").mkdir()
+    long_fn = "Avatar The Way Of Water (2022) (4K).mkv"
+    (root / "Single Movies" / long_fn).write_bytes(b"av")
+    (root / "Single Movies" / "Baby Driver (2017) (1080p).mkv").write_bytes(b"bd")
+    (root / "Spider-Man.Brand.New.Day.2026.mkv").write_bytes(b"sp")
+
+    # 1) _preview_dir_tree never emits '…' in filenames
+    preview = live._preview_dir_tree(root, max_depth=3, max_chars=2800)
+    assert long_fn in preview and "…" not in preview
+
+    # 2) Moving 2 folders + 1 .mkv file to non-existent container dst="Movies" / "LooseMovies/" keeps every folder intact
+    res = m.file_ops([
+        {"op": "move", "src": "Iron Man 3 (2013) [1080p]", "dst": "Movies"},
+        {"op": "move", "src": "Pulse (2001) [1080p]", "dst": "Movies"},
+        {"op": "move", "src": "Spider-Man.Brand.New.Day.2026.mkv", "dst": "LooseMovies/"},
+    ], base_dir=str(root))
+    assert "3 succeeded (3 changed), 0 failed" in res
+    assert (root / "Movies" / "Iron Man 3 (2013) [1080p]" / "Iron.Man.3.mp4").is_file()
+    assert (root / "Movies" / "Pulse (2001) [1080p]" / "Pulse.2001.mp4").is_file()
+    assert (root / "LooseMovies" / "Spider-Man.Brand.New.Day.2026.mkv").is_file()
+
+
+def test_file_ops_post_audit_catches_misplacements_and_triggers_self_correction(ws_env, tmp_path_factory):
+    """Catches every misclassification from the real Nanbeige 4.3 3B run:
+    - video files placed in _meta/
+    - episodic/season folders (Reacher S02/S04, Grand Tour S07E01) placed in Movies/
+    - Films/ placed in Series/
+    - unmoved movie files left at root
+    and triggers one automatic self-correction turn via _completion_gaps()."""
+    m = _load_mod("test_mcp_audit", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    root = tmp_path_factory.mktemp("audit_media")
+    (root / "Baby Driver (2017).mkv").write_bytes(b"bd")
+    (root / "Reacher.S02.1080p").mkdir()
+    (root / "Reacher.S02.1080p" / "Reacher.2x01.mkv").write_bytes(b"r2")
+    (root / "Grand Tour 2016 S07E01").mkdir()
+    (root / "Grand Tour 2016 S07E01" / "gt.mkv").write_bytes(b"gt")
+    (root / "Star Trek" / "Films").mkdir(parents=True)
+    (root / "Star Trek" / "Films" / "Star Trek (2009).mp4").write_bytes(b"st")
+    (root / "Star Trek" / "Voyager" / "Season 1").mkdir(parents=True)
+    (root / "Star Trek" / "Voyager" / "Season 1" / "V.S01E01.mkv").write_bytes(b"v")
+    (root / "Collections" / "F1 The Movie").mkdir(parents=True)
+    (root / "Collections" / "F1 The Movie" / "F1.mkv").write_bytes(b"f1")
+    (root / "The Odyssey 2026.mkv").write_bytes(b"od")
+
+    # Simulate the exact broken organisation from the transcript (Series/ already existed)
+    bad_res = m.file_ops([
+        {"op": "mkdir", "dst": "Series"},
+        {"op": "move", "src": "Baby Driver (2017).mkv", "dst": "_meta/"},
+        {"op": "move", "src": "Reacher.S02.1080p", "dst": "Movies"},
+        {"op": "move", "src": "Grand Tour 2016 S07E01", "dst": "Movies"},
+        {"op": "move", "src": "Collections/F1 The Movie", "dst": "Movies"},
+        {"op": "move", "src": "Star Trek/Films", "dst": "Series"},
+        {"op": "move", "src": "Star Trek/Voyager", "dst": "Series"},
+    ], base_dir=str(root))
+
+    # Result layout shows ACTUAL child names inside _meta/, Movies/, Series/
+    assert "Baby Driver (2017).mkv" in bad_res
+    assert "Reacher.S02.1080p/" in bad_res
+    # Every single anomaly is flagged with [check] — including lost parent 'Star Trek' (NOT generic 'Collections'!)
+    assert "[check] '_meta/' contains 1 video/large file(s)" in bad_res
+    assert "[check] 'Movies/' contains episodic/season item(s):" in bad_res
+    assert "Reacher.S02.1080p" in bad_res and "Grand Tour 2016 S07E01" in bad_res
+    assert "[check] 'Series/' contains film/movie item(s): Films" in bad_res
+    assert "lost parent 'Star Trek'" in bad_res and "lost parent 'Collections'" not in bad_res
+    assert "[check] Still unmoved at root of" in bad_res and "The Odyssey 2026.mkv" in bad_res
+
+    # Now fix all anomalies in ONE follow-up file_ops call (grouping Voyager under Series/Star Trek/Voyager) -> ZERO [check] warnings!
+    clean_res = m.file_ops([
+        {"op": "move", "src": "_meta/Baby Driver (2017).mkv", "dst": "Movies"},
+        {"op": "move", "src": "The Odyssey 2026.mkv", "dst": "Movies"},
+        {"op": "move", "src": "Movies/Reacher.S02.1080p", "dst": "Series/Reacher/Season 02"},
+        {"op": "move", "src": "Movies/Grand Tour 2016 S07E01", "dst": "Series/The Grand Tour/Season 07"},
+        {"op": "move", "src": "Series/Films", "dst": "Movies/Star Trek"},
+        {"op": "move", "src": "Series/Voyager", "dst": "Series/Star Trek/Voyager"},
+        {"op": "delete", "path": "Star Trek"},
+        {"op": "delete", "path": "Collections"},
+    ], base_dir=str(root))
+    assert "[check]" not in clean_res
+
+    # Verify _summary_contradictions catches hallucinated deleted folder in final summary
+    cfg = a.Config(url="http://127.0.0.1:9/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+    tb = a.ToolBox()
+    sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    sess._record_file_ops_state(clean_res)
+    # Collections was deleted and does NOT appear in Result layout -> claiming Movies/Collections/ is caught!
+    contras = sess._summary_contradictions("New layout:\nMovies/Collections/\nSeries/Star Trek/Voyager/")
+    assert any("Collections" in c for c in contras)
+    # Accurate summary referencing only verified layout has zero contradictions
+    assert sess._summary_contradictions("Organised into Movies/ and Series/Star Trek/Voyager/.") == []
+
+    # Verify select_sae_think gives Turn 1 with auto-listing AND pending [check]s full Tier-2 budget!
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=1,
+        located=False, did_edit=False, verify_state="none", has_auto_listing=True,
+    ) == (False, 1024, 2)
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=2,
+        located=False, did_edit=False, verify_state="none",
+        last_step_kind="file_ops_ok", has_pending_checks=True,
+    ) == (False, 1024, 2)
+
+
+def test_file_ops_hardening_safety_copy_parity_and_agnostic_audit(ws_env, tmp_path_factory):
+    """Covers consolidated file_ops hardening:
+    - ambiguous delete rejection & symlink unlink without traversing target
+    - copy overwrite refusal, container inference, and directory nesting
+    - move/copy into self or descendant rejection + moving dir into existing parent skip
+    - Dockerfile.txt -> Dockerfile rename does NOT create a folder
+    - .ts code files and non-media dirs (Photos 2019, Class12, docs) are never flagged as media
+    - op aliases (mv/cp/rm/rename) accepted by validate_args"""
+    m = _load_mod("test_mcp_hard", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+
+    root = tmp_path_factory.mktemp("fops_hard")
+    # 1) Ambiguous delete (path + absolute src) rejected
+    victim = root / "keep.txt"
+    victim.write_text("precious", encoding="utf-8")
+    with pytest.raises(m.ToolError, match="Ambiguous delete"):
+        m.file_ops([{"op": "delete", "path": str(root), "src": str(victim)}])
+    assert victim.is_file()
+
+    # 2) Symlink delete unlinks symlink ONLY without traversing into target directory
+    target_dir = root / "real_target"
+    target_dir.mkdir()
+    (target_dir / "important.txt").write_text("do not delete", encoding="utf-8")
+    link_dir = root / "link_to_target"
+    try:
+        os.symlink(str(target_dir), str(link_dir), target_is_directory=True)
+        has_symlink = True
+    except (OSError, NotImplementedError):
+        has_symlink = False
+    if has_symlink:
+        res_del = m.file_ops([{"op": "delete", "path": "link_to_target", "recursive": True}], base_dir=str(root))
+        assert "1 succeeded (1 changed), 0 failed" in res_del
+        assert not link_dir.is_symlink() and not link_dir.exists()
+        assert (target_dir / "important.txt").read_text(encoding="utf-8") == "do not delete"
+
+    # 3) Dockerfile.txt -> Dockerfile renames file to file (never creates a folder!)
+    (root / "Dockerfile.txt").write_text("FROM alpine\n", encoding="utf-8")
+    res_df = m.file_ops([{"op": "move", "src": "Dockerfile.txt", "dst": "Dockerfile"}], base_dir=str(root))
+    assert "1 succeeded (1 changed), 0 failed" in res_df
+    assert (root / "Dockerfile").is_file() and not (root / "Dockerfile").is_dir()
+
+    # 4) Copy parity: container inference (2+ ops to same dst), overwrite refusal unless overwrite=True
+    (root / "a.txt").write_text("v1", encoding="utf-8")
+    (root / "b.txt").write_text("v2", encoding="utf-8")
+    res_cp = m.file_ops([
+        {"op": "copy", "src": "a.txt", "dst": "backup"},
+        {"op": "copy", "src": "b.txt", "dst": "backup"},
+    ], base_dir=str(root))
+    assert "2 succeeded (2 changed), 0 failed" in res_cp
+    assert (root / "backup" / "a.txt").read_text(encoding="utf-8") == "v1"
+    assert (root / "backup" / "b.txt").read_text(encoding="utf-8") == "v2"
+    (root / "a.txt").write_text("v1_new", encoding="utf-8")
+    with pytest.raises(m.ToolError, match="Destination already exists"):
+        m.file_ops([{"op": "copy", "src": "a.txt", "dst": "backup/a.txt"}], base_dir=str(root))
+    assert (root / "backup" / "a.txt").read_text(encoding="utf-8") == "v1"
+    m.file_ops([{"op": "copy", "src": "a.txt", "dst": "backup/a.txt", "overwrite": True}], base_dir=str(root))
+    assert (root / "backup" / "a.txt").read_text(encoding="utf-8") == "v1_new"
+
+    # 5) Move/copy directory into itself or descendant rejected; move into existing parent is no-op skip
+    pkg = root / "pkg"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "sub" / "f.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(m.ToolError, match="Cannot move directory"):
+        m.file_ops([{"op": "move", "src": "pkg", "dst": "pkg/sub/nested"}], base_dir=str(root))
+    with pytest.raises(m.ToolError, match="Cannot copy directory"):
+        m.file_ops([{"op": "copy", "src": "pkg", "dst": "pkg/sub/copy"}], base_dir=str(root))
+    res_noop = m.file_ops([{"op": "move", "src": "pkg", "dst": "."}], base_dir=str(root))
+    assert "skip (same path)" in res_noop and (pkg / "sub" / "f.py").is_file()
+
+    # 6) TypeScript (.ts) files and non-media folders (docs, Photos 2019, Class12) NOT flagged by audit
+    repo = tmp_path_factory.mktemp("ts_repo")
+    (repo / "src").mkdir()
+    (repo / "docs").mkdir()
+    (repo / "Photos 2019").mkdir()
+    (repo / "Class12").mkdir()
+    (repo / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (repo / "guide.ts").write_text("export const y = 2;\n", encoding="utf-8")
+    res_ts = m.file_ops([
+        {"op": "move", "src": "app.ts", "dst": "src/app.ts"},
+        {"op": "move", "src": "guide.ts", "dst": "docs/guide.ts"},
+    ], base_dir=str(repo))
+    assert "[check]" not in res_ts
+
+    # 7) Schema accepts op aliases (mv/rename/cp/rm) and action key
+    assert a.validate_args("file_ops", m._FILE_OPS_SCHEMA, {
+        "operations": [{"op": "mv", "src": "a", "dst": "b"}, {"action": "cp", "src": "c", "dst": "d"}]
+    }) is None
+
+
+def test_run_command_hardening_venv_cd_and_pgroup(ws_env, tmp_path_factory):
+    """Covers run_command & _unwrap_python_command hardening:
+    - preserves explicit .venv interpreter paths as argv[0]
+    - raises ToolError on missing cd target instead of falling back to ROOT
+    - refuses to unwrap chained commands (&& / ; / |)
+    - terminates POSIX process groups cleanly on timeout"""
+    m = _load_mod("test_mcp_cmd_hard", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    # 1) Explicit interpreter preserved; bare python substituted with sys.executable
+    unw_venv = m._unwrap_python_command(r'.venv\Scripts\python.exe -c "print(1)"')
+    assert unw_venv is not None and unw_venv[0][0] == r".venv\Scripts\python.exe"
+    unw_posix = m._unwrap_python_command('.venv/bin/python -c "print(1)"')
+    assert unw_posix is not None and unw_posix[0][0] == ".venv/bin/python"
+    unw_bare = m._unwrap_python_command('python3 -c "print(1)"')
+    assert unw_bare is not None and unw_bare[0][0] == sys.executable
+
+    # 2) Missing cd target raises ToolError
+    with pytest.raises(m.ToolError, match="Directory does not exist"):
+        m._unwrap_python_command('cd does_not_exist_xyz && python -c "print(1)"')
+
+    # 3) Chained commands are NOT unwrapped (fall back to native shell)
+    assert m._unwrap_python_command('python -c "print(1)" && echo "done"') is None
+    assert m._unwrap_python_command('python -c "print(1)" ; echo hi') is None
+    assert m._unwrap_python_command('python -c "print(1)" | cat') is None
+
+    # 4) POSIX process-group cleanup kills spawned grandchild on timeout
+    if os.name != "nt":
+        pid_file = tmp_path_factory.mktemp("pg_kill") / "grandchild.pid"
+        cmd = (
+            f'"{sys.executable}" -c "import subprocess, sys, time; '
+            f'p = subprocess.Popen([sys.executable, \'-c\', \'import time; time.sleep(30)\']); '
+            f'open({str(pid_file)!r}, \'w\').write(str(p.pid)); time.sleep(30)"'
+        )
+        with pytest.raises(m.ToolError, match="timed out"):
+            m.run_command(cmd, timeout_seconds=1)
+        if pid_file.is_file():
+            import time as _t
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Grandchild must be dead (os.kill(pid, 0) raises ProcessLookupError)
+            _t.sleep(0.1)
+            with pytest.raises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+
+
+def test_live_hardening_compaction_denied_verify_perms_and_contradictions(ws_env, tmp_path_factory):
+    """Covers consolidated live.py & agent.py hardening:
+    - forced compaction with edited file does not raise IndexError
+    - forced compaction preserves genuine user request over [harness] nudge
+    - _view_compacted enforces strict token bound even when len(events) <= 3
+    - denied tool call does NOT set acted=True, step_ok=True, or retry streak
+    - mutating file_ops invalidates _verify_state ('passed' -> 'stale')
+    - revoked always_allow: [] revokes settings_always while keeping session_always
+    - _summary_contradictions flags box-drawing tree markers and ignores past-tense 'Deleted ...'"""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    # 1) Forced compaction with edited file (no IndexError) + preserves genuine user request over [harness] nudge
+    (ws_env / "mod.py").write_text("x = 42\n", encoding="utf-8")
+    cfg = a.Config(url="http://127.0.0.1:9/v1", ctx=2048, mode="yolo", workdir=ws_env, light_context=True)
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    sess._tok_ratio = 2.0
+    sess.events = [
+        {"role": "user", "content": "ORIGINAL_GENUINE_REQUEST: refactor mod.py cleanly"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"mod.py"}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "r1", "content": "x = 1\n" * 400, "_meta": {"name": "read_file", "path": "mod.py", "digest": "read mod.py"}},
+        {"role": "user", "content": "[harness] Please verify the change."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "e1", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"mod.py"}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "e1", "content": "Edited mod.py", "_meta": {"name": "edit_file", "path": "mod.py", "digest": "edit mod.py"}},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": '{"command":"echo hi"}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "out\n" * 400, "_meta": {"name": "run_command", "digest": "echo"}},
+        {"role": "user", "content": "[harness] Another nudge."},
+    ]
+    sess._compact_events_once(keep=1, min_clear=80, force=True)
+    user_texts = [str(m.get("content") or "") for m in sess.events if m.get("role") == "user"]
+    assert any("ORIGINAL_GENUINE_REQUEST" in t for t in user_texts)
+
+    # 2) _view_compacted enforces real token bound even when len(events) <= 3
+    cfg_8k = a.Config(url="http://127.0.0.1:9/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+    sess2 = live.LiveSession(cfg_8k, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    sess2._tok_ratio = 2.0
+    sess2.events = [
+        {"role": "user", "content": ("Inspect this " + ("payload " * 2000)) + "\n\n[auto-listing big]\n" + ("entry.txt\n" * 600)},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "run_command", "arguments": '{"command":"ls"}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "t1", "content": "A" * 20000, "_meta": {"name": "run_command", "digest": "ls"}},
+    ]
+    comp = sess2._view_compacted()
+    assert sess2._est_tokens(comp) * sess2._tok_ratio <= int(8192 * 0.85)
+    assert any("[trimmed to fit context window]" in str(m.get("content") or "") for m in comp)
+
+    # 3) Denied tool call does NOT set acted=True, step_ok=True, or increment retry streak
+    async def _test_denied():
+        reqs = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                reqs.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(reqs) == 1:
+                    ch = {"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "id": "deny1", "function": {"name": "run_command", "arguments": '{"command":"rm -rf foo"}'}}
+                    ]}, "finish_reason": "tool_calls"}]}
+                else:
+                    ch = {"choices": [{"delta": {"content": "I'll do that now."}, "finish_reason": "stop"}]}
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            c = a.Config(url=f"http://127.0.0.1:{srv.server_address[1]}/v1", ctx=8192, mode="ask", workdir=ws_env, light_context=True)
+            perms = a.Permissions("ask", ask=lambda name, args: ("n", "not allowed"))
+            s = live.LiveSession(c, a.Workspace(ws_env), tb, perms, on_event=lambda _: None)
+            s.feed("delete foo using run_command please")
+            await s.wait_idle()
+            # Denied tool must not increment retry streak and must record denied meta
+            assert s._tool_retry_streak == 0
+            tool_evs = [e for e in s.events if e.get("role") == "tool"]
+            assert tool_evs and tool_evs[0].get("_meta", {}).get("denied") is True
+            # Because acted stayed False, the short narration stub on turn 2 triggered the narration nudge (3 requests)
+            assert len(reqs) == 3
+            await s.aclose()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    asyncio.run(_test_denied())
+
+    # 4) Mutating file_ops invalidates _verify_state ('passed' -> 'stale')
+    async def _test_fops_verify():
+        s = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+        s._verify_state = "passed"
+        d = tmp_path_factory.mktemp("fops_ver")
+        (d / "one.txt").write_text("hi", encoding="utf-8")
+        _, is_err = await s._run_tool("file_ops", json.dumps({
+            "base_dir": str(d),
+            "operations": [{"op": "move", "src": "one.txt", "dst": "two.txt"}],
+        }), "fo_v1")
+        assert not is_err
+        assert s._verify_state == "stale"
+        await s.aclose()
+
+    asyncio.run(_test_fops_verify())
+
+    # 5) Revoked always_allow: [] revokes settings_always while keeping session_always
+    perms = a.Permissions("ask", ask=lambda name, args: ("a", ""))
+    perms.set_settings_always(["run_command", "file_ops"])
+    assert perms.is_always_allowed("run_command")
+    assert perms.is_always_allowed("file_ops")
+    fake_edit = a.Tool("edit_file", "edit", {"type": "object"}, lambda _: ("ok", False), read_only=False)
+    ok_edit, _ = perms.check(fake_edit, {})
+    assert ok_edit and "edit_file" in perms.session_always
+    # Now revoke settings always_allow -> run_command & file_ops revoked, session edit_file preserved
+    perms.set_settings_always([])
+    assert not perms.is_always_allowed("run_command")
+    assert not perms.is_always_allowed("file_ops")
+    assert perms.is_always_allowed("edit_file")
+
+    # 6) _summary_contradictions catches box-drawing markers and ignores past-tense 'Deleted ...'
+    s_con = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    s_con._file_ops_deleted = {"Collections"}
+    s_con._file_ops_layout_entries = {"movies", "series"}
+    assert s_con._summary_contradictions("Final tree:\n├── Collections/\n└── Movies/") != []
+    assert s_con._summary_contradictions("Final tree:\n▸ Collections/\n└── Movies/") != []
+    assert s_con._summary_contradictions("Deleted Collections/ after moving files into Movies/.") == []
+    assert s_con._summary_contradictions("Removed empty folder Movies/Collections/ cleanly.") == []
+
+    # 7) select_sae_think gives 384-token budget on did_edit=True + verify_state='stale'
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=3,
+        located=True, did_edit=True, verify_state="stale",
+    ) == (False, 384, 1)
+
+
+
 
 
 

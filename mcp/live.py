@@ -143,7 +143,7 @@ Tools:
 
 Speed (minimise tool calls — each step is a full model round-trip):
 - Think briefly. If [auto-listing] is already in the user message, act directly — do NOT re-list or read listing files.
-- Organising/moving/renaming files or folders: do EVERYTHING in ONE single file_ops(base_dir=..., operations=[...]) call (move auto-creates parent folders — no separate mkdir call needed, and file_ops returns the verified final layout). Then write your concise final summary.
+- Organising/moving/renaming files or folders: carefully classify every item first (movies vs TV/series vs metadata; keep franchise subfolders like Star Trek grouped; include ALL root items), execute in ONE file_ops(base_dir=..., operations=[...]) call, fix any [check] warnings if reported, and summarise ONLY exact paths verified in Result layout.
 - Batch independent calls in one reply (list_dir, read_file, grep, edit_file). Never repeat identical calls.
 - Edit tightly: edit_file with start_line/end_line (after read_file) or short old_string; write_file supports <<COPY:path:L1-L2>>. Batch edits + build/test as the LAST call with a short summary; passing ends the turn.
 - Failures: fix the top error's root cause and re-run. Confirm only if a destructive/bulk layout is genuinely ambiguous; otherwise execute directly.
@@ -195,6 +195,15 @@ _STOPWORDS = frozenset(
 
 # Tool-call text fallback (Granite / TwIL write <tool_call>{...}</tool_call> if the server
 # does not parse it into structured tool_calls).
+_VERIFY_CUE = (
+    "\n[verify] Before finishing, verify the actual result above against the user's request:\n"
+    "1. Accuracy: every change, path, or name matches the user's intent.\n"
+    "2. Completeness: related items stay properly grouped and nothing required is broken, misplaced, or omitted.\n"
+    "3. Grounding: if anything is wrong or incomplete, fix it now in ONE tool call; otherwise summarize ONLY what is verified above."
+)
+_FILE_OPS_FAIL_RE = re.compile(r"file_ops:\s+\d+\s+succeeded\s+\(\d+\s+changed\),\s+(\d+)\s+failed")
+_FILE_OPS_DEL_RE = re.compile(r"^\s+ok:\s+delete\s+(.+?)\s*$")
+_LAYOUT_CHILD_RE = re.compile(r"^\s{2}([^/\n]+)/\s*(?:\((?:\d+:\s*)?(.*)\))?")
 _ARTIFACT_DUMP_RE = re.compile(
     r'(?i)^\s*(?:type|cat|Get-Content|gc|more)\s+["\']?([^\s"\'|&><;]*\.agent[\\/]+artifacts[\\/]+[^\s"\'|&><;]+)["\']?\s*$'
 )
@@ -319,14 +328,16 @@ def select_sae_think(
     last_finish: str = "",
     last_step_kind: str = "",
     efficiency_cap: int | None = None,
+    has_auto_listing: bool = False,
+    has_pending_checks: bool = False,
 ) -> tuple[bool, int | None, int]:
     """Step-Aware 3-Tier Thinking controller (SAE-Think): returns (effective_no_think, budget, tier).
 
     Tier 0: deterministic follow-ups (post-edit verify pass/stale, post-command summary, or after
             thinking token-limit/repetition exhaustion) -> direct action without wasting think tokens.
-    Tier 1: initial locate / broad read steps -> compact 256-token budget.
-    Tier 2: editing, failure debugging, synthesis, or retries -> stepped budget (capped at 512 on
-            routine post-locate read steps when not debugging errors).
+    Tier 1: initial locate / broad read steps or post-file_ops clean check -> compact 256-token budget.
+    Tier 2: Turn 1 with complete [auto-listing] ready to plan+execute, editing, failure/check fixing,
+            synthesis, or retries -> full stepped budget.
     """
     stepped = step_think_budget(base, retry_streak)
     if no_think or not enabled or stepped is None or stepped < 0:
@@ -334,16 +345,27 @@ def select_sae_think(
     # Recovery after token-limit or repetition cutoff inside <think>: emit tool call / answer directly.
     if last_finish in ("length", "repetition"):
         return True, 0, 0
-    if retry_streak > 0 or verify_state == "failed":
+    if retry_streak > 0 or verify_state == "failed" or has_pending_checks or last_step_kind == "error":
         return False, stepped, 2
-    # Tier 0: after edits when verification just passed (final summary) or needs a direct verify command,
-    # or immediately after a clean effectful run_command (e.g. file moves / script execution).
-    if did_edit and verify_state in ("passed", "stale") and steps_done >= 2:
+    # When [auto-listing] already supplied the full inventory on Turn 1, Turn 1 IS the plan+execute turn:
+    # give full Tier-2 thinking budget so the model classifies every item accurately in ONE call!
+    if has_auto_listing and steps_done <= 1:
+        return False, stepped, 2
+    # Tier 0: after edits when verification just passed (final summary),
+    # or immediately after a clean effectful run_command (e.g. build/script execution).
+    if did_edit and verify_state == "passed" and steps_done >= 2:
         return True, 0, 0
+    # After edits when an earlier build/test became stale, keep a 384-token budget so multi-file edits don't run blind.
+    if did_edit and verify_state == "stale" and steps_done >= 2:
+        return False, min(stepped, 384), 1
     if last_step_kind == "command_ok" and steps_done >= 2:
         return True, 0, 0
-    # Tier 1: initial locate / broad read before entering synthesis/edit phase.
-    if not did_edit and (steps_done <= 1 or not located):
+    # After file_ops with zero [check] warnings, keep a dedicated Verification Thinking budget (384 tokens)
+    # so the model verifies every placement, grouping, and path against the user's request before replying.
+    if last_step_kind == "file_ops_ok" and steps_done >= 2:
+        return False, min(stepped, 384), 1
+    # Tier 1: initial locate step before entering synthesis/edit phase (only step 1 so web/shell/media tasks aren't permanently capped).
+    if not did_edit and steps_done <= 1:
         return False, min(stepped, 256), 1
     # Routine read/inspection step after locating (not editing yet, no failures): stay crisp.
     if not did_edit and last_step_kind in ("read", "web") and steps_done >= 2:
@@ -438,8 +460,8 @@ class EfficiencyMonitor:
             return ""
         msg = ""
         if self._paged_path:
-            msg = (f"[efficiency] You paged {self._paged_path} 3+ times. Stop paging line by line — "
-                   "act on the folder structure directly, or inspect/process it with one python -c script in run_command.")
+            msg = (f"[efficiency] You paged {self._paged_path} 3+ times. Stop inspecting/paging — "
+                   "you already have the structure. Execute all remaining changes now in ONE file_ops/edit_file/run_command call, or reply to the user.")
         elif self.zero_gain_streak >= 2:
             msg = ("[efficiency] Last 2 steps made no new progress. "
                    "Switch approach, combine what you need, or answer plainly with what is known.")
@@ -751,10 +773,11 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
     total_files = 0
     total_dirs = 0
     total_bytes = 0
+    incomplete = False
     skip_ws = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 
     def scan(cur: str, prefix: str, depth: int) -> dict:
-        nonlocal visited, total_files, total_dirs, total_bytes
+        nonlocal visited, total_files, total_dirs, total_bytes, incomplete
         subdirs: list[tuple[str, str]] = []
         files: list[tuple[str, int]] = []
         dir_bytes = 0
@@ -766,6 +789,7 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
                     try:
                         is_d = entry.is_dir(follow_symlinks=False)
                     except OSError:
+                        incomplete = True
                         continue
                     if is_d and name in skip_ws:
                         continue
@@ -777,20 +801,24 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
                         try:
                             sz = entry.stat(follow_symlinks=False).st_size
                         except OSError:
+                            incomplete = True
                             sz = 0
                         total_bytes += sz
                         dir_bytes += sz
                         files.append((name, sz))
-                    if visited > 3000:
+                    if visited >= 3000:
+                        incomplete = True
                         break
         except OSError:
-            pass
+            incomplete = True
         subdirs.sort(key=lambda x: x[0].lower())
         files.sort(key=lambda x: x[0].lower())
         children: list[dict] = []
-        if depth < max_depth and visited <= 3000:
+        if depth < max_depth and visited < 3000:
             for dname, dpath in subdirs:
                 children.append(scan(dpath, prefix + dname + "/", depth + 1))
+        elif depth < max_depth and subdirs:
+            incomplete = True
         return {
             "prefix": prefix,
             "depth": depth,
@@ -806,18 +834,17 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
     truncated = False
 
     def emit(ln: str) -> bool:
-        nonlocal used, truncated
+        nonlocal used, truncated, incomplete
         if used + len(ln) + 1 > max_chars:
             truncated = True
+            incomplete = True
             return False
         lines.append(ln)
         used += len(ln) + 1
         return True
 
-    def _clip_name(nm: str, cap: int = 56) -> str:
-        return nm if len(nm) <= cap else nm[: cap - 1] + "…"
-
     def _folder_line(indent: str, rel_d: str, cn: dict) -> str:
+        nonlocal incomplete
         parts = []
         nd = len(cn["subdirs"])
         nf = len(cn["files"])
@@ -831,23 +858,27 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
             return f"{indent}{rel_d} (empty)"
         meta = ", ".join(parts)
         flist = cn["files"]
-        # Add a compact inline sample of files or leaf subdirs so the model sees contents without multi-line bloat.
+        # NEVER clip filenames with '…' (models copy clipped names verbatim into file_ops and fail!).
         if nd and not cn["children"]:
             sub_names = ", ".join(f"{dn}/" for dn, _ in cn["subdirs"][:8])
             if nd > 8:
+                incomplete = True
                 sub_names += f", +{nd - 8} more"
             return f"{indent}{rel_d} ({meta}: {sub_names})"
         if nf == 1 and not nd:
-            return f"{indent}{rel_d} ({meta}: {_clip_name(flist[0][0])})"
-        if 2 <= nf <= 7 and not nd:
-            names_s = ", ".join(_clip_name(fn, 38) for fn, _ in flist)
-            if len(names_s) <= 280:
+            return f"{indent}{rel_d} ({meta}: {flist[0][0]})"
+        if 2 <= nf <= 8 and not nd:
+            names_s = ", ".join(fn for fn, _ in flist)
+            if len(names_s) <= 420:
                 return f"{indent}{rel_d} ({meta}: {names_s})"
         if nf >= 2 and not nd:
-            return f"{indent}{rel_d} ({meta}: {_clip_name(flist[0][0], 42)} .. {_clip_name(flist[-1][0], 42)})"
+            first_fn, last_fn = flist[0][0], flist[-1][0]
+            if len(first_fn) + len(last_fn) <= 180:
+                return f"{indent}{rel_d} ({meta}: {first_fn} .. {last_fn})"
         return f"{indent}{rel_d} ({meta})"
 
     def render(node: dict) -> None:
+        nonlocal incomplete
         indent = "  " * (node["depth"] - 1)
         if node["depth"] == 1:
             # Structure-first: show top-level files (compact) and every folder + its sub-structure.
@@ -855,6 +886,7 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
                 if not emit(f"{_human_size_short(fsz)}  {fn}"):
                     return
             if len(node["files"]) > 12:
+                incomplete = True
                 if not emit(f"... (+{len(node['files']) - 12} more top-level files)"):
                     return
         cmap = {c["prefix"]: c for c in node["children"]}
@@ -878,10 +910,10 @@ def _preview_dir_tree(base: Path, max_depth: int = 3, max_chars: int = 1800) -> 
                     return
 
     render(root_node)
-    if truncated:
+    if truncated or incomplete:
         lines.append("... [preview capped; call list_dir on a specific subfolder only if needed]")
     else:
-        lines.append("(complete folder structure above — act directly without reading listing files or re-listing)")
+        lines.append("(complete exact folder inventory above — act directly with ONE file_ops call; do NOT call workspace glob or page listing files)")
     return "\n".join(lines)
 
 
@@ -1400,6 +1432,7 @@ class FindingsLedger:
             if name == "list_dir":
                 # Listing distinct folders (e.g. exploring a media tree) is productive inspection, not a search spiral.
                 self.search_streak = 0
+                self.located = True
             elif _is_empty_search(name, text):
                 self.search_streak += 1
             else:
@@ -1415,6 +1448,9 @@ class FindingsLedger:
                 entry["ld_opts"] = self._list_dir_opts(args)
             self.searches.append(entry)
             del self.searches[:-40]
+        elif name in ("web_search", "web_fetch") and ran and not is_err:
+            self.search_streak = 0
+            self.located = True
         elif name == "read_file" and ran and not is_err:
             self.search_streak = 0
             if _is_hit_path(args.get("path"), self.hit_paths):
@@ -1429,17 +1465,17 @@ class FindingsLedger:
             self.edit_path = _relp(args.get("path"))
             if self.edit_path and self.edit_path not in self.edit_paths:
                 self.edit_paths.append(self.edit_path)
-            self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
+            self.searches = [s for s in self.searches if s.get("tool") not in ("list_dir", "grep", "glob")]
         elif name == "file_ops" and ran and not is_err:
             self.search_streak = 0
-            # Only invalidate cached list_dir entries if file_ops actually changed disk (not no-op mkdirs).
+            # Only invalidate cached search entries if file_ops actually changed disk (not no-op mkdirs).
             if "(0 changed)" not in (text or ""):
-                self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
+                self.searches = [s for s in self.searches if s.get("tool") not in ("list_dir", "grep", "glob")]
         elif name == "run_command" and ran and not is_err:
             self.search_streak = 0
-            # An effectful shell command may have moved/created/deleted files; allow re-listing folders to verify.
+            # An effectful shell command may have moved/created/deleted files; allow re-searching/listing to verify.
             if not A.command_is_safe(str(args.get("command") or "")):
-                self.searches = [s for s in self.searches if s.get("tool") != "list_dir"]
+                self.searches = [s for s in self.searches if s.get("tool") not in ("list_dir", "grep", "glob")]
         return digest
 
     # pc3ac: web budget per request. General: WEB_SEARCHES searches and WEB_FETCHES fetches of URLs the
@@ -2033,6 +2069,12 @@ class LiveSession:
         self._last_stamp_ts = 0.0
         self._call_counts: dict[str, int] = {}
         self._seen_output_heads: dict[str, tuple[str, int]] = {}
+        self._prompt_host_dirs: list[str] = []
+        self._file_ops_checks: list[str] = []
+        self._file_ops_failed: int = 0
+        self._file_ops_deleted: set[str] = set()
+        self._file_ops_layout_entries: set[str] = set()
+        self._denied_calls: set[str] = set()
 
     def _system(self) -> str:
         parts = [LIVE_PROMPT]
@@ -2628,8 +2670,13 @@ class LiveSession:
         if (user_bits and not self._low_signal and "list_dir" in self.toolbox.tools
                 and not _CONTINUE_RE.match(user_bits[-1] or "")):
             prompt_dirs = _extract_prompt_dirs(" ".join(user_bits))
+            ws_root = Path(self.ws.root).resolve() if getattr(self.ws, "root", None) else None
+            self._prompt_host_dirs = [
+                str(p) for p in prompt_dirs
+                if ws_root is None or (p != ws_root and ws_root not in p.parents)
+            ]
             if prompt_dirs:
-                per_cap = max(1000, 2400 // len(prompt_dirs))
+                per_cap = max(1200, 2800 // len(prompt_dirs))
                 previews: list[str] = []
                 for pdir in prompt_dirs:
                     try:
@@ -2723,6 +2770,13 @@ class LiveSession:
             self._specs_len_cache = (keys, specs_len)
         return view, int((n + specs_len) / 3.2)
 
+    @staticmethod
+    def _is_genuine_user_msg(m: dict) -> bool:
+        if m.get("role") != "user":
+            return False
+        t = str(m.get("content") or "").lstrip()
+        return not t.startswith(("[harness]", "[System:", "<session_context>", "[user, while you were working]"))
+
     def _view(self) -> list[dict]:
         """Append-only: system prompt + the event log exactly as inserted. Nothing earlier is ever
         rewritten, so llama.cpp reuses the whole previous prompt every step. Only if the prompt
@@ -2747,8 +2801,11 @@ class LiveSession:
         self._post_compact_est = post_est
         self._log({"type": "compaction_fallback", "n": self._compaction_fallbacks, "est_tokens": post_est})
         if post_est * ratio <= int(ctx * 0.88):
+            self._last_view_est = post_est
             return view
-        return self._view_compacted()
+        comp = self._view_compacted()
+        self._last_view_est = self._est_tokens(comp)
+        return comp
 
     def _compact_events_once(self, keep: int = 3, min_clear: int = 300, *, force: bool = False) -> None:
         """Replace older bulky tool results IN THE LOG with their one-line digest. Costs one cache miss
@@ -2757,27 +2814,34 @@ class LiveSession:
         asst = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("reasoning_content")]
         for i in asst[:-1]:
             m = dict(self.events[i]); m.pop("reasoning_content", None); self.events[i] = m
-        # 1b) big arguments of older write/edit/run_command calls: already executed.
+        # 1b) big arguments of older write/edit/run_command/file_ops calls: already executed.
         calls_idx = [i for i, m in enumerate(self.events) if m.get("role") == "assistant" and m.get("tool_calls")]
         for i in calls_idx[:-1]:
             m = self.events[i]
             new_calls, changed = [], False
             for c in m["tool_calls"]:
                 fn = c.get("function") or {}
-                if fn.get("name") in ("edit_file", "write_file", "run_command"):
+                fname = fn.get("name")
+                if fname in ("edit_file", "write_file", "run_command", "file_ops"):
                     try:
                         a = json.loads(fn.get("arguments") or "{}")
                     except (json.JSONDecodeError, TypeError):
                         a = None
                     if isinstance(a, dict):
                         hit = False
-                        for k, v in list(a.items()):
-                            if isinstance(v, str) and len(v) > 300:
-                                if fn.get("name") == "run_command":
-                                    a[k] = v[:120] + f"... [{len(v)} chars, already executed]"
-                                else:
-                                    a[k] = f"[{len(v)} chars, already applied to {a.get('path', 'the file')}; read_file to see it]"
+                        if fname == "file_ops":
+                            ops = a.get("operations")
+                            if isinstance(ops, list) and len(json.dumps(ops, ensure_ascii=False)) > 300:
+                                a["operations"] = f"[{len(ops)} ops, already executed]"
                                 hit = True
+                        else:
+                            for k, v in list(a.items()):
+                                if isinstance(v, str) and len(v) > 300:
+                                    if fname == "run_command":
+                                        a[k] = v[:120] + f"... [{len(v)} chars, already executed]"
+                                    else:
+                                        a[k] = f"[{len(v)} chars, already applied to {a.get('path', 'the file')}; read_file to see it]"
+                                    hit = True
                         if hit:
                             c = {**c, "function": {**fn, "arguments": json.dumps(a, ensure_ascii=False)}}
                             changed = True
@@ -2827,13 +2891,17 @@ class LiveSession:
                             head = c[:cut] if cut > 200 else c[:max_tool_chars]
                             self.events[i] = {**m, "content": head + "\n[trimmed to fit context window]"}
             # If older user/assistant turns still push past target_tok, drop oldest turns while preserving
-            # a compact ledger of already-completed steps so the model NEVER develops amnesia.
+            # the last GENUINE user request (never a [harness] nudge!) + a compact ledger of completed steps.
             _, cur_est = self._build_clean_view()
             if cur_est * ratio > target_tok and len(self.events) > 4:
-                last_user = next((i for i in range(len(self.events) - 1, -1, -1) if self.events[i].get("role") == "user"), 0)
+                last_user = next(
+                    (i for i in range(len(self.events) - 1, -1, -1) if self._is_genuine_user_msg(self.events[i])),
+                    0,
+                )
                 if last_user > 0:
                     self.events = self.events[last_user:]
-                else:
+                _, cur_est = self._build_clean_view()
+                if cur_est * ratio > target_tok and len(self.events) > 4:
                     tail_start = max(1, len(self.events) - 4)
                     while tail_start < len(self.events) and self.events[tail_start].get("role") == "tool":
                         tail_start += 1
@@ -2848,10 +2916,31 @@ class LiveSession:
                                 + recap
                             )
                         self.events = [first_u] + self.events[tail_start:]
+            # If even a single oversized user message/auto-listing exceeds target_tok, trim it safely.
+            _, cur_est = self._build_clean_view()
+            if cur_est * ratio > target_tok and self.events:
+                for idx_e, ev in enumerate(self.events):
+                    if ev.get("role") == "user":
+                        c = str(ev.get("content") or "")
+                        if "\n\n[auto-listing " in c:
+                            head_u = c.split("\n\n[auto-listing ", 1)[0]
+                            self.events[idx_e] = {**ev, "content": head_u + "\n\n[directory preview omitted to fit context window]"}
+                            _, cur_est = self._build_clean_view()
+                            if cur_est * ratio <= target_tok:
+                                break
+                _, cur_est = self._build_clean_view()
+                if cur_est * ratio > target_tok and len(self.events) == 1 and self.events[0].get("role") == "user":
+                    c = str(self.events[0].get("content") or "")
+                    excess_chars = int(((cur_est * ratio - target_tok) * 3.2) / ratio) + 128
+                    new_len = max(400, len(c) - excess_chars)
+                    if new_len < len(c):
+                        self.events[0] = {**self.events[0], "content": c[:new_len] + "\n[trimmed to fit context window]"}
         # pc3u: the file being edited most recently is almost always re-read right after a compaction
         # (iter_pc3s/t: 15-20 s per re-read step). Put its CURRENT text into its newest cleared read result
         # instead, so the re-read step is not needed. Generic: any file, any language; small files only.
         # pc3z: the last TWO edited files (iter_pc3y re-read the page markup it had edited one step earlier).
+        # Recompute tool_idx AFTER any self.events slice so self.events[i] can never raise IndexError.
+        tool_idx = [i for i, m in enumerate(self.events) if m.get("role") == "tool"]
         edited, edit_at = [], {}
         for j in range(len(self.events) - 1, -1, -1):
             m = self.events[j]
@@ -2895,21 +2984,73 @@ class LiveSession:
             if self._est_tokens(view) * ratio <= target_tok:
                 break
             view = A.compile_view(ev_slice, self._system(), kr, min_clear=100)
-        # If 20+ assistant/tool stubs + <findings> STILL exceed target_tok, drop oldest middle turns cleanly.
+        # Pin the last genuine user message first if earlier turns push over budget.
+        if self._est_tokens(view) * ratio > target_tok and len(ev_slice) > 1:
+            pin_idx = next(
+                (i for i in range(len(ev_slice) - 1, -1, -1) if self._is_genuine_user_msg(ev_slice[i])),
+                0,
+            )
+            if pin_idx > 0:
+                ev_slice = ev_slice[pin_idx:]
+                view = A.compile_view(ev_slice, self._system(), 0, min_clear=80)
+        # Drop oldest non-genuine-user middle turns while never dropping genuine user messages.
         while self._est_tokens(view) * ratio > target_tok and len(ev_slice) > 3:
-            # Find the first assistant turn after ev_slice[0] and drop it along with its following tool messages.
-            drop_end = 2
-            while drop_end < len(ev_slice) and ev_slice[drop_end].get("role") == "tool":
-                drop_end += 1
-            if drop_end >= len(ev_slice):
+            drop_idx = next(
+                (i for i in range(1, len(ev_slice) - 1) if not self._is_genuine_user_msg(ev_slice[i])),
+                None,
+            )
+            if drop_idx is None:
                 break
-            ev_slice = [ev_slice[0]] + ev_slice[drop_end:]
+            drop_end = drop_idx + 1
+            if ev_slice[drop_idx].get("role") == "assistant":
+                while drop_end < len(ev_slice) and ev_slice[drop_end].get("role") == "tool":
+                    drop_end += 1
+            if drop_idx == 1 and drop_end >= len(ev_slice):
+                break
+            ev_slice = ev_slice[:drop_idx] + ev_slice[drop_end:]
             view = A.compile_view(ev_slice, self._system(), 0, min_clear=80)
         # Cap any appended <findings> tail if still tight.
         if self._est_tokens(view) * ratio > target_tok and view and "<findings>" in str(view[-1].get("content") or ""):
             flines = str(view[-1]["content"]).splitlines()
             if len(flines) > 12:
                 view[-1] = {**view[-1], "content": "\n".join(flines[:1] + flines[-9:])}
+        # Hard token bound: if len(ev_slice) <= 3 still exceeds target_tok (e.g. giant single tool result or
+        # oversized user message/auto-listing), trim oversized non-system messages safely so the view fits ctx.
+        for _ in range(16):
+            cur_tok = self._est_tokens(view) * ratio
+            if cur_tok <= target_tok:
+                break
+            # First strip any [auto-listing ...] blocks from user messages before trimming user text.
+            stripped_auto = False
+            for idx_v in range(1, len(view)):
+                c = str(view[idx_v].get("content") or "")
+                if view[idx_v].get("role") == "user" and "\n\n[auto-listing " in c:
+                    view[idx_v] = {**view[idx_v], "content": c.split("\n\n[auto-listing ", 1)[0] + "\n\n[directory preview omitted to fit context window]"}
+                    stripped_auto = True
+                    break
+            if stripped_auto:
+                continue
+            # Prefer trimming oversized tool messages first, then other non-system messages.
+            candidates = [
+                (len(str(view[idx_v].get("content") or "")), idx_v)
+                for idx_v in range(1, len(view))
+                if view[idx_v].get("role") == "tool" and len(str(view[idx_v].get("content") or "")) > 240
+            ]
+            if not candidates:
+                candidates = [
+                    (len(str(view[idx_v].get("content") or "")), idx_v)
+                    for idx_v in range(1, len(view))
+                    if len(str(view[idx_v].get("content") or "")) > 240
+                ]
+            if not candidates:
+                break
+            clen, pick = max(candidates)
+            excess_chars = int(((cur_tok - target_tok) * 3.2) / ratio) + 64
+            new_len = max(200, clen - excess_chars)
+            if new_len >= clen:
+                break
+            old_c = str(view[pick].get("content") or "")
+            view[pick] = {**view[pick], "content": old_c[:new_len] + "\n[trimmed to fit context window]"}
         # Merge consecutive same-role plain messages: some chat templates demand alternation,
         # and mid-task user input can land right after a harness note.
         merged: list[dict] = []
@@ -2956,11 +3097,83 @@ class LiveSession:
                       if l.startswith("+") and not l.startswith("+++")]
         return "\n".join(added), "\n".join(ctx)
 
-    def _completion_gaps(self) -> list[str]:
-        """Generic completion check, used before accepting a final answer after edits."""
-        if not self.ledger.did_edit:
+    def _record_file_ops_state(self, text: str, *, is_err: bool = False) -> None:
+        """Parse [check] warnings, partial/full failures, deleted relative paths, and verified Result layout entries."""
+        raw = text or ""
+        self._file_ops_checks = [
+            ln.strip() for ln in raw.splitlines() if ln.strip().startswith("[check] ")
+        ]
+        m_fail = _FILE_OPS_FAIL_RE.search(raw)
+        if m_fail:
+            self._file_ops_failed = int(m_fail.group(1))
+        elif is_err:
+            self._file_ops_failed = max(1, raw.count("ERR:"))
+        else:
+            self._file_ops_failed = 0
+        for ln in raw.splitlines():
+            m_del = _FILE_OPS_DEL_RE.match(ln)
+            if m_del:
+                dpath = m_del.group(1).strip().replace("\\", "/").strip("/")
+                if dpath:
+                    self._file_ops_deleted.add(dpath)
+        idx = raw.find("Result layout (")
+        if idx >= 0:
+            entries: set[str] = set()
+            for ln in raw[idx:].splitlines()[1:]:
+                if ln.startswith("[check]"):
+                    break
+                m_c = _LAYOUT_CHILD_RE.match(ln)
+                if m_c:
+                    top_nm = m_c.group(1).strip()
+                    entries.add(top_nm.lower())
+                    kids_raw = (m_c.group(2) or "").strip()
+                    if kids_raw and kids_raw != "empty":
+                        for k in kids_raw.split(","):
+                            kn = k.strip().rstrip("/").lower()
+                            if kn and not kn.startswith("+"):
+                                entries.add(f"{top_nm.lower()}/{kn}")
+                                entries.add(kn)
+                else:
+                    s = ln.strip().rstrip("/")
+                    if s and s != "...":
+                        entries.add(s.lower())
+            self._file_ops_layout_entries = entries
+
+    def _summary_contradictions(self, content: str) -> list[str]:
+        """Catch final summaries that claim deleted folders still exist inside the new layout."""
+        deleted = getattr(self, "_file_ops_deleted", None)
+        layout = getattr(self, "_file_ops_layout_entries", None)
+        if not deleted or not layout or not content:
             return []
-        gaps = []
+        past_del_re = re.compile(r"(?i)\b(?:deleted|removed|cleaned up|dropped|pruned)\b")
+        issues: list[str] = []
+        for dpath in sorted(deleted):
+            low = dpath.lower()
+            if low in layout:
+                continue
+            esc_path = re.escape(dpath).replace(r"\/", r"[\\/]")
+            pat = re.compile(rf"(?i)(?:[\\/]|(?:^|\s)(?:├──|└──|▸)\s*){esc_path}[\\/]")
+            for ln in content.splitlines():
+                if past_del_re.search(ln):
+                    continue
+                if pat.search(ln):
+                    issues.append(
+                        f"your summary lists '{dpath}/' as existing in the final layout, but '{dpath}' was deleted and is not in Result layout"
+                    )
+                    break
+        return issues
+
+    def _completion_gaps(self) -> list[str]:
+        """Generic completion check, used before accepting a final answer after edits or file_ops."""
+        gaps: list[str] = []
+        if getattr(self, "_file_ops_failed", 0) > 0:
+            gaps.append(
+                f"the last file_ops call had {self._file_ops_failed} failed operation(s) — verify whether anything was missed or needs retrying"
+            )
+        if getattr(self, "_file_ops_checks", None):
+            gaps.extend(c.removeprefix("[check] ").strip() for c in self._file_ops_checks[:4])
+        if not self.ledger.did_edit:
+            return gaps
         comp = missing_companions(getattr(self.ws, "root", None), list(self.ledger.edit_paths))
         if comp:
             gaps.append("companion files of what you edited are unchanged: " + ", ".join(comp)
@@ -3148,13 +3361,21 @@ class LiveSession:
         self.ledger.search_nudge = ""
         t0 = time.time()
         # Avoid thread-pool dispatch for instant non-interactive permission checks
-        if (tool.read_only or self.perms.mode == "yolo" or tool.name in self.perms.always
+        _always_ok = (
+            self.perms.is_always_allowed(tool.name)
+            if hasattr(self.perms, "is_always_allowed")
+            else (tool.name in self.perms.always)
+        )
+        if (tool.read_only or self.perms.mode == "yolo" or _always_ok
                 or (tool.name == "run_command" and A.command_is_safe(args.get("command", "")))
                 or (self.perms.mode == "auto-edit" and tool.name in A.EDIT_TOOLS)):
             ok, why = True, ""
         else:
             ok, why = await asyncio.to_thread(self.perms.check, tool, args)
         if not ok:
+            denied_set = getattr(self, "_denied_calls", None)
+            if isinstance(denied_set, set):
+                denied_set.add(call_id)
             self._call_digests[call_id] = self.ledger.record(name, args, why, True, ran=False)
             self.emit({"type": "tool_result", "id": call_id, "name": name, "content": why, "status": "denied", "ms": 0})
             return why, False
@@ -3192,12 +3413,23 @@ class LiveSession:
         text = self._shape(name, args, text)
         if name == "run_command":
             cmd = str(args.get("command") or "")
-            text = trim_command_output(cmd, text, verify=bool(_VERIFY_CMD.search(cmd)) and not is_explore_command(cmd))
+            is_verify_cmd = bool(_VERIFY_CMD.search(cmd)) and not is_explore_command(cmd)
+            if is_err and is_verify_cmd:
+                self._verify_state = "failed"
+            text = trim_command_output(cmd, text, verify=is_verify_cmd)
             text = self._feed_errors(args, text)
+        if name == "glob" and not is_err and getattr(self, "_prompt_host_dirs", None):
+            host_hint = ", ".join(self._prompt_host_dirs[:2])
+            note = (f"[harness] Note: glob searches only the workspace repo, NOT {host_hint}. "
+                    f"Use [auto-listing] above or list_dir(path={self._prompt_host_dirs[0]!r}) and file_ops(base_dir={self._prompt_host_dirs[0]!r}).")
         if note:
             text = note + "\n" + text
         if nudge:
             text = nudge + "\n" + text
+        # Capture untruncated output BEFORE spilling/truncation so structured state & dedup hashes see the full text.
+        raw_text = text
+        if name == "file_ops":
+            self._record_file_ops_state(raw_text, is_err=is_err)
         # read_file is already bounded by AGENT_READ_CHARS with explicit offset pagination in mcp.py.
         # Give list_dir and run_command generous line-boundary inline caps so 60-80 line listings never spill 4 lines short.
         if name == "list_dir":
@@ -3212,8 +3444,8 @@ class LiveSession:
             handle = self.ws.spill(name, text)
             spilled_handle = handle
             total_lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
-            if name == "run_command" and total_lines > 12:
-                # Head + tail preview so large command outputs immediately expose both start and end.
+            if name in ("run_command", "file_ops") and total_lines > 12:
+                # Head + tail preview so large command/file_ops outputs expose both start and tail (ERR/Result layout/[check]).
                 head_cap = int(eff_limit * 0.65)
                 tail_cap = int(eff_limit * 0.25)
                 h_cut = text.rfind("\n", 0, head_cap)
@@ -3245,14 +3477,14 @@ class LiveSession:
                         f"\n[truncated: showed lines 1-{shown_lines} of {total_lines}; full output saved at {handle}. "
                         f"Call read_file(path={handle!r}, offset={spilled_next_offset}) to see the rest — do NOT use type/cat.]"
                     )
-        # Burst-wide duplicate large-output guard (survives compaction!): hash the first 400 chars
-        # so identical outputs are never repeated into context even after earlier events were [cleared].
+        # Burst-wide duplicate large-output guard (survives compaction!): hash the FULL untruncated output
+        # + tool name so distinct long outputs sharing a prefix are never falsely collapsed.
         deduped_out = False
         seen_heads = getattr(self, "_seen_output_heads", None)
         if not isinstance(seen_heads, dict):
             seen_heads = self._seen_output_heads = {}
-        if not is_err and len(text) > 800 and name in ("run_command", "list_dir", "glob", "grep"):
-            head_hash = hashlib.sha1(text[:400].encode("utf-8", errors="ignore")).hexdigest()[:16]
+        if not is_err and len(raw_text) > 800 and name in ("run_command", "list_dir", "glob", "grep"):
+            head_hash = hashlib.sha1(f"{name}\0{raw_text}".encode("utf-8", errors="ignore")).hexdigest()[:16]
             prev_hit = seen_heads.get(head_hash)
             if prev_hit is not None:
                 deduped_out = True
@@ -3267,11 +3499,17 @@ class LiveSession:
             else:
                 seen_heads[head_hash] = (spilled_handle, spilled_next_offset)
         # Clear burst read/output dedup caches after an actual disk mutation so verification reads still work.
-        if not is_err and (
-            name in ("edit_file", "write_file")
-            or (name == "file_ops" and "(0 changed)" not in (text or ""))
-            or (name == "run_command" and not A.command_is_safe(str(args.get("command") or "")) and not is_explore_command(str(args.get("command") or "")))
-        ):
+        did_file_ops_change = (name == "file_ops" and not is_err and "(0 changed)" not in raw_text)
+        did_clean_eff_cmd = False
+        if name == "run_command" and not is_err:
+            _cmd_s = str(args.get("command") or "")
+            _m_ec = _EXIT_RE.search(raw_text)
+            _ec_ok = (_m_ec is None) or (int(_m_ec.group(1)) == 0)
+            if _ec_ok and _cmd_s and not A.command_is_safe(_cmd_s) and not is_explore_command(_cmd_s):
+                did_clean_eff_cmd = True
+                self._file_ops_checks = []
+                self._file_ops_failed = 0
+        if (not is_err and name in ("edit_file", "write_file")) or did_file_ops_change or did_clean_eff_cmd:
             call_counts.clear()
             seen_heads.clear()
         self._call_digests[call_id] = self.ledger.record(name, args, text, is_err)
@@ -3283,6 +3521,8 @@ class LiveSession:
                 self.ledger.located = True
                 self.ledger.pending_read = False
                 self.ledger.note_project(project_root_of(root, raw_path))
+        elif name in ("list_dir", "web_search", "web_fetch") and not is_err:
+            self.ledger.located = True
         if name in ("edit_file", "write_file") and not is_err:
             self.ledger.note_project(project_root_of(root, str(args.get("path") or "")))
         if not deduped_out and name in ("grep", "glob") and not is_err and _is_empty_search(name, text):
@@ -3292,8 +3532,8 @@ class LiveSession:
         if not deduped_out and name == "run_command" and is_explore_command(str(args.get("command") or "")) and _is_empty_cmd_search(text):
             text = (text + "\n[harness] The search found nothing: it does not exist yet. "
                     "If the request needs it, create it now instead of searching again.")
-        if name in ("edit_file", "write_file") and not is_err:
-            if self.detector is not None:
+        if (name in ("edit_file", "write_file") and not is_err) or did_file_ops_change:
+            if name in ("edit_file", "write_file") and self.detector is not None:
                 self.detector.note_edit()
             if self._verify_state in ("passed", "failed"):
                 self._verify_state = "stale"
@@ -3370,6 +3610,10 @@ class LiveSession:
                     last_finish=self._last_finish,
                     last_step_kind=self._last_step_kind,
                     efficiency_cap=self.efficiency.think_cap(),
+                    has_auto_listing=bool(getattr(self, "_prompt_host_dirs", None)),
+                    has_pending_checks=bool(
+                        getattr(self, "_file_ops_checks", None) or getattr(self, "_file_ops_failed", 0) > 0
+                    ),
                 )
                 self._last_finish = ""
                 # MSTD-KV: dispatch safe non-search read-only tool calls the millisecond their JSON closes
@@ -3466,7 +3710,7 @@ class LiveSession:
                     err_low = str(result.error).lower()
                     # Auto-recover from context-window overflow (HTTP 400 n_ctx / context exceeded)
                     if ("http 400" in err_low and any(k in err_low for k in ("context", "n_ctx", "exceed", "too long", "prompt is too long"))
-                            and self._ctx_recoveries < 3 and len(self.events) > 1):
+                            and self._ctx_recoveries < 3 and len(self.events) >= 1):
                         self._ctx_recoveries += 1
                         # Calibrate exact _tok_ratio & n_ctx directly from llama-server's error payload if present.
                         m_pt = _CTX_ERR_TOKENS_RE.search(str(result.error))
@@ -3567,17 +3811,22 @@ class LiveSession:
                         self._narration_nudged = True
                         self._append_user("[harness] You described an action but called no tool, so nothing happened. Call the tool now, or say plainly that you cannot.")
                         continue
-                    gaps = self._completion_gaps()
+                    gaps = self._completion_gaps() + self._summary_contradictions(content)
                     self._log({"type": "completion_check", "where": "final", "gaps": gaps, "retry": self._gap_retry})
                     if gaps and self._gap_retry < 1:
                         self._gap_retry += 1
-                        self._append_user("[harness] Not finished yet: " + "; ".join(gaps) + ".")
+                        self._append_user(
+                            "[harness] Verification check found possible issue(s) — fix or explain: "
+                            + "; ".join(gaps)
+                            + "."
+                        )
                         continue
                     final_text = content
                     break
 
                 step_ok = False
                 step_err = False
+                step_cmd_nonzero = False
                 bad_calls = getattr(self, "_bad_calls", set())
                 answered_ids: set[str] = set()
                 step_eff_records: list[tuple[str, bool, bool, bool]] = []
@@ -3593,14 +3842,19 @@ class LiveSession:
                     return t_obj is not None and bool(getattr(t_obj, "read_only", False))
 
                 def _record_tool_event(call_obj: dict, name: str, raw_args: Any, text: str, is_err: bool) -> None:
-                    nonlocal step_ok, step_err, acted
-                    if is_err:
-                        step_err = True
-                    else:
-                        step_ok = True
-                    if name == "write_file" and not is_err and getattr(self, "_rewrite_note", ""):
+                    nonlocal step_ok, step_err, acted, step_cmd_nonzero
+                    denied_set = getattr(self, "_denied_calls", None)
+                    denied = isinstance(denied_set, set) and (call_obj["id"] in denied_set)
+                    if denied:
+                        denied_set.discard(call_obj["id"])
+                    if not denied:
+                        if is_err:
+                            step_err = True
+                        else:
+                            step_ok = True
+                    if not denied and name == "write_file" and not is_err and getattr(self, "_rewrite_note", ""):
                         text = str(text) + self._rewrite_note
-                    if name == "edit_file" and not is_err:
+                    if not denied and name == "edit_file" and not is_err:
                         try:
                             _a = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                             _o = str(_a.get("old_string") or "")
@@ -3612,7 +3866,7 @@ class LiveSession:
                                         "whole file use write_file (half the writing time); to fix errors, edit only the lines named.")
                         except Exception:
                             pass
-                    if not is_err and name in A.EFFECTFUL_TOOLS:
+                    if not denied and not is_err and name in A.EFFECTFUL_TOOLS:
                         acted = True
                     _pth = None
                     if name in ("read_file", "edit_file", "write_file"):
@@ -3623,24 +3877,29 @@ class LiveSession:
                             _pth = None
                     dig = self._call_digests.pop(call_obj["id"], text[:160])
                     answered_ids.add(call_obj["id"])
-                    is_eff = name in ("edit_file", "write_file", "file_ops")
-                    if name == "run_command":
+                    is_eff = (not denied) and name in ("edit_file", "write_file", "file_ops")
+                    if name == "run_command" and not denied:
                         try:
                             _ca = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
                             _cs = str(_ca.get("command") or "")
                         except (json.JSONDecodeError, TypeError, AttributeError):
                             _cs = ""
-                        is_eff = bool(_cs) and not A.command_is_safe(_cs)
-                    low_gain = (
+                        is_eff = bool(_cs) and not A.command_is_safe(_cs) and not is_explore_command(_cs)
+                        m_ec = _EXIT_RE.search(str(text or ""))
+                        if m_ec and int(m_ec.group(1)) != 0:
+                            step_cmd_nonzero = True
+                    low_gain = (not denied) and (
                         bool(is_err)
                         or str(text).startswith("[harness] Identical to the output")
                         or (name in ("grep", "glob") and _is_empty_search(name, text))
                     )
-                    if name == "read_file" and _pth:
+                    if name == "read_file" and _pth and not denied:
                         step_read_paths.append(str(_pth))
                     step_eff_records.append((name, bool(is_err), is_eff, low_gain))
-                    self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text,
-                                        "_meta": {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}})
+                    meta = {"name": name, "digest": dig, "path": _pth, "err": bool(is_err)}
+                    if denied:
+                        meta["denied"] = True
+                    self.events.append({"role": "tool", "tool_call_id": call_obj["id"], "content": text, "_meta": meta})
 
                 async def _await_or_run(bc: dict) -> tuple[str, bool]:
                     cid = bc["id"]
@@ -3717,7 +3976,7 @@ class LiveSession:
                     if c["id"] not in answered_ids:
                         self.events.append({"role": "tool", "tool_call_id": c["id"], "content": "Not run: the user interrupted.",
                                             "_meta": {"name": c["function"]["name"]}})
-                # Task-agnostic efficiency check + throttled freshness stamp (append-only, KV-cache safe).
+                # Task-agnostic efficiency check + post-mutation [verify] cue + throttled freshness stamp.
                 self.efficiency.record_step(step_eff_records, read_paths=step_read_paths)
                 if self.events and self.events[-1].get("role") == "tool":
                     last = self.events[-1]
@@ -3725,6 +3984,29 @@ class LiveSession:
                     ctx_fill = (float(getattr(self, "_last_view_est", 0) or 0) * float(getattr(self, "_tok_ratio", 1.0))) / ctx_sz
                     eff_cue = self.efficiency.check(self._steps_done, ctx_fill=ctx_fill)
                     nudge = ("\n" + eff_cue) if eff_cue else ""
+                    step_names = [c["function"]["name"] for c in calls]
+                    def _ops_of(call_obj: dict) -> list:
+                        try:
+                            ops = (json.loads(call_obj["function"].get("arguments") or "{}")).get("operations")
+                            return ops if isinstance(ops, list) else []
+                        except (json.JSONDecodeError, TypeError, AttributeError):
+                            return []
+
+                    # Inject task-agnostic [verify] thinking cue after substantive mutations (not denied, mkdir-only, or passing tests).
+                    did_real_file_ops = any(
+                        nm == "file_ops" and not err and eff and "(0 changed)" not in str(last.get("content") or "")
+                        for nm, err, eff, _ in step_eff_records
+                    ) and any(
+                        str(o.get("op") or o.get("action") or "").lower() in ("move", "mv", "rename", "ren", "copy", "cp", "delete", "del", "remove", "rm")
+                        for c in calls if c["function"]["name"] == "file_ops"
+                        for o in _ops_of(c) if isinstance(o, dict)
+                    )
+                    did_unverified_edit = (
+                        any(nm in ("edit_file", "write_file") and not err and eff for nm, err, eff, _ in step_eff_records)
+                        and self._verify_state != "passed"
+                    )
+                    if did_real_file_ops or did_unverified_edit:
+                        nudge += _VERIFY_CUE
                     now_m = time.monotonic()
                     stamp = ""
                     if now_m - getattr(self, "_last_stamp_ts", 0.0) >= 60.0:
@@ -3737,11 +4019,13 @@ class LiveSession:
                 elif step_err:
                     self._tool_retry_streak = getattr(self, "_tool_retry_streak", 0) + 1
                 names = [c["function"]["name"] for c in calls]
-                if step_err and not step_ok:
+                if not step_ok and not step_err:
+                    self._last_step_kind = "denied"
+                elif (step_err and not step_ok) or step_cmd_nonzero:
                     self._last_step_kind = "error"
                 elif not step_err and names and all(n == "file_ops" for n in names):
-                    # Drop straight to Tier-0 summary ONLY when file_ops performed real moves/copies/deletes
-                    # (never disable thinking after a mkdir-only prep step!).
+                    # Keep a dedicated Verification Thinking budget after file_ops so the model accurately
+                    # checks Result layout and never misclassifies remaining items or hallucinates paths!
                     did_real_ops = False
                     for c in calls:
                         try:
@@ -3752,16 +4036,16 @@ class LiveSession:
                                 break
                         except Exception:
                             pass
-                    self._last_step_kind = "command_ok" if did_real_ops else "edit_ok"
+                    self._last_step_kind = "file_ops_ok" if did_real_ops else "edit_ok"
                 elif not step_err and names and all(n == "run_command" for n in names):
-                    # Clean effectful shell run (e.g. file organisation / build script): allow fast Tier-0 summary.
+                    # Only mark command_ok when exit code was 0 and the command was an effectful non-explore command.
                     ran_eff = False
                     for c in calls:
                         try:
                             cmd_s = str((json.loads(c["function"].get("arguments") or "{}")).get("command") or "")
                         except Exception:
                             cmd_s = ""
-                        if cmd_s and not A.command_is_safe(cmd_s):
+                        if cmd_s and not A.command_is_safe(cmd_s) and not is_explore_command(cmd_s):
                             ran_eff = True
                             break
                     self._last_step_kind = "command_ok" if ran_eff else "read"
@@ -3923,7 +4207,7 @@ async def live_bridge_main(simulate: bool = False) -> None:
 
     async def _serve_loop(toolbox: Any) -> None:
         perms = A.Permissions(cfg.mode, ask=ask_ui)
-        perms.always |= set(init.get("always_allow") or [])
+        perms.set_settings_always(init.get("always_allow"))
         tb = init.get("think_budget")
         live = LiveSession(cfg, ws, toolbox, perms, on_event=emit,
                            out=lambda s: emit({"type": "log", "message": s}),
@@ -3952,10 +4236,15 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     live.interrupt()
                     break
                 if op in ("turn", "input"):
+                    if op == "turn" and live.worker is not None and not live.worker.done():
+                        emit({"type": "error", "error": "turn already in progress", "turn_id": msg.get("id")})
+                        continue
                     if msg.get("datetime"):
                         live.datetime_block = str(msg["datetime"])
-                    if msg.get("always_allow"):
-                        perms.always |= set(msg["always_allow"])
+                    if "always_allow" in msg:
+                        perms.set_settings_always(msg.get("always_allow"))
+                    if "max_tokens" in msg:
+                        live.cfg.max_tokens = (int(msg["max_tokens"]) if msg["max_tokens"] not in (None, "") else None)
                     if msg.get("think_budget") not in (None, ""):
                         live.think_budget = int(msg["think_budget"])
                     if "no_think" in msg and msg["no_think"] is not None:

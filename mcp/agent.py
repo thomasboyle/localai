@@ -1354,10 +1354,25 @@ def default_ask(name: str, args: dict) -> tuple[str, str]:
 
 class Permissions:
     def __init__(self, mode: str, ask: Callable[[str, dict], tuple[str, str]] = default_ask):
-        self.mode, self.ask, self.always = mode, ask, set()
+        self.mode = mode
+        self.ask = ask
+        self.session_always: set[str] = set()
+        self.settings_always: set[str] = set()
+        self.always: set[str] = set()
+
+    def set_settings_always(self, names: Any) -> None:
+        self.settings_always = {str(n) for n in (names or ()) if n}
+        self.always = self.session_always | self.settings_always
+
+    def is_always_allowed(self, tool_name: str) -> bool:
+        return (
+            tool_name in self.always
+            or tool_name in self.session_always
+            or tool_name in self.settings_always
+        )
 
     def check(self, tool: Tool, args: dict) -> tuple[bool, str]:
-        if tool.read_only or self.mode == "yolo" or tool.name in self.always:
+        if tool.read_only or self.mode == "yolo" or self.is_always_allowed(tool.name):
             return True, ""
         if tool.name == "run_command" and command_is_safe(args.get("command", "")):
             return True, ""
@@ -1367,6 +1382,7 @@ class Permissions:
             return True, ""
         choice, feedback = self.ask(tool.name, args)
         if choice == "a":
+            self.session_always.add(tool.name)
             self.always.add(tool.name)
             return True, ""
         if choice == "y":
@@ -3189,7 +3205,7 @@ async def bridge_main(simulate: bool = False) -> None:
             await session.initialize()
             toolbox, llm = await _load_clients(session, cfg.url, simulate)
             perms = Permissions(cfg.mode, ask=ask_ui)
-            perms.always |= always
+            perms.set_settings_always(always)
             agent = Agent(
                 cfg, ws, llm, toolbox, perms,
                 out=lambda s: _bridge_emit({"type": "log", "message": s}),
@@ -3248,8 +3264,10 @@ async def bridge_main(simulate: bool = False) -> None:
                     continue
                 if msg.get("datetime"):
                     agent.datetime_block = str(msg["datetime"])
-                if msg.get("always_allow"):
-                    perms.always |= set(msg["always_allow"])
+                if "always_allow" in msg:
+                    perms.set_settings_always(msg.get("always_allow"))
+                if "max_tokens" in msg:
+                    agent.cfg.max_tokens = (int(msg["max_tokens"]) if msg["max_tokens"] not in (None, "") else None)
                 busy = True
                 turn_id = msg.get("id") or uuid.uuid4().hex
                 try:

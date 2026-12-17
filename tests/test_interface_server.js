@@ -213,13 +213,91 @@ describe('AgentBridge', () => {
       stdin: { writable: true, write: (chunk) => writes.push(JSON.parse(chunk)) },
     };
     const t0 = Date.now();
-    const p = b.runTurn({ text: 'hello' });
+    const p = b.runTurn({ text: 'hello', maxTokens: 512 });
     assert.equal(writes.length, 1);
+    assert.equal(writes[0].max_tokens, 512);
     const turnId = writes[0].id;
     b._emit({ type: 'done', turn_id: turnId, content: 'hi' });
     const res = await p;
     assert.equal(res.content, 'hi');
     assert.ok(Date.now() - t0 < 30, 'event-driven runTurn should settle without 50ms poll delay');
+  });
+
+  it('rejects concurrent runTurn while a turn is already in progress', async () => {
+    const b = new AgentBridge();
+    const writes = [];
+    b.status.running = true;
+    b.proc = {
+      stdin: { writable: true, write: (chunk) => writes.push(JSON.parse(chunk)) },
+    };
+    const p1 = b.runTurn({ text: 'first' });
+    await assert.rejects(
+      () => b.runTurn({ text: 'second' }),
+      /turn already in progress/,
+    );
+    assert.equal(writes.length, 1);
+    b._emit({ type: 'done', turn_id: writes[0].id, content: 'ok' });
+    await p1;
+  });
+
+  it('rejects pre-aborted signal before writing op: turn', async () => {
+    const b = new AgentBridge();
+    const writes = [];
+    b.status.running = true;
+    b.proc = {
+      stdin: { writable: true, write: (chunk) => writes.push(JSON.parse(chunk)) },
+    };
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () => b.runTurn({ text: 'hello', signal: ac.signal }),
+      /aborted/,
+    );
+    assert.equal(writes.length, 0);
+    assert.equal(b._turnBusy, false);
+  });
+
+  it('isolates stale child process exit so it does not clobber replacement process', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(__dirname, '.tmp-bridge-'));
+    const fakeAgent = path.join(tmpDir, 'fake_agent.js');
+    fs.writeFileSync(fakeAgent, [
+      'process.stdout.write(JSON.stringify({ type: "bridge_hello", live: true }) + "\\n");',
+      'let buf = "";',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (c) => {',
+      '  buf += c;',
+      '  if (buf.includes("\\n")) {',
+      '    process.stdout.write(JSON.stringify({ type: "ready", tools: ["read_file"], live: true }) + "\\n");',
+      '  }',
+      '});',
+      'setInterval(() => {}, 1000);',
+    ].join('\n'), 'utf8');
+    const b = new AgentBridge();
+    try {
+      await b.start({
+        pythonPath: process.execPath,
+        agentPath: fakeAgent,
+        url: 'http://127.0.0.1:8081/v1',
+        ctx: 8192,
+      });
+      assert.equal(b.status.url, 'http://127.0.0.1:8081/v1');
+      assert.equal(b.status.ctx, 8192);
+      const oldProc = b.proc;
+      const replacement = { stdin: { writable: true, write() {} }, exitCode: null, once() {}, kill() {} };
+      const errors = [];
+      b.onEvent((ev) => { if (ev.type === 'error') errors.push(ev); });
+      b.proc = replacement;
+      const exited = new Promise((resolve) => oldProc.once('exit', resolve));
+      oldProc.kill();
+      await exited;
+      assert.equal(b.proc, replacement);
+      assert.equal(b.status.running, true);
+      assert.equal(errors.length, 0);
+    } finally {
+      b.proc = null;
+      b._unwatch();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

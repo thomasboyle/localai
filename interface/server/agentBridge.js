@@ -49,6 +49,8 @@ class AgentBridge {
       error: null,
       serverPath: null,
       agentPath: null,
+      url: null,
+      ctx: null,
       simulate: false,
       live: false,
       tools: [],
@@ -128,6 +130,8 @@ class AgentBridge {
       pythonPath: py,
       serverPath: opts.serverPath || path.join(path.dirname(agent), 'mcp.py'),
       agentPath: agent,
+      url: opts.url || null,
+      ctx: opts.ctx != null ? Number(opts.ctx) : null,
       simulate: Boolean(opts.simulate),
       live: true,
       tools: [],
@@ -135,7 +139,7 @@ class AgentBridge {
     this.buf = '';
     this._ready = null;
     this._turnBusy = false;
-    this.proc = spawn(py, args, {
+    const proc = spawn(py, args, {
       cwd: path.dirname(agent),
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -145,7 +149,9 @@ class AgentBridge {
         AI_WORKSPACE: opts.workdir || process.env.AI_WORKSPACE || path.resolve(path.dirname(agent), '..'),
       },
     });
-    this.proc.on('error', (err) => {
+    this.proc = proc;
+    proc.on('error', (err) => {
+      if (this.proc !== proc) return;
       this.status.running = false;
       this.status.live = false;
       this.status.error = String(err.message || err);
@@ -155,15 +161,20 @@ class AgentBridge {
       for (const w of this._readyWaiters) w.reject(err);
       this._readyWaiters = [];
     });
-    this.proc.stdin.on('error', () => {});
-    this.proc.stdout.setEncoding('utf8');
-    this.proc.stderr.setEncoding('utf8');
-    this.proc.stdout.on('data', (chunk) => this._onStdout(chunk));
-    this.proc.stderr.on('data', (chunk) => {
+    proc.stdin.on('error', () => {});
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      if (this.proc !== proc) return;
+      this._onStdout(chunk);
+    });
+    proc.stderr.on('data', (chunk) => {
+      if (this.proc !== proc) return;
       const s = String(chunk);
       if (s.trim()) console.log('[agent bridge stderr]', s.slice(0, 500));
     });
-    this.proc.on('exit', (code) => {
+    proc.on('exit', (code) => {
+      if (this.proc !== proc) return;
       this.status.running = false;
       this.status.live = false;
       this.status.error = `exited ${code}`;
@@ -314,13 +325,38 @@ class AgentBridge {
     try { this._write({ op: 'shutdown' }); } catch { /* */ }
     const p = this.proc;
     this.proc = null;
-    await new Promise((resolve) => {
-      const t = setTimeout(() => {
-        try { p.kill(); } catch { /* */ }
-        resolve();
-      }, 2000);
-      p.on('exit', () => { clearTimeout(t); resolve(); });
-    });
+    if (p.exitCode === null) {
+      await new Promise((resolve) => {
+        let done = false;
+        let killWait = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          if (killWait) clearTimeout(killWait);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          if (process.platform === 'win32' && p.pid) {
+            try {
+              const killer = spawn('taskkill', ['/T', '/F', '/PID', String(p.pid)], {
+                windowsHide: true,
+                stdio: 'ignore',
+              });
+              killer.on('error', () => { try { p.kill(); } catch { /* */ } });
+            } catch {
+              try { p.kill(); } catch { /* */ }
+            }
+          } else {
+            try { p.kill('SIGKILL'); } catch {
+              try { p.kill(); } catch { /* */ }
+            }
+          }
+          killWait = setTimeout(finish, 300);
+        }, 2000);
+        p.once('exit', finish);
+      });
+    }
     this.status.running = false;
     this.status.live = false;
     this.status.tools = [];
@@ -388,8 +424,10 @@ class AgentBridge {
    * Run one user turn. emit(ev) receives harness SSE-shaped events.
    * No silent fallback — failures throw.
    */
-  async runTurn({ text, datetime, alwaysAllow, thinkBudget, noThink, sampling, chatId, history, emit, signal }) {
+  async runTurn({ text, datetime, alwaysAllow, thinkBudget, noThink, maxTokens, sampling, chatId, history, emit, signal }) {
     if (!this.status.running) throw new Error('agent bridge not running');
+    if (this._turnBusy) throw new Error('turn already in progress');
+    if (signal && signal.aborted) throw new Error('aborted');
     const turnId = randomUUID();
     let settled = false;
     let interrupted = false;
@@ -436,8 +474,7 @@ class AgentBridge {
       abortTimer = setTimeout(() => finishErr('aborted'), 15000);
     };
     if (signal) {
-      if (signal.aborted) abort();
-      else signal.addEventListener('abort', abort, { once: true });
+      signal.addEventListener('abort', abort, { once: true });
     }
     this._turnBusy = true;
     try {
@@ -451,6 +488,7 @@ class AgentBridge {
       };
       if (thinkBudget != null && thinkBudget !== '') turnMsg.think_budget = thinkBudget;
       if (typeof noThink === 'boolean') turnMsg.no_think = noThink;
+      if (maxTokens != null && maxTokens !== '') turnMsg.max_tokens = Number(maxTokens);
       if (sampling && typeof sampling === 'object') turnMsg.sampling = sampling;
       if (chatId) turnMsg.chat_id = String(chatId);
       if (Array.isArray(history)) turnMsg.history = history;

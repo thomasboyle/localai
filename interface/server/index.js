@@ -80,11 +80,16 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     ? localPython : s.mcp_python_path || 'python';
   const agentPath = s.mcp_agent_path || path.join(REPO_ROOT, 'mcp', 'agent.py');
   const serverPath = s.mcp_server_path || path.join(path.dirname(agentPath), 'mcp.py');
+  const port = (llama.state && llama.state.port) || s.llama_port || 8081;
+  const url = 'http://127.0.0.1:' + port + '/v1';
+  const ctx = s.context_size || 8192;
   if (
     agentBridge.status.running &&
     agentBridge.status.pythonPath === pythonPath &&
     agentBridge.status.agentPath === agentPath &&
     agentBridge.status.serverPath === serverPath &&
+    agentBridge.status.url === url &&
+    Number(agentBridge.status.ctx) === Number(ctx) &&
     Boolean(agentBridge.status.simulate) === Boolean(simulate) &&
     agentBridge.status.live &&
     !agentBridge.stale()
@@ -93,7 +98,6 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
   }
   if (agentBridge.status.running) await agentBridge.stop();
   const workdir = process.env.AI_WORKSPACE || REPO_ROOT;
-  const port = (llama.state && llama.state.port) || s.llama_port || 8081;
   const alwaysAllow = Object.entries(s.mcp_always_allow || {})
     .filter(([, v]) => v)
     .map(([k]) => k);
@@ -102,8 +106,8 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     serverPath,
     agentPath,
     workdir,
-    url: 'http://127.0.0.1:' + port + '/v1',
-    ctx: s.context_size || 8192,
+    url,
+    ctx,
     mode: 'ask',
     alwaysAllow,
     datetime: buildDatetimeBlock(),
@@ -274,12 +278,14 @@ async function handleApi(req, res, url) {
     let payload;
     try { payload = JSON.parse(raw.toString('utf8')); } catch { return sendJson(res, 400, { error: 'bad json' }); }
     if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    if (agentBridge._turnBusy) return sendJson(res, 409, { error: 'turn already in progress' });
     const simulate = Boolean(payload.simulate) || Boolean(settings.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
     try {
       await ensureAgentBridge(settings, { simulate });
     } catch (e) {
       return sendJson(res, 500, { error: 'agent harness start failed: ' + e.message, status: agentBridge.status });
     }
+    if (agentBridge._turnBusy) return sendJson(res, 409, { error: 'turn already in progress' });
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -287,7 +293,13 @@ async function handleApi(req, res, url) {
     });
     const write = (obj) => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch {} };
     const ac = new AbortController();
-    req.on('close', () => { try { ac.abort(); } catch { /* */ } });
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        try { ac.abort(); } catch { /* */ }
+      }
+    });
+    let emittedDone = false;
+    let emittedError = false;
     try {
       let messages = payload.messages || [];
       const chatId = payload.chat_id ? String(payload.chat_id) : null;
@@ -299,14 +311,14 @@ async function handleApi(req, res, url) {
         const bridged = await prhVision.applyPrhImageBridge(messages, settings, { visionLoaded });
         messages = bridged.messages;
       } catch (e) {
+        emittedError = true;
         write({ type: 'error', error: String(e.message || e) });
-        res.end();
         return;
       }
       const textMsg = lastUserText(messages);
       if (!textMsg.trim()) {
+        emittedError = true;
         write({ type: 'error', error: 'no user message' });
-        res.end();
         return;
       }
       const alwaysAllow = Object.entries(settings.mcp_always_allow || {})
@@ -316,8 +328,6 @@ async function handleApi(req, res, url) {
       const thinkBudget = payload.thinking_level != null && String(payload.thinking_level) !== ''
         ? budgetFor(payload.thinking_level)
         : undefined;
-      let emittedDone = false;
-      let emittedError = false;
       const emitOnce = (ev) => {
         if (ev && ev.type === 'done') {
           if (emittedDone) return;
@@ -333,6 +343,7 @@ async function handleApi(req, res, url) {
         alwaysAllow,
         thinkBudget,
         noThink: settings.reasoning === 'off',
+        maxTokens: payload.max_tokens ?? settings.max_tokens,
         sampling: samplingFromSettings(settings),
         chatId,
         history: chatId ? historyBeforeLastUser(messages) : undefined,
@@ -344,10 +355,12 @@ async function handleApi(req, res, url) {
       }
     } catch (e) {
       if (!emittedError) {
+        emittedError = true;
         write({ type: 'error', error: String(e.message || e) });
       }
+    } finally {
+      if (!res.writableEnded && !res.destroyed) res.end();
     }
-    res.end();
     return;
   }
 

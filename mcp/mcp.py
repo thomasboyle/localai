@@ -28,12 +28,14 @@ import re
 import os
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
 import threading
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
@@ -1191,61 +1193,124 @@ def edit_file(
     return f"Edited {_rel(p)}: replaced {count if replace_all else 1} occurrence(s){copy_note}." + _lint(p)
 
 
+def _samefile_safe(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def _resolve_fs_path(raw: str, base: Path | None = None) -> Path:
-    """Resolve a workspace-relative, base-relative, or absolute host path for file_ops (forbids .agent)."""
+    """Resolve a workspace-relative, base-relative, or absolute host path for file_ops (forbids .agent).
+    Resolves only the parent directory so symlinks at the final path component are preserved."""
     s = (raw or "").strip().strip('"').strip("'")
     if not s:
         raise ToolError("Empty path in file_ops.")
     if _is_absolute(s):
-        p = Path(_expand_host_path(s))
-        try:
-            p = p.resolve()
-        except OSError:
-            p = Path(_expand_host_path(s))
-        if not p.exists() and re.match(r"(?i)^[a-z]:", s) and any(ch in s for ch in "\t\n\r\b\f"):
+        raw_p = Path(_expand_host_path(s))
+        if (not raw_p.exists() and not raw_p.is_symlink()
+                and re.match(r"(?i)^[a-z]:", s) and any(ch in s for ch in "\t\n\r\b\f")):
             repaired = Path(_expand_host_path(s.translate(_WIN_CTRL_MAP)))
-            try:
-                repaired = repaired.resolve()
-            except OSError:
-                pass
-            if repaired.exists() or repaired.parent.exists():
-                p = repaired
+            if repaired.exists() or repaired.is_symlink() or repaired.parent.exists():
+                raw_p = repaired
     else:
         anchor = base if base is not None else ROOT
-        p = (anchor / s).resolve()
+        raw_p = anchor / s
+    norm = Path(os.path.normpath(str(raw_p)))
+    if norm == norm.parent or not norm.name:
+        try:
+            p = norm.resolve()
+        except OSError:
+            p = norm
+    else:
+        try:
+            p = norm.parent.resolve() / norm.name
+        except OSError:
+            p = norm
     try:
-        if p.relative_to(ROOT).parts[:1] == (".agent",):
-            raise ToolError("The .agent folder is managed by the harness and cannot be modified.")
-    except ValueError:
-        pass
+        parent_res = p.parent.resolve()
+    except OSError:
+        parent_res = p.parent
+    for cand in (p, parent_res):
+        try:
+            if cand.relative_to(ROOT).parts[:1] == (".agent",):
+                raise ToolError("The .agent folder is managed by the harness and cannot be modified.")
+        except ValueError:
+            pass
     return p
 
 
-def _guard_non_root(p: Path, op: str) -> None:
+def _guard_non_root(p: Path, op: str, protected: tuple[Path | None, ...] = ()) -> None:
     if p == p.parent:
         raise ToolError(f"Refusing to {op} filesystem/drive root '{p}'.")
+    targets: list[tuple[str, Path]] = [("workspace root", ROOT)]
     try:
-        if p == Path.home().resolve():
-            raise ToolError(f"Refusing to {op} home directory '{p}'.")
+        targets.append(("home directory", Path.home().resolve()))
     except OSError:
         pass
+    for b in protected:
+        if b is not None:
+            targets.append(("base directory", b))
+    p_norm = os.path.normcase(str(p))
+    p_res = None
+    if not p.is_symlink():
+        try:
+            p_res = os.path.normcase(str(p.resolve()))
+        except OSError:
+            p_res = None
+    for label, t in targets:
+        try:
+            t_res = t.resolve()
+        except OSError:
+            t_res = t
+        for anc in (t_res, *t_res.parents):
+            anc_norm = os.path.normcase(str(anc))
+            if p_norm == anc_norm or (p_res is not None and p_res == anc_norm):
+                if anc == t_res:
+                    raise ToolError(f"Refusing to {op} {label} '{p}'.")
+                raise ToolError(f"Refusing to {op} ancestor '{p}' of {label} '{t_res}'.")
 
 
-def _merge_dir_into(src: Path, dst: Path) -> None:
+def _is_same_or_descendant(src: Path, dst: Path) -> bool:
+    """True when `dst` is `src` itself or lies strictly inside `src`."""
+    s_norm = os.path.normcase(str(src))
+    if os.path.normcase(str(dst)) == s_norm:
+        return True
+    for anc in dst.parents:
+        if os.path.normcase(str(anc)) == s_norm:
+            return True
+    return False
+
+
+def _preflight_merge_collisions(src: Path, dst: Path) -> None:
+    """Recursively check for file/type collisions before mutating any child during merge or copy."""
+    for child in src.iterdir():
+        target = dst / child.name
+        if not (target.exists() or target.is_symlink()):
+            continue
+        if child.is_dir() and not child.is_symlink() and target.is_dir() and not target.is_symlink():
+            _preflight_merge_collisions(child, target)
+        else:
+            raise FileExistsError(f"Destination already exists: {target}")
+
+
+def _merge_dir_into(src: Path, dst: Path, *, _preflighted: bool = False) -> None:
     """Move all entries from directory `src` into existing directory `dst`, then remove empty `src`."""
+    if _is_same_or_descendant(src, dst):
+        raise ToolError(f"Cannot merge directory '{src}' into itself or its descendant '{dst}'.")
+    if not _preflighted:
+        if dst.exists() and dst.is_dir() and not dst.is_symlink():
+            _preflight_merge_collisions(src, dst)
     dst.mkdir(parents=True, exist_ok=True)
     for child in list(src.iterdir()):
         target = dst / child.name
-        if child.is_dir() and target.is_dir():
-            _merge_dir_into(child, target)
-        elif target.exists():
+        if child.is_dir() and not child.is_symlink() and target.is_dir() and not target.is_symlink():
+            _merge_dir_into(child, target, _preflighted=True)
+        elif target.exists() or target.is_symlink():
             raise FileExistsError(f"Destination already exists: {target}")
         else:
             shutil.move(str(child), str(target))
-    try:
-        src.rmdir()
-    except OSError:
-        pass
+    src.rmdir()
 
 
 _FILE_OPS_SCHEMA = {
@@ -1262,13 +1327,15 @@ _FILE_OPS_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["mkdir", "move", "copy", "delete"]},
+                    "op": {"type": "string", "description": "mkdir, move, copy, or delete (aliases mv/rename/cp/rm/del/md accepted)"},
+                    "action": {"type": "string"},
                     "src": {"type": "string"},
                     "dst": {"type": "string"},
                     "path": {"type": "string"},
                     "recursive": {"type": "boolean"},
+                    "overwrite": {"type": "boolean"},
+                    "merge": {"type": "boolean"},
                 },
-                "required": ["op"],
             },
         },
     },
@@ -1276,23 +1343,171 @@ _FILE_OPS_SCHEMA = {
 }
 
 
-def _compact_post_layout(folder: Path, max_chars: int = 900) -> str:
-    """Compact 2-level post-op layout summary so the model sees the verified result with 0 extra calls."""
+_META_DIR_RE = re.compile(r"(?i)^_?(?:meta|metadata|notes|info|subtitles?|subs|temp|tmp|misc)$")
+_MOVIES_DIR_RE = re.compile(r"(?i)^(?:movies?|films?|single[\s._-]*movies?)$")
+_SERIES_DIR_RE = re.compile(r"(?i)^(?:series|tv(?:[\s._-]*shows?)?|shows?)$")
+_EPISODIC_NAME_RE = re.compile(r"(?i)(?:^|[\s._\-\(\[])(?:s\d{1,2}(?:e\d{1,2})?|season[\s._-]?\d+|\d{1,2}x\d{2})(?:[\s._\-\)\]]|$)")
+_FILMS_NAME_RE = re.compile(r"(?i)(?:^|[\s._\-\(\[])(?:films?|movies?)(?:[\s._\-\)\]]|$)")
+_VIDEO_EXTS = frozenset({".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm", ".flv"})
+_LEFTOVER_MEDIA_DIR_RE = re.compile(
+    r"(?i)(?:[\(\[\.](?:19|20)\d{2}(?:[\)\]\.]|$)|\b(?:1080p|2160p|720p|480p|bluray|webrip|web-dl|remux|season\s*\d+|s\d{1,2}(?:e\d{1,2})?)\b)"
+)
+_RELEASE_PARENT_RE = re.compile(
+    r"(?i)(?:(?:19|20)\d{2}|1080p|2160p|720p|480p|bluray|webrip|web-dl|remux|x264|x265|hevc|h\.?264|h\.?265)"
+)
+
+
+_GENERIC_BUCKET_NAMES = frozenset({
+    "collections", "collection", "single movies", "single", "movies", "movie", "films", "film",
+    "series", "tv", "tv shows", "shows", "misc", "other", "unsorted", "downloads", "temp", "tmp",
+    "_meta", "meta", "metadata", "archive", "new", "incoming", "videos", "media",
+})
+
+
+def _audit_file_ops_layout(
+    folder: Path,
+    dst_dirs: set[str],
+    moved_pairs: list[tuple[Path, Path]] | None = None,
+) -> list[str]:
+    """Fast, bounded, task-agnostic post-op sanity check catching common organisation mistakes:
+    subfolders moved out of named parent groups into generic buckets, and (only when media files
+    or media folders are involved) video files dumped into _meta, episodic folders inside Movies/,
+    Films/ inside Series/, or unmoved media items left loose at folder root."""
+    if not folder.is_dir():
+        return []
+    checks: list[str] = []
+    try:
+        with os.scandir(folder) as it:
+            top_entries = sorted(islice(it, 200), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+
+    top_dirs = [e for e in top_entries if e.is_dir(follow_symlinks=False)]
+    top_files = [e for e in top_entries if not e.is_dir(follow_symlinks=False)]
+
+    # Check for named parent groups lost when moving nested SUBDIRECTORIES into a generic bucket.
+    lost_parents: list[str] = []
+    for src_p, dst_p in moved_pairs or ():
+        if not (dst_p.is_dir() and not dst_p.is_symlink()):
+            continue
+        try:
+            rel_s = src_p.relative_to(folder)
+            rel_d = dst_p.relative_to(folder)
+        except ValueError:
+            continue
+        if len(rel_s.parts) >= 2 and len(rel_d.parts) >= 2 and rel_d.parts[0].lower() in _GENERIC_BUCKET_NAMES:
+            orig_parent = rel_s.parts[-2]
+            if orig_parent.lower() not in _GENERIC_BUCKET_NAMES and not _RELEASE_PARENT_RE.search(orig_parent):
+                dst_low = "/".join(rel_d.parts).lower()
+                if orig_parent.lower() not in dst_low:
+                    lost_parents.append(f"{rel_s.as_posix()} -> {rel_d.as_posix()} (lost parent '{orig_parent}')")
+    if lost_parents:
+        checks.append(
+            f"[check] Subfolder(s) moved without their parent group: {'; '.join(lost_parents[:4])} — "
+            "verify whether keeping them grouped under their parent folder is clearer."
+        )
+
+    # Only run media-specific layout checks when the folder or batch actually involves media files or media folders.
+    has_media_top_dir = any(_MOVIES_DIR_RE.match(d.name) or _SERIES_DIR_RE.match(d.name) for d in top_dirs)
+    has_media_top_file = any(Path(f.name).suffix.lower() in _VIDEO_EXTS for f in top_files)
+    has_media_moved = any(
+        (sp.suffix.lower() in _VIDEO_EXTS or dp.suffix.lower() in _VIDEO_EXTS)
+        for sp, dp in (moved_pairs or ())
+    )
+    if not (has_media_top_dir or has_media_top_file or has_media_moved):
+        return checks
+
+    for d in top_dirs:
+        nm = d.name
+        is_meta = bool(_META_DIR_RE.match(nm))
+        is_movies = bool(_MOVIES_DIR_RE.match(nm))
+        is_series = bool(_SERIES_DIR_RE.match(nm))
+        if not (is_meta or is_movies or is_series):
+            continue
+        try:
+            with os.scandir(d.path) as kit:
+                kids = sorted(islice(kit, 100), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        if is_meta:
+            bad_media = []
+            for k in kids:
+                if not k.is_dir(follow_symlinks=False):
+                    ext = Path(k.name).suffix.lower()
+                    try:
+                        sz = k.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        sz = 0
+                    if ext in _VIDEO_EXTS or sz >= 50 * 1024 * 1024:
+                        bad_media.append(k.name)
+            if bad_media:
+                sample = ", ".join(bad_media[:4]) + (f", +{len(bad_media) - 4} more" if len(bad_media) > 4 else "")
+                checks.append(f"[check] '{nm}/' contains {len(bad_media)} video/large file(s) ({sample}) — metadata folders should NOT hold media files; move them to the right media folder.")
+        elif is_movies:
+            episodic = [k.name for k in kids if _EPISODIC_NAME_RE.search(k.name)]
+            if episodic:
+                checks.append(f"[check] '{nm}/' contains episodic/season item(s): {', '.join(episodic[:5])} — move TV shows/seasons to your Series/TV folder.")
+        elif is_series:
+            films = [k.name for k in kids if _FILMS_NAME_RE.search(k.name)]
+            if films:
+                checks.append(f"[check] '{nm}/' contains film/movie item(s): {', '.join(films[:5])} — move films/movies to your Movies folder.")
+
+    # Check for unmoved loose video files or release dirs left at root when >= 2 target category dirs exist.
+    cat_dirs = {d.name.lower() for d in top_dirs if (_MOVIES_DIR_RE.match(d.name) or _SERIES_DIR_RE.match(d.name) or _META_DIR_RE.match(d.name) or d.name.lower() in dst_dirs)}
+    if len(cat_dirs) >= 2:
+        leftover: list[str] = []
+        for f in top_files:
+            if Path(f.name).suffix.lower() in _VIDEO_EXTS:
+                leftover.append(f.name)
+        for d in top_dirs:
+            if d.name.lower() not in cat_dirs:
+                if _LEFTOVER_MEDIA_DIR_RE.search(d.name):
+                    leftover.append(d.name + "/")
+        if leftover:
+            checks.append(f"[check] Still unmoved at root of {folder}/: {', '.join(leftover[:6])} — move them into the right category folder so nothing is left behind.")
+    return checks
+
+
+def _compact_post_layout(folder: Path, max_chars: int = 2200, touched_top: set[str] | None = None) -> str:
+    """Compact bounded 2-level post-op layout showing child names so the model can verify moves with 0 extra calls."""
     if not folder.is_dir():
         return ""
     lines = [f"Result layout ({folder}/):"]
     used = len(lines[0])
     try:
-        top = sorted(os.scandir(folder), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        with os.scandir(folder) as it:
+            top = sorted(islice(it, 150), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
     except OSError:
         return ""
+    _SKIP_HEAVY = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
     for entry in top:
         try:
             is_d = entry.is_dir(follow_symlinks=False)
         except OSError:
             continue
         if is_d:
-            ln = f"  {entry.name}/{_peek_subdir(entry.path, max_scan=100)}"
+            if entry.name in _SKIP_HEAVY and (not touched_top or entry.name.lower() not in touched_top):
+                ln = f"  {entry.name}/ (skipped)"
+            else:
+                capped = False
+                try:
+                    with os.scandir(entry.path) as kit:
+                        raw_kids = list(islice(kit, 101))
+                    if len(raw_kids) > 100:
+                        capped = True
+                        raw_kids = raw_kids[:100]
+                    kids = sorted(raw_kids, key=lambda k: (not k.is_dir(follow_symlinks=False), k.name.lower()))
+                    knames = [(k.name + "/" if k.is_dir(follow_symlinks=False) else k.name) for k in kids]
+                except OSError:
+                    knames = []
+                if not knames:
+                    ln = f"  {entry.name}/ (empty)"
+                elif len(knames) <= 10 and not capped:
+                    ln = f"  {entry.name}/ ({len(knames)}: {', '.join(knames)})"
+                else:
+                    cnt = f"{len(knames)}+" if capped else str(len(knames))
+                    rem = f"+{len(knames) - 8}+ more" if capped else f"+{len(knames) - 8} more"
+                    ln = f"  {entry.name}/ ({cnt}: {', '.join(knames[:8])}, {rem})"
         else:
             ln = f"  {entry.name}"
         if used + len(ln) + 1 > max_chars:
@@ -1315,6 +1530,7 @@ def file_ops(operations: list, base_dir: str = "") -> str:
     done: list[str] = []
     errors: list[str] = []
     changed_count = 0
+    moved_pairs: list[tuple[Path, Path]] = []
     touched_bases: list[Path] = []
     if top_base is not None:
         touched_bases.append(top_base)
@@ -1326,6 +1542,35 @@ def file_ops(operations: list, base_dir: str = "") -> str:
             except ValueError:
                 pass
         return _disp(p)
+
+    # Pre-scan destination paths: if 2+ move/copy ops target the SAME dst (e.g. moving 3 movie folders
+    # to dst="Movies"), OR dst ends with '/' or '\', that dst is unmistakably a container directory —
+    # never let op #1 rename the first source folder to dst!
+    dst_counts: dict[str, int] = {}
+    dst_paths: list[Path] = []
+    container_dsts: set[str] = set()
+    for item in operations:
+        if not isinstance(item, dict):
+            continue
+        rop = str(item.get("op") or item.get("action") or "").strip().lower()
+        if rop not in ("move", "mv", "rename", "ren", "copy", "cp"):
+            continue
+        raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "").strip()
+        if not raw_d:
+            continue
+        raw_ib = str(item.get("base_dir") or item.get("cwd") or "").strip()
+        raw_p = str(item.get("path") or "").strip()
+        ib = _resolve_fs_path(raw_ib) if raw_ib else top_base
+        ob = _resolve_fs_path(raw_p, ib) if (raw_p and not _is_absolute(raw_d)) else ib
+        try:
+            dp = _resolve_fs_path(raw_d, ob)
+        except Exception:
+            continue
+        dk = os.path.normcase(str(dp))
+        dst_counts[dk] = dst_counts.get(dk, 0) + 1
+        dst_paths.append(dp)
+        if dst_counts[dk] >= 2 or raw_d.endswith(("/", "\\")):
+            container_dsts.add(dk)
 
     for idx, item in enumerate(operations, 1):
         if not isinstance(item, dict):
@@ -1356,7 +1601,6 @@ def file_ops(operations: list, base_dir: str = "") -> str:
                 raw_path = str(item.get("path") or "").strip()
                 raw_dst = str(item.get("dst") or item.get("dest") or item.get("target") or "").strip()
                 if raw_path and raw_dst and not _is_absolute(raw_dst):
-                    # Model passed {"op": "mkdir", "path": "D:\\Videos\\Movies", "dst": "Movies"} -> join them!
                     anchor = _resolve_fs_path(raw_path, item_base)
                     touched_bases.append(anchor)
                     p = _resolve_fs_path(raw_dst, anchor)
@@ -1379,41 +1623,104 @@ def file_ops(operations: list, base_dir: str = "") -> str:
                     touched_bases.append(op_base)
                 src = _resolve_fs_path(raw_s, op_base)
                 dst = _resolve_fs_path(raw_d, op_base)
-                _guard_non_root(src, "move")
-                if not src.exists():
+                _guard_non_root(src, "move", (top_base, item_base))
+                if not (src.exists() or src.is_symlink()):
                     hint = ""
                     if op_base is None and not _is_absolute(raw_s):
                         hint = " (Pass full absolute paths in src/dst, or pass base_dir='<target folder>'.)"
                     raise FileNotFoundError(f"Source does not exist: {src}{hint}")
+                # Support case-only renames on case-insensitive filesystems via a unique temp sibling.
+                is_case_only = (
+                    src.parent == dst.parent
+                    and src.name != dst.name
+                    and (
+                        os.path.normcase(str(src)) == os.path.normcase(str(dst))
+                        or ((dst.exists() or dst.is_symlink()) and _samefile_safe(src, dst))
+                    )
+                )
+                if is_case_only:
+                    tmp = src.parent / f".localai_rename_{uuid.uuid4().hex[:8]}_{src.name}"
+                    shutil.move(str(src), str(tmp))
+                    try:
+                        shutil.move(str(tmp), str(dst))
+                    except Exception:
+                        try:
+                            shutil.move(str(tmp), str(src))
+                        except Exception:
+                            pass
+                        raise
+                    changed_count += 1
+                    moved_pairs.append((src, dst))
+                    done.append(f"move {src.name} -> {_fmt(dst, op_base)}")
+                    if not touched_bases:
+                        touched_bases.append(src.parent)
+                    continue
                 if src == dst:
                     done.append(f"skip (same path) {_fmt(src, op_base)}")
                     continue
-                if dst.exists():
-                    if src.is_file() and dst.is_dir():
-                        target = dst / src.name
-                        if target.exists():
-                            raise FileExistsError(f"Destination already exists: {target}")
-                        shutil.move(str(src), str(target))
-                        changed_count += 1
-                        done.append(f"move {src.name} -> {_fmt(target, op_base)}")
-                    elif src.is_dir() and dst.is_dir():
+                src_is_dir = src.is_dir() and not src.is_symlink()
+                dst_is_container = os.path.normcase(str(dst)) in container_dsts
+                dst_is_existing_dir = dst.exists() and dst.is_dir() and not dst.is_symlink()
+                if src_is_dir:
+                    if dst_is_existing_dir or dst_is_container:
                         sub_target = dst / src.name
-                        if item.get("merge") or sub_target.exists():
-                            merged_dst = sub_target if sub_target.exists() else dst
+                        if sub_target == src or ((sub_target.exists() or sub_target.is_symlink()) and _samefile_safe(src, sub_target)):
+                            done.append(f"skip (same path) {_fmt(src, op_base)}")
+                            continue
+                        eff_dst = dst if (item.get("merge") and not (sub_target.exists() or sub_target.is_symlink())) else sub_target
+                    else:
+                        eff_dst = dst
+                    if _is_same_or_descendant(src, dst) or _is_same_or_descendant(src, eff_dst):
+                        raise ToolError(f"Cannot move directory '{_fmt(src, op_base)}' into itself or its descendant '{_fmt(eff_dst, op_base)}'.")
+                    if not (dst.exists() or dst.is_symlink()) and dst_is_container:
+                        dst.mkdir(parents=True, exist_ok=True)
+                        dst_is_existing_dir = True
+                    if dst_is_existing_dir:
+                        sub_target = dst / src.name
+                        if item.get("merge") or sub_target.exists() or sub_target.is_symlink():
+                            merged_dst = sub_target if (sub_target.exists() or sub_target.is_symlink()) else dst
+                            if (merged_dst.exists() or merged_dst.is_symlink()) and not (merged_dst.is_dir() and not merged_dst.is_symlink()):
+                                raise FileExistsError(f"Destination already exists: {merged_dst}")
                             _merge_dir_into(src, merged_dst)
                             changed_count += 1
+                            moved_pairs.append((src, merged_dst))
                             done.append(f"merge {src.name}/ -> {_fmt(merged_dst, op_base)}/")
                         else:
                             shutil.move(str(src), str(sub_target))
                             changed_count += 1
+                            moved_pairs.append((src, sub_target))
                             done.append(f"move {src.name}/ -> {_fmt(sub_target, op_base)}/")
                     else:
-                        raise FileExistsError(f"Destination already exists: {dst}")
+                        if dst.exists() or dst.is_symlink():
+                            raise FileExistsError(f"Destination already exists: {dst}")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(src), str(dst))
+                        changed_count += 1
+                        moved_pairs.append((src, dst))
+                        done.append(f"move {src.name} -> {_fmt(dst, op_base)}")
                 else:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(src), str(dst))
-                    changed_count += 1
-                    done.append(f"move {src.name} -> {_fmt(dst, op_base)}")
+                    if not (dst.exists() or dst.is_symlink()) and dst_is_container:
+                        dst.mkdir(parents=True, exist_ok=True)
+                        dst_is_existing_dir = True
+                    if dst_is_existing_dir:
+                        target = dst / src.name
+                        if target == src or ((target.exists() or target.is_symlink()) and _samefile_safe(src, target)):
+                            done.append(f"skip (same path) {_fmt(src, op_base)}")
+                            continue
+                        if target.exists() or target.is_symlink():
+                            raise FileExistsError(f"Destination already exists: {target}")
+                        shutil.move(str(src), str(target))
+                        changed_count += 1
+                        moved_pairs.append((src, target))
+                        done.append(f"move {src.name} -> {_fmt(target, op_base)}")
+                    else:
+                        if dst.exists() or dst.is_symlink():
+                            raise FileExistsError(f"Destination already exists: {dst}")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(src), str(dst))
+                        changed_count += 1
+                        moved_pairs.append((src, dst))
+                        done.append(f"move {src.name} -> {_fmt(dst, op_base)}")
                 if not touched_bases:
                     touched_bases.append(src.parent)
             elif op == "copy":
@@ -1423,33 +1730,68 @@ def file_ops(operations: list, base_dir: str = "") -> str:
                 op_base = _resolve_fs_path(raw_p, item_base) if (raw_p and (not _is_absolute(raw_s) or not _is_absolute(raw_d))) else item_base
                 src = _resolve_fs_path(raw_s, op_base)
                 dst = _resolve_fs_path(raw_d, op_base)
-                if not src.exists():
+                if not (src.exists() or src.is_symlink()):
                     hint = " (Pass full absolute paths or base_dir='<target folder>'.)" if (op_base is None and not _is_absolute(raw_s)) else ""
                     raise FileNotFoundError(f"Source does not exist: {src}{hint}")
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if src.is_dir():
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                overwrite = item.get("overwrite") is True
+                src_is_dir = src.is_dir() and not src.is_symlink()
+                dst_is_container = os.path.normcase(str(dst)) in container_dsts
+                dst_is_existing_dir = dst.exists() and dst.is_dir() and not dst.is_symlink()
+                if src_is_dir:
+                    target = (dst / src.name) if (dst_is_existing_dir or dst_is_container) else dst
+                    if _is_same_or_descendant(src, dst) or _is_same_or_descendant(src, target):
+                        raise ToolError(f"Cannot copy directory '{_fmt(src, op_base)}' into itself or its descendant '{_fmt(target, op_base)}'.")
+                    if target.exists() or target.is_symlink():
+                        if target.is_dir() and not target.is_symlink():
+                            if not overwrite:
+                                _preflight_merge_collisions(src, target)
+                        else:
+                            raise FileExistsError(f"Destination already exists: {target}")
+                    if not (dst.exists() or dst.is_symlink()) and dst_is_container:
+                        dst.mkdir(parents=True, exist_ok=True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(src, target, dirs_exist_ok=True, symlinks=True)
+                    changed_count += 1
+                    done.append(f"copy {src.name}/ -> {_fmt(target, op_base)}/")
                 else:
-                    target = (dst / src.name) if dst.is_dir() else dst
-                    shutil.copy2(src, target)
-                changed_count += 1
-                done.append(f"copy {src.name} -> {_fmt(dst, op_base)}")
+                    target = (dst / src.name) if (dst_is_existing_dir or dst_is_container) else dst
+                    if target == src or ((target.exists() or target.is_symlink()) and _samefile_safe(src, target)):
+                        raise ToolError(f"Cannot copy '{_fmt(src, op_base)}' onto itself.")
+                    if (target.exists() or target.is_symlink()) and not overwrite:
+                        raise FileExistsError(f"Destination already exists: {target} (pass overwrite=true to replace)")
+                    if not (dst.exists() or dst.is_symlink()) and dst_is_container:
+                        dst.mkdir(parents=True, exist_ok=True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if src.is_symlink():
+                        if target.exists() or target.is_symlink():
+                            target.unlink()
+                        os.symlink(os.readlink(src), target)
+                    else:
+                        shutil.copy2(src, target)
+                    changed_count += 1
+                    done.append(f"copy {src.name} -> {_fmt(target, op_base)}")
+                if not touched_bases:
+                    touched_bases.append(src.parent)
             elif op == "delete":
                 raw_path = str(item.get("path") or "").strip()
                 raw_src = str(item.get("src") or item.get("target") or "").strip()
-                if raw_path and raw_src and not _is_absolute(raw_src):
+                if raw_path and raw_src:
+                    if _is_absolute(raw_src):
+                        raise ToolError("Ambiguous delete arguments: both 'path' and an absolute 'src'/'target' were provided.")
                     p = _resolve_fs_path(raw_src, _resolve_fs_path(raw_path, item_base))
                 else:
                     p = _resolve_fs_path(raw_path or raw_src, item_base)
-                _guard_non_root(p, "delete")
-                if not p.exists():
+                _guard_non_root(p, "delete", (top_base, item_base))
+                if not (p.exists() or p.is_symlink()):
                     done.append(f"skip (already absent) {_fmt(p, item_base)}")
                     continue
-                if p.is_dir():
-                    if item.get("recursive"):
+                if p.is_symlink():
+                    p.unlink()
+                elif p.is_dir():
+                    if item.get("recursive") is True:
                         shutil.rmtree(p)
                     else:
-                        p.rmdir()  # safe: only removes empty directories unless recursive=true
+                        p.rmdir()  # safe: only removes empty directories unless recursive is strictly True
                 else:
                     p.unlink()
                 changed_count += 1
@@ -1458,19 +1800,29 @@ def file_ops(operations: list, base_dir: str = "") -> str:
             errors.append(f"#{idx} ({op}): {e}")
 
     lines = [f"file_ops: {len(done)} succeeded ({changed_count} changed), {len(errors)} failed (of {len(operations)})."]
-    for d in done[:40]:
+    for d in done[:15]:
         lines.append(f"  ok: {d}")
-    if len(done) > 40:
-        lines.append(f"  ... (+{len(done) - 40} more ok)")
+    if len(done) > 15:
+        lines.append(f"  ... (+{len(done) - 15} more ok)")
     for er in errors[:20]:
         lines.append(f"  ERR: {er}")
     if errors and not done:
         raise ToolError("\n".join(lines))
     if changed_count > 0 and not errors and touched_bases:
         summary_dir = top_base if top_base is not None else touched_bases[0]
-        layout = _compact_post_layout(summary_dir)
+        dst_top_names: set[str] = set()
+        for dp in dst_paths:
+            try:
+                rel_p = dp.relative_to(summary_dir)
+                if rel_p.parts:
+                    dst_top_names.add(rel_p.parts[0].lower())
+            except ValueError:
+                pass
+        layout = _compact_post_layout(summary_dir, touched_top=dst_top_names)
         if layout:
             lines.append(layout)
+        for chk in _audit_file_ops_layout(summary_dir, dst_top_names, moved_pairs=moved_pairs):
+            lines.append(chk)
     return "\n".join(lines)
 
 
@@ -1498,38 +1850,77 @@ def _cmd_env() -> dict[str, str]:
 
 _PY_CMD_PREFIX = (
     r'^\s*(?:cd\s+(?:/[dD]\s+)?(?P<cd>"[^"]+"|[^\s&;]+)\s*&&\s*)?'
-    r'(?:(?:"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?))\s+'
+    r'(?P<interp>"[^"]*python[^"]*"|[^\s"]*python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+'
 )
-_PY_INLINE_C_RE = re.compile(
-    _PY_CMD_PREFIX + r'-c\s+(?P<q>["\'])(?P<code>.*)(?P=q)\s*(?:2>&1)?\s*$',
-    re.S | re.I,
-)
+_PY_INLINE_HEAD_RE = re.compile(_PY_CMD_PREFIX + r'-c\s+(?P<q>["\'])', re.S | re.I)
 _PY_HEREDOC_RE = re.compile(
     _PY_CMD_PREFIX + r'-\s*<<-?\s*["\']?(?P<tag>[A-Za-z_]\w*)["\']?\s*\r?\n(?P<code>.*?)\r?\n(?P=tag)\s*$',
     re.S | re.I,
 )
+_BARE_PYTHON_RE = re.compile(r'^(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?$', re.I)
 _WIN_PYTHON3_RE = re.compile(r'(?i)(^|[;&|]\s*)python3(?=\s)')
+
+
+def _resolve_unwrap_cd(cd_raw: str) -> Path | None:
+    cd_s = (cd_raw or "").strip().strip('"').strip("'")
+    if not cd_s:
+        return None
+    cand = Path(_expand_host_path(cd_s))
+    if not _is_absolute(cd_s) and not cand.is_absolute():
+        cand = (ROOT / cand).resolve()
+    else:
+        cand = cand.resolve()
+    if not cand.is_dir():
+        raise ToolError(f"Directory does not exist for cd target: {cd_s}")
+    return cand
+
+
+def _resolve_unwrap_interp(raw_interp: str) -> str:
+    cleaned = (raw_interp or "").strip().strip('"').strip("'")
+    if _BARE_PYTHON_RE.match(cleaned):
+        return sys.executable
+    return cleaned
 
 
 def _unwrap_python_command(command: str) -> tuple[list[str], Path | None] | None:
     """Unwrap `python/python3 -c ...` or `python/python3 - <<'EOF' ... EOF` directly to
-    [sys.executable, '-c', code] so cmd.exe quoting/newlines and WindowsApps stubs never break it."""
-    for rx in (_PY_HEREDOC_RE, _PY_INLINE_C_RE):
-        m = rx.match(command or "")
-        if not m:
+    [interp, '-c', code] so cmd.exe quoting/newlines and WindowsApps stubs never break it.
+    Preserves explicit interpreter paths, validates cd targets, and leaves chained commands to the shell."""
+    cmd = command or ""
+    m = _PY_HEREDOC_RE.match(cmd)
+    if m:
+        cd_dir = _resolve_unwrap_cd(m.group("cd") or "")
+        interp = _resolve_unwrap_interp(m.group("interp"))
+        return [interp, "-c", m.group("code")], cd_dir
+
+    mh = _PY_INLINE_HEAD_RE.match(cmd)
+    if not mh:
+        return None
+    q = mh.group("q")
+    i = mh.end()
+    n = len(cmd)
+    end_idx = -1
+    while i < n:
+        ch = cmd[i]
+        if q == '"' and ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\"):
+            i += 2
             continue
-        code = m.group("code")
-        # For -c "..." wrapped in outer double quotes, unescape \" if present (never touch heredocs).
-        if rx is _PY_INLINE_C_RE and m.group("q") == '"' and '\\"' in code:
-            code = code.replace('\\"', '"')
-        cd_dir: Path | None = None
-        cd_raw = (m.group("cd") or "").strip().strip('"').strip("'")
-        if cd_raw:
-            cand = Path(_expand_host_path(cd_raw))
-            if cand.is_dir():
-                cd_dir = cand
-        return [sys.executable, "-c", code], cd_dir
-    return None
+        if ch == q:
+            end_idx = i
+            break
+        i += 1
+    if end_idx < 0:
+        return None
+    rest = cmd[end_idx + 1:].strip()
+    if rest and rest != "2>&1":
+        # Chained/piped command (&&, ||, ;, |, redirection, or extra args): fall back to native shell.
+        return None
+    code = cmd[mh.end():end_idx]
+    if q == '"' and '\\"' in code:
+        code = code.replace('\\"', '"')
+    cd_dir = _resolve_unwrap_cd(mh.group("cd") or "")
+    interp = _resolve_unwrap_interp(mh.group("interp"))
+    return [interp, "-c", code], cd_dir
 
 
 @_register_tool(SHELL)
@@ -1543,11 +1934,16 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
     popen_cwd: Path = ROOT
     use_shell = True
 
-    unwrapped = _unwrap_python_command(command) if (os.name == "nt" or "<<'" in (command or "") or '<<"' in (command or "")) else None
+    unwrapped = _unwrap_python_command(command)
     if unwrapped is not None:
-        popen_cmd, maybe_cwd = unwrapped
+        argv, maybe_cwd = unwrapped
         if maybe_cwd is not None:
             popen_cwd = maybe_cwd
+        if argv and not os.path.isabs(argv[0]) and ("/" in argv[0] or "\\" in argv[0]):
+            cand_interp = popen_cwd / argv[0]
+            if cand_interp.exists():
+                argv = [str(cand_interp), *argv[1:]]
+        popen_cmd = argv
         use_shell = False
     elif os.name == "nt":
         py3_path = shutil.which("python3", path=env.get("PATH") or env.get("Path") or "") or ""
@@ -1565,8 +1961,7 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
     # pc3w: subprocess.run(timeout=) only kills the shell; a child that keeps the pipes open (a GUI app from
     # `dotnet run`, a dev server) blocked the tool for 340 s in iter_pc3v. Kill the whole tree on timeout.
     # stdin=DEVNULL prevents child processes from inheriting the bridge NDJSON stdin pipe and hanging forever!
-    proc = subprocess.Popen(
-        popen_cmd,
+    popen_kwargs: dict = dict(
         shell=use_shell,
         cwd=popen_cwd,
         env=env,
@@ -1577,23 +1972,44 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
         encoding="utf-8",
         errors="replace",
     )
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(popen_cmd, **popen_kwargs)
     try:
         try:
             so, se = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            so, se = "", ""
             if os.name == "nt":
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+                try:
+                    so, se = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    for h in (proc.stdout, proc.stderr):
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
             else:
-                proc.kill()
-            try:
-                so, se = proc.communicate(timeout=2)
-            except subprocess.TimeoutExpired:   # an orphaned grandchild still holds the pipes: stop waiting
-                so, se = "", ""
-                for h in (proc.stdout, proc.stderr):
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    so, se = proc.communicate(timeout=1)
+                except subprocess.TimeoutExpired:
                     try:
-                        h.close()
-                    except Exception:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
                         pass
+                    try:
+                        so, se = proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        for h in (proc.stdout, proc.stderr):
+                            try:
+                                h.close()
+                            except Exception:
+                                pass
             tail = ((so or "") + (se or "")).strip()[-1500:]
             raise ToolError(f"Command timed out after {timeout}s and was stopped (with any programs it started). "
                             "A command that starts a long-running program (an app window, a server) never finishes here; "
