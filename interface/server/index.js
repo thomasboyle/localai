@@ -15,6 +15,7 @@ const { applyThinkingParams, budgetFor } = require('./reasoning');
 const compaction = require('./compaction');
 const { buildDatetimeBlock } = require('./datetime');
 const { AgentBridge } = require('./agentBridge');
+const prhVision = require('./prhVision');
 const agentBridge = new AgentBridge();
 
 ensureDirs();
@@ -277,10 +278,19 @@ async function handleApi(req, res, url) {
     const ac = new AbortController();
     req.on('close', () => { try { ac.abort(); } catch { /* */ } });
     try {
-      const messages = payload.messages || [];
+      let messages = payload.messages || [];
       const chatId = payload.chat_id ? String(payload.chat_id) : null;
       if (!chatId && userMessageCount(messages) <= 1) {
         try { await agentBridge.reset(); } catch { /* */ }
+      }
+      try {
+        const visionLoaded = Boolean(llama.status().mmprojPath);
+        const bridged = await prhVision.applyPrhImageBridge(messages, settings, { visionLoaded });
+        messages = bridged.messages;
+      } catch (e) {
+        write({ type: 'error', error: String(e.message || e) });
+        res.end();
+        return;
       }
       const textMsg = lastUserText(messages);
       if (!textMsg.trim()) {
@@ -708,6 +718,15 @@ async function proxyChatCompletions(req, res, settings) {
 
   // No system prompt is injected here: agent.py (via /api/v1/agent) owns prompt
   // construction. This proxy is a plain pass-through for non-agent callers.
+
+  try {
+    const visionLoaded = Boolean(llama.status().mmprojPath);
+    const bridged = await prhVision.applyPrhImageBridge(payload.messages, settings, { visionLoaded });
+    if (bridged.bridged) payload.messages = bridged.messages;
+  } catch (e) {
+    const code = e.code === 'PRH_CAPTIONER_MISSING' || e.code === 'VISION_REQUIRED' ? 400 : 502;
+    return sendJson(res, code, { error: String(e.message || e) });
+  }
 
   // Inter-turn compaction for non-MCP chat completions when approaching context_size
   let compactionEvent = null;

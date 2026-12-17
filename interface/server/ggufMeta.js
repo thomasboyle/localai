@@ -532,6 +532,52 @@ function planLoopedMoePlacement(meta, opts = {}) {
 }
 
 /**
+ * When a dense (non-MoE) GGUF fits entirely in free VRAM, skip stock `-ngl auto -fit on`
+ * and launch with `-ngl 999 -fit off` so all layers stay on GPU without fit probing.
+ * Returns null when MoE, looped, VRAM unknown, or the model does not fit.
+ */
+function planDenseFullGpuLaunch(meta, opts = {}) {
+  if (!meta || meta.isMoE) return null;
+  if (meta.loopCount && meta.loopCount > 1) return null;
+
+  const freeVramMib = Number(opts.freeVramMib);
+  if (!Number.isFinite(freeVramMib) || freeVramMib <= 0) return null;
+
+  const ctx = Number(opts.ctx) || 8192;
+  const ctk = opts.ctk || 'f16';
+  const ctv = opts.ctv || 'f16';
+  const ubatchSize = Number(opts.ubatchSize) || 512;
+  const fitTargetMib = Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 256;
+  const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
+  const computeAndDriverMib = Math.round(380 + (Math.min(2048, ubatchSize) / 512) * 50);
+
+  const layout = meta.tensorLayout;
+  let denseNonEmbMib;
+  let embeddingMib;
+  if (layout && (layout.denseNonEmbMib > 0 || layout.totalTensorMib > 0)) {
+    denseNonEmbMib = layout.denseNonEmbMib || 0;
+    embeddingMib = layout.embeddingMib || 0;
+  } else if (opts.fileSizeBytes && opts.fileSizeBytes > 0) {
+    const fileMib = opts.fileSizeBytes / (1024 * 1024);
+    denseNonEmbMib = fileMib * 0.88;
+    embeddingMib = 0;
+  } else {
+    return null;
+  }
+
+  const fullGpuNeedMib = denseNonEmbMib + embeddingMib + kvMib + computeAndDriverMib + fitTargetMib;
+  const safetyMib = Number.isFinite(Number(opts.safetyMib)) ? Number(opts.safetyMib) : 128;
+  if (fullGpuNeedMib + safetyMib > freeVramMib) return null;
+
+  return {
+    fullGpuNeedMib,
+    kvMib,
+    computeAndDriverMib,
+    freeVramMib: Math.round(freeVramMib),
+  };
+}
+
+/**
  * Estimate how many whole MoE layers' experts fit in remaining VRAM after dense+KV.
  * Returns null when not MoE / insufficient meta.
  */
@@ -596,6 +642,7 @@ module.exports = {
   estimateKvMib,
   estimateMoeGpuFit,
   planLoopedMoePlacement,
+  planDenseFullGpuLaunch,
   summarizeModel,
   bytesPerWeightFromName,
   clearCache,

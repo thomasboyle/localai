@@ -44,6 +44,10 @@ const DEFAULTS = {
   mcp_bridge_simulate: false,
   mcp_tools_enabled: {},
   mcp_always_allow: {},
+  // PRH paper (arXiv:2610.39302 Sec 5.1): caption text-only LLMs when no mmproj is loaded.
+  prh_image_bridge: 'auto', // auto | on | off
+  prh_captioner_bundle: null, // path to prh-proof captioner.pt
+  prh_captioner_python: null, // null -> mcp_python_path
 };
 
 let dirsEnsured = false;

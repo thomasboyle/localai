@@ -1513,17 +1513,53 @@ async function persistMessage(msg, targetChatId = state.activeId) {
   return chatId;
 }
 
+async function normalizeImageOrientation(file) {
+  if (!file.type.startsWith('image/') || typeof createImageBitmap !== 'function') return file;
+  try {
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const mime = file.type || 'image/png';
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), mime, 0.92);
+    });
+    return new File([blob], file.name, { type: blob.type || mime });
+  } catch {
+    return file;
+  }
+}
+
 function fileToAttachment(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = reject;
     if (file.type.startsWith('image/')) {
-      reader.onload = () => resolve({ type: 'image', name: file.name, mime: file.type, dataUrl: reader.result });
-      reader.readAsDataURL(file);
-    } else {
-      reader.onload = () => resolve({ type: 'text', name: file.name, mime: file.type || 'text/plain', text: reader.result });
-      reader.readAsText(file);
+      normalizeImageOrientation(file)
+        .then((oriented) => {
+          const r2 = new FileReader();
+          r2.onerror = reject;
+          r2.onload = () => resolve({
+            type: 'image',
+            name: oriented.name,
+            mime: oriented.type,
+            dataUrl: r2.result,
+          });
+          r2.readAsDataURL(oriented);
+        })
+        .catch(reject);
+      return;
     }
+    reader.onload = () => resolve({
+      type: 'text',
+      name: file.name,
+      mime: file.type || 'text/plain',
+      text: reader.result,
+    });
+    reader.readAsText(file);
   });
 }
 

@@ -13,6 +13,7 @@ const ggufMeta = require('../interface/server/ggufMeta');
 const { DEFAULTS } = require('../interface/server/settings');
 const { AgentBridge } = require('../interface/server/agentBridge');
 const presence = require('../interface/server/presence');
+const prhVision = require('../interface/server/prhVision');
 const Markdown = require('../interface/public/markdown');
 const { ThinkSplitter } = require('../interface/public/think-split');
 const { ModelReadyGate } = require('../interface/public/model-ready');
@@ -254,8 +255,19 @@ describe('llama Vulkan launch environment & args', () => {
     }
 
     // Speculative decoding can be opted in via setting or overridden cleanly in extra_args (no mixing).
+    const cudaServer = DEFAULTS.llama_server_path.replace('build-vulkan', 'build-cuda-inkling2');
+    const cudaArgs = llama.buildArgs(
+      { ...DEFAULTS, llama_server_path: cudaServer, vulkan_device: 'Vulkan0' },
+      '/models/m.gguf',
+      null
+    );
+    assert.equal(cudaArgs.includes('--device'), false);
+
     const optInSpecArgs = llama.buildArgs({ ...DEFAULTS, spec_decode: 'ngram-mod' }, '/models/m.gguf', null);
     assert.equal(optInSpecArgs[optInSpecArgs.indexOf('--spec-type') + 1], 'ngram-mod');
+    assert.equal(optInSpecArgs[optInSpecArgs.indexOf('--spec-ngram-mod-n-match') + 1], '12');
+    assert.equal(optInSpecArgs[optInSpecArgs.indexOf('--spec-ngram-mod-n-min') + 1], '3');
+    assert.equal(optInSpecArgs[optInSpecArgs.indexOf('--spec-ngram-mod-n-max') + 1], '6');
 
     const customSpecArgs = llama.buildArgs(
       { ...DEFAULTS, spec_decode: 'ngram-mod', extra_args: ['--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'] },
@@ -330,6 +342,34 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(fullVramArgs[fullVramArgs.indexOf('-ngl') + 1], 'auto');
     assert.equal(fullVramArgs[fullVramArgs.indexOf('-fit') + 1], 'on');
     assert.equal(fullVramArgs.includes('-ot'), false);
+
+    // Dense models that fit in free VRAM use -ngl 999 -fit off + Vulkan throughput flags.
+    const nanbeigeMeta = {
+      layers: 22,
+      embeddingLength: 3072,
+      headCount: 48,
+      headCountKv: 8,
+      keyLength: 128,
+      valueLength: 128,
+      isMoE: false,
+      tensorLayout: {
+        totalTensorMib: 4225.56,
+        embeddingMib: 517.17,
+        denseNonEmbMib: 3708.39,
+        routedExpertsMib: 0,
+      },
+    };
+    const denseFullArgs = llama.buildArgs(
+      { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
+      '/models/Nanbeige4.3-3B-Q8_0.gguf',
+      null,
+      { meta: nanbeigeMeta, freeVramMib: 7200 }
+    );
+    assert.equal(denseFullArgs[denseFullArgs.indexOf('-ngl') + 1], '999');
+    assert.equal(denseFullArgs[denseFullArgs.indexOf('-fit') + 1], 'off');
+    assert.equal(denseFullArgs[denseFullArgs.indexOf('--load-mode') + 1], 'none');
+    assert.equal(denseFullArgs[denseFullArgs.indexOf('--poll') + 1], '100');
+    assert.equal(denseFullArgs[denseFullArgs.indexOf('-b') + 1], '2048');
 
     // Custom ubatch_size / kv_cache_type and explicit extra_args overrides are honored.
     const q8Args = llama.buildArgs(
@@ -886,5 +926,36 @@ describe('settings cache freshness', () => {
       delete process.env.DATA_DIR;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('prhVision (PRH image bridge)', () => {
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+  it('replaces image_url parts with scene text blocks', () => {
+    const msgs = [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'What is this?' },
+        { type: 'image_url', image_url: { url: tinyPng } },
+      ],
+    }];
+    const out = prhVision.replaceImagesWithText(msgs, ['A red square on grass.']);
+    assert.equal(out[0].content.length, 1);
+    assert.equal(out[0].content[0].type, 'text');
+    assert.match(out[0].content[0].text, /What is this\?/);
+    assert.match(out[0].content[0].text, /Scene observation from image/);
+    assert.match(out[0].content[0].text, /red square/);
+  });
+
+  it('refuses text-only models when bridge is off and images are present', async () => {
+    const msgs = [{
+      role: 'user',
+      content: [{ type: 'image_url', image_url: { url: tinyPng } }],
+    }];
+    await assert.rejects(
+      () => prhVision.applyPrhImageBridge(msgs, { prh_image_bridge: 'off' }, { visionLoaded: false }),
+      (e) => e.code === 'VISION_REQUIRED',
+    );
   });
 });

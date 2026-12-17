@@ -4,7 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { DATA } = require('./paths');
-const { readGgufMeta, planLoopedMoePlacement } = require('./ggufMeta');
+const { readGgufMeta, planLoopedMoePlacement, planDenseFullGpuLaunch } = require('./ggufMeta');
 
 const state = {
   child: null,
@@ -295,6 +295,13 @@ async function adoptIfMatching(settings, modelPath) {
   return null;
 }
 
+function inferLlamaBackend(serverPath) {
+  const p = String(serverPath || '').toLowerCase().replace(/\\/g, '/');
+  if (p.includes('cuda') || p.includes('cublas')) return 'cuda';
+  if (p.includes('vulkan')) return 'vulkan';
+  return null;
+}
+
 function isGpuLayersAuto(v) {
   if (v == null || v === '') return true;
   if (typeof v === 'string') {
@@ -345,6 +352,28 @@ function resolveKvCacheTypes(settings, extras = null) {
   const ctk = extrasGetFlagValue(ex, ['-ctk', '--cache-type-k']) || defaultCtk;
   const ctv = extrasGetFlagValue(ex, ['-ctv', '--cache-type-v']) || defaultCtv;
   return { ctk, ctv };
+}
+
+function effectiveSpecType(extras, settings) {
+  const fromExtras = extrasGetFlagValue(extras, ['--spec-type']);
+  if (fromExtras) return fromExtras.trim().toLowerCase();
+  const specDecode = settings.spec_decode == null ? 'none' : String(settings.spec_decode).trim().toLowerCase();
+  if (specDecode && specDecode !== 'none' && specDecode !== 'off' && specDecode !== 'false') return specDecode;
+  return 'none';
+}
+
+/** Nanbeige / dense Vulkan defaults when ngram-mod is enabled (override via extra_args). */
+function appendNgramModDefaults(extras) {
+  const defaults = [
+    [['--spec-ngram-mod-n-match'], '12'],
+    [['--spec-ngram-mod-n-min'], '3'],
+    [['--spec-ngram-mod-n-max'], '6'],
+  ];
+  for (const [names, val] of defaults) {
+    if (!extrasHasFlag(extras, names)) {
+      extras.push(names[0], val);
+    }
+  }
 }
 
 const BOOLEAN_EXTRA_FLAGS = new Set([
@@ -635,8 +664,14 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   if (settings.flash_attn) args.push('-fa', 'on');
 
   let extrasRaw = Array.isArray(settings.extra_args) ? settings.extra_args.slice() : [];
+  const backend = inferLlamaBackend(settings.llama_server_path);
   const vulkanDevice = settings.vulkan_device == null ? 'Vulkan0' : String(settings.vulkan_device).trim();
-  if (vulkanDevice && vulkanDevice.toLowerCase() !== 'auto' && !extrasHasFlag(extrasRaw, ['-dev', '--device'])) {
+  if (
+    backend !== 'cuda'
+    && vulkanDevice
+    && vulkanDevice.toLowerCase() !== 'auto'
+    && !extrasHasFlag(extrasRaw, ['-dev', '--device'])
+  ) {
     args.push('--device', vulkanDevice);
   }
 
@@ -688,6 +723,9 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       extras.push('--spec-type', specDecode);
     }
   }
+  if (effectiveSpecType(extras, settings) === 'ngram-mod') {
+    appendNgramModDefaults(extras);
+  }
 
   // Micro-batch size (default 512 avoids splitting prompts across CPU-offloaded MoE layers).
   let effectiveUb = 512;
@@ -719,6 +757,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   const fittOverride = Number(extrasGetFlagValue(extras, ['-fitt', '--fit-target']));
   const fitTargetMib = Number.isFinite(fittOverride) && fittOverride > 0 ? fittOverride : 256;
   let loopPlan = null;
+  let denseFullGpu = null;
   if (autoNgl && !userHasOt && ggufInfo && freeVramMib != null && freeVramMib > 0) {
     let fileSizeBytes = opts && opts.fileSizeBytes != null ? Number(opts.fileSizeBytes) : null;
     if (fileSizeBytes == null && modelPath) {
@@ -733,6 +772,17 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       fitTargetMib,
       fileSizeBytes,
     });
+    if (!loopPlan && !ggufInfo.isMoE) {
+      denseFullGpu = planDenseFullGpuLaunch(ggufInfo, {
+        freeVramMib,
+        ctx,
+        ctk,
+        ctv,
+        ubatchSize: effectiveUb,
+        fitTargetMib,
+        fileSizeBytes,
+      });
+    }
   }
 
   // Inject / normalize fit policy for auto offload.
@@ -750,6 +800,27 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
           extras[i + 1] = 'off';
         }
       }
+    }
+  } else if (denseFullGpu) {
+    const nglIdx = args.indexOf('-ngl');
+    if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
+    if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
+      extras.push('-fit', 'off');
+    } else {
+      for (let i = 0; i < extras.length; i++) {
+        if ((extras[i] === '-fit' || extras[i] === '--fit') && i + 1 < extras.length) {
+          extras[i + 1] = 'off';
+        }
+      }
+    }
+    if (!extrasHasFlag(extras, ['-lm', '--load-mode'])) {
+      extras.push('--load-mode', 'none');
+    }
+    if (!extrasHasFlag(extras, ['--poll'])) {
+      extras.push('--poll', '100');
+    }
+    if (!extrasHasFlag(extras, ['-b', '--batch-size'])) {
+      extras.push('-b', '2048');
     }
   } else if (autoNgl) {
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
@@ -981,7 +1052,7 @@ async function selectModel(settings, modelPath, mmprojPath) {
       loadGen: gen,
       phase: 'starting',
       percent: 10,
-      message: 'Starting Vulkan llama-server…',
+      message: `Starting ${inferLlamaBackend(serverPath) || 'GPU'} llama-server…`,
     });
     const binDir = path.dirname(serverPath);
     fs.mkdirSync(DATA, { recursive: true });
@@ -999,7 +1070,8 @@ async function selectModel(settings, modelPath, mmprojPath) {
     const vramNote = preLaunchVram
       ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB]`
       : '';
-    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()} [vulkan]${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
+    const backendTag = inferLlamaBackend(serverPath) || 'gpu';
+    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()} [${backendTag}]${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
