@@ -29,6 +29,26 @@ powershell -File D:\C++\LocalAI\interface\scripts\install-autostart.ps1
 powershell -File D:\C++\LocalAI\interface\scripts\uninstall-autostart.ps1
 ```
 
+## Indexed workspace search
+
+The agent can call `grep(pattern="E-102.3", mode="index")` for a literal substring
+such as an error, identifier or phrase. It returns up to eight `path:line:excerpt`
+matches, with the excerpt centred on the hit even on a long line. Use `path`,
+`glob_filter` (e.g. `*.py`) or `ignore_case=true` to refine it, then `read_file`
+at the reported line for context. Patterns must be 3-200 characters on one line.
+Ordinary `grep` still uses regex.
+
+The first lookup builds an in-memory SQLite FTS5 trigram index using `rg --files`
+and the workspace ignore rules. No model, embedding service or on-disk cache is
+needed. Each process reuses the index, checking the inventory after harness writes
+and on the first search after two seconds. Only changed files are reindexed.
+External edits can take up to two seconds to become searchable; cached hits are
+checked before use. Use regular `grep` for a live regex scan.
+
+Requires `rg` and Python with SQLite FTS5 trigram support. Hidden, ignored, binary
+and heavy dependency/model trees are excluded. Files over 16 MiB are skipped with
+a notice. For scopes over 64 MiB or 50,000 files, pass a narrower `path`.
+
 ## Vulkan Inference (`llama.cpp`)
 
 LocalAI runs stock upstream `llama.cpp` `llama-server` with the **Vulkan** backend

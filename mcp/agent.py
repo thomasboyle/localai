@@ -128,7 +128,7 @@ Sources:
 - Actions (create/download/install/delete/run/convert): call tools in the same reply; never claim success without tool proof.
 - Live host (OS/hardware/net/procs): system_info only; never search workspace. Report measured facts + unknowns (ISP/router/peering/cabling), never "best possible".
 - External host folders (~/Downloads, Desktop): list_dir.
-- Workspace code/files: narrow glob/grep/read_file/edit_file/write_file, run_command (builds/tests/git), delegate (read-only repo research).
+- Workspace code/files: grep(mode='index') for literal IDs, error text or phrases; regular grep for regex. Use glob/read_file/edit_file/write_file, run_command (builds/tests/git), delegate (read-only repo research).
 - Public/current facts (news, releases, prices, weather, casts): web_search (web_fetch if thin); zero filesystem calls.
 - Conversation/pasted text: no tools. Combine only needed sources for mixed asks.
 
@@ -143,7 +143,7 @@ Memory & shell:
 - <memory_index> lists persistent notes (unconfirmed = theory to test). Skip recall when empty. Store only durable lessons (error cause/fix, preferences, conventions, traps) — never live tool data or secrets; recall before replacing, cite evidence.
 - Windows cmd.exe (not bash): dir, where, type, mkdir <path> (no -p), rmdir /s /q. Prefer file tools over shell."""
 
-SUBAGENT_PROMPT = """You are a read-only research subagent for LOCAL codebases. Use glob, grep and read_file only. Never modify anything. Never use web tools.
+SUBAGENT_PROMPT = """You are a read-only research subagent for LOCAL codebases. Use glob, grep (mode='index' for literal text) and read_file only. Never modify anything. Never use web tools.
 When done, reply with a concise report (under 200 words): the direct answer, relevant file paths with line numbers, and anything uncertain."""
 
 COMPACT_PROMPT = """You are summarizing an AI coding session so work can continue after the older messages are dropped.

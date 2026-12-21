@@ -220,6 +220,92 @@ def test_mcp_tools_characterization(ws_env):
     assert "WARNING" in m._unix_flag_warning("mkdir -p foo/bar")
 
 
+def test_indexed_grep_finds_literal_in_large_text_without_rescanning(ws_env, monkeypatch):
+    needle = 'ACCT-42.7["beta"] OR #9'
+    path = ws_env / "app" / "records.txt"
+    path.write_bytes(b"ordinary record\r\n" * 30000 + b"x" * 9000 + needle.encode() + b"y" * 9000)
+    (ws_env / ".agent").mkdir()
+    (ws_env / ".agent" / "private.txt").write_text(needle)
+    (ws_env / "app" / "binary").write_bytes(b"\x00" + needle.encode())
+    (ws_env / "node_modules" / "pkg" / "ignored.py").write_text(needle)
+    (ws_env / ".gitignore").write_text("local.txt\n")
+    (ws_env / "local.txt").write_text(needle)
+    m = _load_mod("indexed_grep", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    monkeypatch.setattr(m, "time", types.SimpleNamespace(monotonic=lambda: 100.0))
+    result = m.grep(needle, mode="index")
+    assert result.startswith("app/records.txt:30001:...") and needle in result
+    assert len(result) < 260 and "\n" not in result
+    assert str(path) not in m._READ_STATE
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("Warm queries must not enumerate the workspace or reopen source text")
+
+    monkeypatch.setattr(m.subprocess, "run", unexpected_scan)
+    monkeypatch.setattr(Path, "open", unexpected_scan)
+    assert m.grep("acct-42", mode="index").startswith("No matches for")
+    assert needle in m.grep("acct-42", mode="index", ignore_case=True, path="app", glob_filter="*.txt")
+    assert m.grep(needle, mode="index", glob_filter="*.py").startswith("No matches for")
+    assert "app/util.py:1:VALUE = 42" in m.grep("VALUE", mode="index")
+    assert len(m.grep("ordinary record", mode="index").splitlines()) == 9
+    with pytest.raises(m.ToolError, match="3-200"):
+        m.grep("ab", mode="index")
+    with pytest.raises(m.ToolError, match="outside the workspace"):
+        m.grep(needle, path="..", mode="index")
+
+
+def test_indexed_grep_refreshes_only_changed_files_and_removes_stale_hits(ws_env, monkeypatch):
+    m = _load_mod("indexed_changes", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    now = 100.0
+    monkeypatch.setattr(m, "time", types.SimpleNamespace(monotonic=lambda: now))
+    assert "app/main.py:1:" in m.grep("greet", mode="index")
+    inserted = []
+    insert = m._TEXT_INDEX._insert
+
+    def record_insert(db, rel, size):
+        inserted.append(rel)
+        return insert(db, rel, size)
+
+    monkeypatch.setattr(m._TEXT_INDEX, "_insert", record_insert)
+    m.edit_file("app/main.py", "greet", "hello")
+    m.write_file("app/new.txt", "needle")
+    assert "app/main.py:1:" in m.grep("hello", mode="index")
+    assert m.grep("greet", mode="index").startswith("No matches for")
+    assert inserted == ["app/main.py", "app/new.txt"]
+    (ws_env / "app" / "new.txt").rename(ws_env / "moved.txt")
+    assert m.grep("needle", mode="index") == "moved.txt:1:needle"
+    (ws_env / "moved.txt").unlink()
+    assert m.grep("needle", mode="index").startswith("No matches for")
+    (ws_env / "outside-edit.txt").write_text("external")
+    now += 2.1
+    assert m.grep("external", mode="index") == "outside-edit.txt:1:external"
+
+
+def test_indexed_grep_live_tool_and_followup(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    (ws_env / "tests").mkdir()
+    (ws_env / "tests" / "test_case.py").write_text("\n" * 400 + "error_code = 'E-102.3'\n")
+    tool = tb.tools["grep"]
+    args = {"mode": "index", "pattern": "E-102.3"}
+    assert tool.read_only and a.validate_args("grep", tool.schema, args) is None
+
+    async def run():
+        return await asyncio.gather(tool.run(args), tool.run({"mode": "index", "pattern": "greet"}))
+
+    (text, err), (other, other_err) = asyncio.run(run())
+    assert not err and not other_err and "app/main.py:1:" in other
+    session = types.SimpleNamespace(cfg=a.Config(workdir=ws_env))
+    shaped = live.LiveSession._shape(session, "grep", args, text)
+    assert shaped == "tests/test_case.py:401:error_code = 'E-102.3'"
+    ledger = live.FindingsLedger(ws_env)
+    ledger.record("grep", args, shaped)
+    assert ledger.hit_offset("tests/test_case.py") == 401
+    assert ledger.gate("grep", {"mode": "index", "pattern": "E-102.4"}) is None
+    assert ledger.gate("grep", {"pattern": "E-102.3"}) is None
+
+
 def test_file_paging_preserves_line_boundaries_and_freshness(ws_env):
     m = _load_mod("paging_mcp", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
     path = ws_env / "page.txt"

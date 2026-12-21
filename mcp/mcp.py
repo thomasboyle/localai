@@ -30,9 +30,12 @@ import platform
 import shutil
 import signal
 import socket
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -156,9 +159,21 @@ _orig_mcp_tool = mcp.tool
 def _register_tool(annotations: ToolAnnotations, schema_override: dict | None = None):
     """Register a tool with FastMCP (or in-process registry) and record direct Python metadata."""
     def dec(fn):
+        read_only = bool(getattr(annotations, "readOnlyHint", False))
+        if not read_only:
+            action = fn
+
+            @wraps(action)
+            def fn(*args, **kwargs):
+                try:
+                    return action(*args, **kwargs)
+                finally:
+                    # Even a failed command or partial file_ops batch can change the workspace.
+                    _TEXT_INDEX.invalidate()
+
         _LOCAL_TOOLS[fn.__name__] = {
             "fn": fn,
-            "read_only": bool(getattr(annotations, "readOnlyHint", False)),
+            "read_only": read_only,
             "description": (fn.__doc__ or "").strip(),
             "schema": schema_override if schema_override is not None else _schema_from_fn(fn),
         }
@@ -1251,16 +1266,171 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
     return "\n".join(lines)
 
 
+class _WorkspaceTextIndex:
+    """One lazy, process-local trigram index. Read tools run on multiple worker threads."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.db: sqlite3.Connection | None = None
+        self.scope = ROOT
+        self.files: dict[str, tuple[tuple[int, ...], int, int]] = {}
+        self.refresh_at = 0.0
+        self.oversized = 0
+
+    def invalidate(self) -> None:
+        with self.lock:
+            self.refresh_at = 0.0
+
+    @staticmethod
+    def _stamp(p: Path) -> tuple[int, ...]:
+        s = p.lstat()
+        if not stat.S_ISREG(s.st_mode):
+            raise ToolError(f"Index path changed or is not a regular workspace file: {p}. Retry the search.")
+        return s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino
+
+    @staticmethod
+    def _insert(db: sqlite3.Connection, rel: str, size: int) -> tuple[int, int]:
+        p = ROOT / rel
+        if p.resolve() != p:
+            raise ToolError(f"Index path changed to a link: {rel}. Retry the search.")
+        with p.open("rb") as stream:
+            sample = stream.read(min(size, _BINARY_SAMPLE_BYTES))
+            if _is_binary_sample(sample):
+                return 0, 0
+            data = sample + stream.read(size + 1 - len(sample))
+        if len(data) != size:
+            raise ToolError(f"'{rel}' changed during indexing. Retry the search.")
+        text = data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        first = last = start = 0
+        line = 1
+        # Split only at line boundaries: a literal can straddle the nominal block size.
+        while start < len(text):
+            end = text.find("\n", start + 8192) + 1 or len(text)
+            block = text[start:end]
+            cursor = db.execute("INSERT INTO blocks VALUES (?, ?, ?)", (rel, line, block))
+            if cursor.lastrowid is None:
+                raise ToolError(f"Failed to index '{rel}'.")
+            last = cursor.lastrowid
+            first = first or last
+            line += block.count("\n")
+            start = end
+        return first, last
+
+    def _refresh(self, db: sqlite3.Connection, rg: str, scope: Path) -> None:
+        # Enumerate from ROOT even for a single file: explicit rg paths override ignore rules.
+        cmd = [rg, "--no-config", "--files", "--null"]
+        for name in _RG_EXCLUDE:
+            cmd += ["--glob", f"!**/{name}/**"]
+        listing = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=20)
+        if listing.returncode not in (0, 1):
+            raise ToolError(f"Index inventory failed: {listing.stderr.decode('utf-8', 'replace').strip()}")
+        current = {}
+        total = oversized = 0
+        for raw in listing.stdout.split(b"\0"):
+            if not raw:
+                continue
+            p = ROOT / raw.decode("utf-8")
+            if not p.is_relative_to(scope):
+                continue
+            stamp = self._stamp(p)
+            if stamp[0] > 16 * 1024 * 1024:
+                oversized += 1
+                continue
+            total += stamp[0]
+            if total > 64 * 1024 * 1024 or len(current) >= 50000:
+                raise ToolError("Index scope exceeds 64 MiB or 50000 files. Narrow path or use regex grep.")
+            current[_rel(p)] = stamp
+
+        updated = {}
+        with db:
+            for rel, (stamp, first, last) in self.files.items():
+                if current.get(rel) == stamp:
+                    updated[rel] = (stamp, first, last)
+                elif first:
+                    db.execute("DELETE FROM blocks WHERE rowid BETWEEN ? AND ?", (first, last))
+            for rel in sorted(current.keys() - updated.keys()):
+                stamp = current[rel]
+                updated[rel] = (stamp, *self._insert(db, rel, stamp[0]))
+        self.files, self.scope, self.oversized = updated, scope, oversized
+        self.refresh_at = time.monotonic() + 2
+
+    def search(self, rg: str, pattern: str, target: Path, glob_filter: str, ignore_case: bool) -> str:
+        if not 3 <= len(pattern) <= 200 or not pattern.strip() or any(c in pattern for c in "\r\n\0"):
+            raise ToolError("Index mode needs a single-line literal of 3-200 characters. Use content for regex.")
+        if not target.exists():
+            raise ToolError(_missing_path_message(_rel(target)))
+        try:
+            glob_rx = _glob_to_regex(glob_filter) if glob_filter else None
+        except re.error as e:
+            raise ToolError(f"Invalid glob_filter: {e}") from e
+        literal = re.compile(re.escape(pattern), re.IGNORECASE if ignore_case else 0)
+        phrase = '"' + pattern.replace('"', '""') + '"'
+        with self.lock:
+            if self.db is None:
+                db = sqlite3.connect(":memory:", check_same_thread=False)
+                db.execute("CREATE VIRTUAL TABLE blocks USING fts5(path UNINDEXED, line UNINDEXED, body, tokenize=trigram)")
+                self.db = db
+            for _ in range(2):
+                if time.monotonic() >= self.refresh_at or not target.is_relative_to(self.scope):
+                    self._refresh(self.db, rg, target)
+                hits = self._lookup(self.db, phrase, literal, target, glob_rx, "/" in glob_filter)
+                if hits is not None:
+                    if not hits:
+                        hits.append(f"No matches for '{pattern}' in indexed workspace text.")
+                    if self.oversized:
+                        hits.append(f"[Index skipped {self.oversized} files over 16 MiB.]")
+                    return "\n".join(hits)
+                self.refresh_at = 0.0
+            raise ToolError("Workspace changed during both index lookups. Use mode='content' for a live scan.")
+
+    def _lookup(self, db: sqlite3.Connection, phrase: str, literal: re.Pattern, target: Path,
+                glob_rx: re.Pattern | None, match_path: bool) -> list[str] | None:
+        hits = []
+        rows = db.execute("SELECT path, line, body FROM blocks WHERE blocks MATCH ?", (phrase,))
+        for rel, first, block in rows:
+            p = ROOT / rel
+            if not p.is_relative_to(target) or (glob_rx and not glob_rx.match(rel if match_path else p.name)):
+                continue
+            # A cached posting is not evidence if an external editor has changed its source.
+            try:
+                if self._stamp(p) != self.files[rel][0] or p.resolve() != p:
+                    return None
+            except FileNotFoundError:
+                return None
+            for number, line in enumerate(block.split("\n"), first):
+                match = literal.search(line)
+                if not match:
+                    continue
+                if len(hits) == 8:
+                    return hits + ["[More matches; narrow path or glob_filter.]"]
+                left = max(0, match.start() - 70)
+                right = max(left + 200, match.end() + 40)
+                excerpt = ("..." if left else "") + line[left:right] + ("..." if right < len(line) else "")
+                hits.append(f"{rel}:{number}:{excerpt}")
+        return hits
+
+
+_TEXT_INDEX = _WorkspaceTextIndex()
+
+
 @_read_tool(READ_ONLY)
 def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str = "",
          ignore_case: bool = False, context: int = 0) -> str:
-    """Regex search inside workspace files via ripgrep. mode: content|files|count. Prefer a subfolder path or glob_filter (e.g. '*.py')."""
+    """Workspace search. Use mode='index' for fast literal substrings (IDs, errors, phrases; 3-200 chars, no context), returning path:line:excerpt. Regex modes: content (default)|files|count. Narrow with path or glob_filter (e.g. '*.py')."""
     rg = shutil.which("rg")
     if not rg:
         raise ToolError("ripgrep (rg) is not installed or not on PATH. Install it from github.com/BurntSushi/ripgrep.")
-    if mode not in ("content", "files", "count"):
-        raise ToolError("mode must be 'content', 'files' or 'count'.")
+    if mode not in ("content", "files", "count", "index"):
+        raise ToolError("mode must be 'content', 'files', 'count' or 'index'.")
     target = _safe(path)
+    if mode == "index":
+        if context:
+            raise ToolError("Use read_file at a matching line for context, or grep with mode='content'.")
+        try:
+            return _TEXT_INDEX.search(rg, pattern, target, glob_filter, ignore_case)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired, sqlite3.Error) as e:
+            _TEXT_INDEX.invalidate()
+            raise ToolError(f"Workspace index unavailable: {e}. Try a narrower path or mode='content'.") from e
     rel = "."
     try:
         rel = target.relative_to(ROOT).as_posix() or "."

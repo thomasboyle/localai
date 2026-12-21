@@ -162,7 +162,7 @@ _SHELL_HINT = (
 LIVE_PROMPT = f"""Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
 
 Tools:
-- Workspace: glob/grep/read_file/edit_file/write_file/file_ops/run_command (prefer file tools). glob searches ONLY the workspace. Never glob D:\\... or any path outside it; use list_dir.
+- Workspace: grep(mode='index') for literal IDs, errors or phrases; regular grep for regex. Prefer glob/read_file/edit_file/write_file/file_ops/run_command. glob searches ONLY the workspace. Never glob D:\\... or any path outside it; use list_dir.
 - Host/external folders (e.g. D:\\..., ~/Downloads): [auto-listing] is a file index. `N B  path` is one file. `dir/  N .ext  total B  first .. last` is a closed range: all N files, not a sample. When it says INDEX complete, organise in ONE mutating call: short batch = file_ops(base_dir=..., dry_run=false); large tree = one run_command(cwd='<folder>', language='python', script=..., dry_run=false, timeout_seconds=120). dry_run=true only if the user asked to preview. Same-named folders merge; collisions go to _quarantine/. Never call read_file on binary/media files, directories, or a saved copy of that index. Do not list_dir or print another walk of an INDEX complete folder. [file] and [file no-ext] are files.
 - Live host (OS/CPU/RAM/net/procs): system_info; report measured facts + unknowns, never "best possible".
 - Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
@@ -2369,6 +2369,9 @@ class FindingsLedger:
             if prev["tool"] != name:
                 continue
             pp = prev["path"]
+            if name == "grep" and (args.get("mode") == "index" or prev.get("indexed")):
+                # Literal punctuation, case and filters matter. Exact repeats are gated by call signature.
+                continue
             if name == "list_dir":
                 if path != pp:
                     continue   # a subfolder (or parent) is a new listing, not a repeat
@@ -2468,6 +2471,8 @@ class FindingsLedger:
             }
             if name == "list_dir":
                 entry["ld_opts"] = self._list_dir_opts(args)
+            elif name == "grep" and args.get("mode") == "index":
+                entry["indexed"] = True
             self.searches.append(entry)
             del self.searches[:-40]
         elif name in ("web_search", "web_fetch") and ran and not is_err:
@@ -3482,7 +3487,7 @@ class LiveSession:
             return self._excerpt(text, args, _wcap)
         if name == "web_search" and text and len(text) > _wcap:
             return text[:_wcap] + f"\n[harness] web result trimmed ({len(text)} chars)."
-        if name not in ("glob", "grep") or not text:
+        if name not in ("glob", "grep") or not text or (name == "grep" and args.get("mode") == "index"):
             return text
         asked = json.dumps(args).lower()
         active_ignore = frozenset(seg.lower() for seg in self.ignore if seg.lower() not in asked)
