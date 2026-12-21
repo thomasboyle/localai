@@ -100,6 +100,35 @@ card and check representative workloads before setting `"inkling_decode_residenc
 `interface/data/settings.json` and reloading. The checks cover the probes, not all prompts. Leave
 the setting off (default) if results diverge or speed gains do not repeat.
 
+#### CUDA: measuring decode per GiB with a demand-loaded expert cache
+
+Use a recent CUDA build with `--moe-cache-mib`, `--moe-cache-cpu-share` and support for sharing
+physical expert banks across Inkling's loop passes. On an idle single-GPU machine, run:
+
+```powershell
+python scripts/profile_vulkan_decode.py --server $server --model models/Inkling-2-Mini-UD-Q4_K_M.gguf --inkling-expert-cache-mib 512 1280 2560 --tokens 512
+```
+
+This runs normal and static residency baselines once, then tests each budget without writing settings.
+The candidate keeps all 24 complete expert banks in host RAM. CUDA caches individual experts, not
+whole banks. Once full, the CPU handles a requested 75% of misses to limit PCIe transfers. The
+target, router, context and F16 KV stay unchanged. Cache misses can still make decoding slower.
+Use 8 decode threads on the i9-9900K to leave CPU time for CUDA. A matching `--draft-model`
+(below) adds verified DSpark blocks to the cache candidates only.
+
+The profiler compares server decode tok/s per GiB against static residency. Memory is the larger of
+logged GPU allocations (including the dedicated cache) and the peak sampled board usage during either
+probe minus usage immediately before each launch. This is an estimate, not process accounting. Close
+other GPU apps. Borrowed compute slots do not count twice. The JSON includes cache groups, graph
+support, and hit/upload counters when logged. Builds may not emit counters on Windows shutdown.
+
+Candidates must cover all 24 banks, match both greedy probes and sustain at least 12.9 tok/s and
+both baselines' speeds. The report ranks qualifying sizes by the smaller of the two efficiency
+gains; exit status is nonzero unless one reaches 10x on **both**. A partial gain is not a pass.
+Before using a qualifying size, repeat on representative prompts to check speed and quality.
+Set `"inkling_decode_residency": true` and `"inkling_expert_cache_mib": 1280` (replace with your
+tested size) in `interface/data/settings.json` and reload. Use `0` to return to static residency.
+
 #### Testing a further 2x with DSpark
 
 This optional experiment requires a matching Inkling 2 Mini DSpark GGUF and a recent CUDA

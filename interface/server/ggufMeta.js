@@ -518,6 +518,14 @@ function planLoopedMoePlacement(meta, opts = {}) {
 
   const baseBudgetWithEmb = freeVramMib - fitTargetMib - computeAndDriverMib - kvMib - denseNonEmbMib - embeddingMib;
   const baseBudgetNoEmb = baseBudgetWithEmb + embeddingMib;
+  const expertCacheMib = cudaResidency ? (opts.expertCacheMib ?? 0) : 0;
+  if (expertCacheMib !== 0) {
+    // Even a single native group needs one token's slots, CPU-miss zero slots and an MMQ guard.
+    const minMib = Math.ceil(totalExpertsMib * (2 * meta.expertUsed + 1) / (meta.layers * meta.expertCount));
+    if (!Number.isInteger(expertCacheMib) || expertCacheMib < minMib || expertCacheMib > baseBudgetNoEmb) {
+      throw new Error(`Inkling expert cache needs at least ${minMib} whole MiB; ${Math.max(0, Math.floor(baseBudgetNoEmb))} MiB available`);
+    }
+  }
 
   const packCoreCount = (budget) => {
     let used = 0;
@@ -540,8 +548,9 @@ function planLoopedMoePlacement(meta, opts = {}) {
   // or as a last resort when no core layer would otherwise fit.
   const offloadEmbeddingToCpu = hasSeparateOutputHead && embeddingMib > 0
     && (inklingResidency || (withEmb.count === 0 && withoutEmb.count > 0));
-  const chosen = offloadEmbeddingToCpu ? withoutEmb : withEmb;
-  if (chosen.count <= 0) return null;
+  // The native cache needs complete host banks. Never reserve both static and cached copies.
+  const chosen = expertCacheMib ? { count: 0, used: expertCacheMib } : (offloadEmbeddingToCpu ? withoutEmb : withEmb);
+  if (!expertCacheMib && chosen.count <= 0) return null;
 
   const coreLayersGpu = [];
   for (let i = loopStart; i < loopStart + chosen.count; i++) coreLayersGpu.push(i);
@@ -553,7 +562,7 @@ function planLoopedMoePlacement(meta, opts = {}) {
   // Split at most one bank, between the gated activation and down projection.
   // Keep gate/up together and place each projection's scales with its weights.
   const edge = loopStart + chosen.count;
-  if (inklingResidency && edge < loopEnd) {
+  if (inklingResidency && !expertCacheMib && edge < loopEnd) {
     const remaining = baseBudgetNoEmb - chosen.used;
     const down = layout.perLayerDownMib[edge];
     const gateUp = perLayerMib(edge) - down;
@@ -584,6 +593,7 @@ function planLoopedMoePlacement(meta, opts = {}) {
     coreLayersGpu,
     cpuExpertLayers,
     inklingResidency,
+    expertCacheMib,
     ubatchSize,
     offloadEmbeddingToCpu,
     overrides,

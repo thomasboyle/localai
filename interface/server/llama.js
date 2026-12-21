@@ -756,7 +756,7 @@ function updateRuntimeFromLogLine(runtime, line) {
     return;
   }
 
-  m = s.match(/\b(Vulkan|CUDA)\d+\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+  m = s.match(/\b(Vulkan|CUDA)\d+\s+(?:(?:output|layer input|h_nextn)\s+buffer|MoE cache)\s+size\s*=\s*([\d.]+)\s*MiB/i);
   if (m) {
     runtime.backend = m[1].toLowerCase();
     runtime.gpuOtherMib += Number(m[2]);
@@ -1070,6 +1070,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       ctv,
       ubatchSize: effectiveUb,
       inklingResidency,
+      expertCacheMib: settings.inkling_expert_cache_mib,
       backend,
       fitTargetMib,
       fileSizeBytes,
@@ -1126,12 +1127,15 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     // Inkling hybrid offload: ngl 99 + -ot (not 999) avoids WDDM VRAM overcommit on 8GB Pascal.
     if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '99';
     appendTensorOverrides(extras, loopPlan.overrides);
-    // Looped hybrid decode with ngram-mod is faster packing GPU expert layers than
-    // giving that VRAM to a tiny MoE cache. Honor explicit --moe-cache-fit / --moe-cache-mib.
+    // Never let auto-fit resize an explicitly budgeted cache or static expert plan.
     if (autoInjectedMoeCacheFit && !extrasHasFlag(extras, ['--moe-cache-cpu-share', '--moe-cache-mib'])) {
       const strippedCache = stripExtrasFlags(extras, ['--moe-cache-fit']);
       extras.length = 0;
       extras.push(...strippedCache);
+    }
+    if (loopPlan.expertCacheMib) {
+      // On GP104, compute most misses in host RAM instead of uploading every cold expert over PCIe 3.
+      extras.push('--moe-cache-mib', String(loopPlan.expertCacheMib), '--moe-cache-cpu-share', '0.75');
     }
     // The residency plan requires CPU embedding lookup and the same micro-batch used to size SWA.
     if (loopPlan.inklingResidency) {

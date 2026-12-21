@@ -677,6 +677,20 @@ describe('llama Vulkan launch environment & args', () => {
       assert.ok(!onCpu(cuda, 'blk.13.ffn_down_exps.weight'));
       const cudaPlan = ggufMeta.planLoopedMoePlacement(inkling, { ...opts, inklingResidency: true, backend: 'cuda' });
       assert.ok(cudaPlan.projectedGpuMib + 400 <= opts.freeVramMib);
+      const cached = launch(6756, { llama_server_path: cudaServer, inkling_expert_cache_mib: 1280 });
+      assert.equal(cached[cached.indexOf('--moe-cache-mib') + 1], '1280');
+      assert.equal(cached[cached.indexOf('--moe-cache-cpu-share') + 1], '0.75');
+      assert.ok(!cached.includes('--moe-cache-fit'));
+      assert.ok(!onCpu(cached, 'output.weight'));
+      for (let i = 0; i < 24; i++) {
+        assert.ok(onCpu(cached, `blk.${i}.ffn_down_exps.weight`));
+        assert.ok(onCpu(cached, `blk.${i}.ffn_gate_up_exps.weight`));
+      }
+      assert.deepEqual(launch(6756, { inkling_expert_cache_mib: 1280 }), args);
+      for (const size of [32, 512.5, 5000]) {
+        assert.throws(() => launch(6756, { llama_server_path: cudaServer, inkling_expert_cache_mib: size }),
+          /Inkling expert cache/);
+      }
       fs.writeFileSync(path.join(tmp, 'ggml-cuda.dll'), '');
       assert.deepEqual(launch(6756, { llama_server_path: path.join(tmp, 'llama-server.exe') }), cuda);
       const draft = path.join(tmp, 'dspark-Inkling-2-Mini-shortlist32k.gguf');
@@ -706,6 +720,10 @@ describe('llama Vulkan launch environment & args', () => {
   });
 
   it('parses Vulkan backend logs and detects silent CPU fallback and WDDM VRAM overflow', () => {
+    const cacheRt = llama.createRuntimeState({ freeMib: 6756, totalMib: 8192 }, 'cuda');
+    llama.updateRuntimeFromLogLine(cacheRt, 'load_tensors: CUDA0 model buffer size = 1266.29 MiB');
+    llama.updateRuntimeFromLogLine(cacheRt, 'init: CUDA0 MoE cache size = 1276.25 MiB for 14094.02 MiB of host experts');
+    assert.equal(cacheRt.totalGpuMib, 2542.54);
     const okRt = llama.createRuntimeState({ freeMib: 7600, totalMib: 8192, name: 'GTX 1070 Ti' });
     for (const line of [
       'ggml_vulkan: Found 1 Vulkan devices:',

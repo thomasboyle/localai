@@ -411,6 +411,48 @@ def test_inkling_residency_requires_exact_outputs_and_measured_gains() -> None:
     assert pvd.check_inkling_residency(base, {**blocks, "metrics": {}}, candidate)
 
 
+def test_inkling_cache_counts_whole_run_memory_and_requires_speed_and_parity() -> None:
+    rt = pvd.parse_llama_server_log("\n".join([
+        "load_tensors: CUDA0 model buffer size = 1266.29 MiB",
+        "init_dev: 20 layers: ubatches of up to 8 tokens look up and fill the cache within the graph",
+        "init: CUDA0 MoE cache size = 1276.25 MiB for 14094.02 MiB of host experts, 75% of the misses on the CPU",
+        "init: 20 layers, nvfp4:   223 slots (8.7%, 1.4 tokens worth)",
+        "init:  4 layers, q8_0:    37 slots (7.2%, 1.2 tokens worth)",
+        "borrow: CUDA0: moved 1 layers (q8_0) to the compute buffer, 10 slots, for ubatches of up to 1 tokens",
+        "llama_context: CUDA0 compute buffer size = 103.00 MiB",
+        "llama_kv_cache: CUDA0 KV buffer size = 470.62 MiB",
+        "llama_moe_cache: ubatch <= 8: hits = 120, misses = 40 (30 on the CPU), hit rate = 75.00%, uploaded = 42.71 MiB",
+    ]))
+    assert rt["total_gpu_mib"] == 3116.16
+    assert rt["expert_cache_graph_layers"] == 20
+    assert rt["expert_cache_borrowed_slots"] == 10
+    assert rt["expert_cache_stats"]["ubatch <= 8"]["uploaded_mib"] == 42.71
+    probe = {"output_sha256": "same", "content_chars": 10, "finish_reason": "stop", "server_decode_tok_s": 13,
+             "gpu_telemetry": {"vram_used_mib": {"max": 4100}}}
+    base = {"prose_probe": probe, "code_probe": probe, "n_ctx_actual": 8192, "peak_vram_mib": 6400,
+            "log_runtime": {"backend": "cuda", "gpu_model_mib": 5300}}
+    fast = {**probe, "server_decode_tok_s": 65, "gpu_telemetry": {"vram_used_mib": {"max": 4200}}}
+    run = {**base, "name": "cache", "log_runtime": rt, "args": ["--moe-cache-mib", "1280"], "code_probe": fast}
+    assert pvd.inkling_peak_mib(run, None) is None
+    assert pvd.inkling_peak_mib(run, 1200) == 3116.16
+    run["peak_vram_mib"] = pvd.inkling_peak_mib(run, 1000)
+    assert run["peak_vram_mib"] == 3200
+    run["prose_probe"] = fast
+    assert pvd.rank_inkling_caches([base, base, run])[1]
+    for change in ({"peak_vram_mib": 3200.1}, {"peak_vram_mib": None}, {"log_runtime": {}},
+                   {"log_runtime": {**rt, "expert_cache_groups": rt["expert_cache_groups"][:1]}},
+                   {"log_runtime": {**rt, "expert_cache_cpu_pct": 0}},
+                   {"args": ["-md", "draft.gguf"]},
+                   {"prose_probe": {**fast, "output_sha256": "changed"}},
+                   {"prose_probe": {**fast, "server_decode_tok_s": 64.999}}):
+        assert not pvd.rank_inkling_caches([base, base, {**run, **change}])[1]
+    slow = {**run, "name": "slow", "code_probe": {**fast, "server_decode_tok_s": 12.8}}
+    partial = {**run, "prose_probe": probe}
+    findings, passed = pvd.rank_inkling_caches([base, base, slow, partial])
+    assert not passed and "REJECT slow" in findings[0]
+    assert partial["efficiency_vs_static"] == {"prose_probe": 2, "code_probe": 10}
+
+
 def test_cli_live_only_end_to_end(tmp_path: Path) -> None:
     gguf_path = _build_synthetic_gguf(tmp_path / "dense.gguf", arch="llama", layers=4, expert_count=0, expert_used=0)
 

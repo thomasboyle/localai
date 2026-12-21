@@ -972,6 +972,11 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
         "gpu_kv_mib": 0.0,
         "cpu_kv_mib": 0.0,
         "gpu_compute_mib": 0.0,
+        "gpu_expert_cache_mib": 0.0,
+        "expert_cache_groups": [],
+        "expert_cache_graph_layers": 0,
+        "expert_cache_borrowed_slots": 0,
+        "expert_cache_stats": {},
         "gpu_other_mib": 0.0,
         "total_gpu_mib": 0.0,
         "fit_lines": [],
@@ -1060,6 +1065,37 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
             rt["gpu_compute_mib"] = max(rt["gpu_compute_mib"], float(m.group(1)))
             continue
 
+        m = re.search(r"\bCUDA\d+\s+MoE cache size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        if m:
+            rt["gpu_expert_cache_mib"] += float(m.group(1))
+            detail = re.search(r"for ([\d.]+) MiB of host experts, (\d+)% of the misses on the CPU", s)
+            if detail:
+                rt["expert_cache_host_mib"] = float(detail.group(1))
+                rt["expert_cache_cpu_pct"] = int(detail.group(2))
+            continue
+
+        m = re.search(r"(\d+) layers, (\S+):\s+(\d+) slots \(", s)
+        if m:
+            rt["expert_cache_groups"].append({"layers": int(m[1]), "type": m[2], "slots": int(m[3])})
+            continue
+        m = re.search(r"(\d+) layers: ubatches of up to \d+ tokens look up and fill the cache within the graph", s)
+        if m:
+            rt["expert_cache_graph_layers"] += int(m[1])
+            continue
+        m = re.search(r"moved \d+ layers \(\S+\) to the compute buffer, (\d+) slots", s)
+        if m:
+            # Already counted in the compute allocation.
+            rt["expert_cache_borrowed_slots"] += int(m[1])
+            continue
+        m = re.search(r"llama_moe_cache: (ubatch\s+[<>]=? \d+): hits = (\d+), misses = (\d+) "
+                      r"\((\d+) on the CPU\), hit rate = ([\d.]+)%, uploaded = ([\d.]+) MiB", s)
+        if m:
+            rt["expert_cache_stats"][m[1]] = {
+                "hits": int(m[2]), "misses": int(m[3]), "cpu_misses": int(m[4]),
+                "hit_pct": float(m[5]), "uploaded_mib": float(m[6]),
+            }
+            continue
+
         m = re.search(r"\b(?:Vulkan|CUDA)\d+\s+(?:output|layer input|h_nextn)\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
             rt["gpu_other_mib"] += float(m.group(1))
@@ -1085,7 +1121,8 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
     rt["gpu_compute_mib"] = round(rt["gpu_compute_mib"], 2)
     rt["gpu_other_mib"] = round(rt["gpu_other_mib"], 2)
     rt["total_gpu_mib"] = round(
-        rt["gpu_model_mib"] + rt["gpu_kv_mib"] + rt["gpu_compute_mib"] + rt["gpu_other_mib"], 2
+        rt["gpu_model_mib"] + rt["gpu_kv_mib"] + rt["gpu_compute_mib"] + rt["gpu_other_mib"]
+        + rt["gpu_expert_cache_mib"], 2
     )
     return rt
 
@@ -1525,10 +1562,12 @@ def build_base_args(
             "const opts = JSON.parse(process.argv[5] || '{}');"
             "process.stdout.write(JSON.stringify(llama.buildArgs(s, m, mm, opts)));"
         )
-        rc, out, _ = _run_cmd(
+        rc, out, err = _run_cmd(
             [node_exe, "-e", script, str(llama_js), json.dumps(s_copy), model_path, mmproj_path or "", json.dumps(opts)],
             timeout=8.0,
         )
+        if rc != 0 and s_copy.get("inkling_expert_cache_mib"):
+            raise ValueError(f"CUDA expert cache planning failed: {err.strip()}")
         if rc == 0 and out.strip():
             try:
                 parsed = json.loads(out)
@@ -2068,8 +2107,23 @@ def run_depth_sweep(
 # Bottleneck Analyzer & Markdown Report Renderer
 # ---------------------------------------------------------------------------
 
+def inkling_peak_mib(run: dict[str, Any], idle_mib: float | None) -> float | None:
+    """Peak sampled board delta, including CUDA overhead, with the allocation log as a lower bound."""
+    if idle_mib is None or not math.isfinite(idle_mib) or idle_mib < 0:
+        return None
+    peaks = []
+    for key in ("prose_probe", "code_probe"):
+        telemetry = (run.get(key) or {}).get("gpu_telemetry") or {}
+        peak = (telemetry.get("vram_used_mib") or {}).get("max")
+        if peak is None or not math.isfinite(peak) or peak <= idle_mib:
+            return None
+        peaks.append(peak)
+    return max(max(peaks) - idle_mib, (run.get("log_runtime") or {}).get("total_gpu_mib") or 0)
+
+
 def check_inkling_residency(
     baseline: dict[str, Any], candidate: dict[str, Any], resident: dict[str, Any] | None = None,
+    *, expert_cache: bool = False,
 ) -> list[str]:
     failures = []
     runs = [baseline, candidate] if resident is None else [baseline, candidate, resident]
@@ -2077,12 +2131,25 @@ def check_inkling_residency(
         return ["Server launch failed; no valid A/B comparison."]
     if not baseline.get("n_ctx_actual") or len({run.get("n_ctx_actual") for run in runs}) != 1:
         failures.append("Missing or different effective context sizes.")
+    if expert_cache:
+        rt = candidate.get("log_runtime") or {}
+        groups = rt.get("expert_cache_groups") or []
+        if (not rt.get("gpu_expert_cache_mib") or rt.get("expert_cache_cpu_pct") != 75
+                or sum(g["layers"] for g in groups if g["slots"] >= 8) != 24):
+            failures.append("CUDA cache with 75% CPU miss share not confirmed for all 24 physical banks.")
+        if any((r.get("log_runtime") or {}).get("backend") != "cuda" for r in runs):
+            failures.append("Not all runs confirmed CUDA model buffers.")
+        if resident is None or (resident.get("log_runtime") or {}).get("gpu_expert_cache_mib"):
+            failures.append("Missing uncached static residency baseline.")
+        if any(not r.get("peak_vram_mib") or not math.isfinite(r["peak_vram_mib"]) or r["peak_vram_mib"] <= 0
+               for r in runs):
+            failures.append("Missing VRAM telemetry.")
     if resident is None:
         before = (baseline.get("log_runtime") or {}).get("gpu_model_mib")
         after = (candidate.get("log_runtime") or {}).get("gpu_model_mib")
         if not before or not after or after <= before:
             failures.append("No measured increase in GPU model weights.")
-    elif not (candidate.get("metrics") or {}).get("llamacpp:spec_decode_num_accepted_tokens_total"):
+    elif (not expert_cache or "-md" in candidate.get("args", [])) and not (candidate.get("metrics") or {}).get("llamacpp:spec_decode_num_accepted_tokens_total"):
         failures.append("No verified draft acceptances reported.")
     for key in ("prose_probe", "code_probe"):
         probes = [run.get(key) or {} for run in runs]
@@ -2095,11 +2162,41 @@ def check_inkling_residency(
         rates = [p.get("server_decode_tok_s") for p in probes]
         if not all(isinstance(r, (int, float)) and math.isfinite(r) and r > 0 for r in rates):
             failures.append(f"{key}: missing server decode timing.")
+        elif expert_cache and resident is not None:
+            if rates[1] < max(12.9, rates[0], rates[2]):
+                failures.append(f"{key}: below 12.9 tok/s or a measured baseline speed.")
         elif resident is not None and rates[1] < 2 * max(rates[0], rates[2]):
             failures.append(f"{key}: {rates[1] / rates[2]:.4f}x vs residency; need 2x vs both baselines.")
         elif rates[1] <= rates[0]:
             failures.append(f"{key}: no measured decode gain.")
     return failures
+
+
+def rank_inkling_caches(results: list[dict[str, Any]]) -> tuple[list[str], bool]:
+    baseline, static, *candidates = results
+    findings = []
+    best_gain = 0.0
+    best_name = None
+    for run in candidates:
+        errors = check_inkling_residency(baseline, run, static, expert_cache=True)
+        if errors:
+            findings.append(f"REJECT {run['name']}: " + " ".join(errors))
+            continue
+        gains = {
+            key: (run[key]["server_decode_tok_s"] * static["peak_vram_mib"])
+            / (static[key]["server_decode_tok_s"] * run["peak_vram_mib"])
+            for key in ("prose_probe", "code_probe")
+        }
+        run["efficiency_vs_static"] = gains
+        gain = min(gains.values())
+        findings.append(f"{run['name']}: prose {gains['prose_probe']:.4f}x, code {gains['code_probe']:.4f}x tok/s per GiB vs static.")
+        if gain > best_gain:
+            best_gain, best_name = gain, run["name"]
+    if best_name:
+        findings.append(f"Best qualifying cache: {best_name} ({best_gain:.4f}x on the weaker probe).")
+    passed = best_gain >= 10
+    findings.append("10x target met on both probes." if passed else "10x target NOT met.")
+    return findings, passed
 
 
 def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
@@ -2354,6 +2451,18 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(f"| `{v['name']}` | {layers_s} | {w_s} | {kc_s} | **{pt}** | {ct} | {itl_s} | {rf_s} | {g_s} |")
     lines.append("")
 
+    if report.get("mode") == "inkling-expert-cache":
+        lines.append("## Single-stream CUDA efficiency")
+        lines.append("| Variant | Expert cache MiB | Peak VRAM MiB | Prose tok/s/GiB | Code tok/s/GiB |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for v in report["variants"]:
+            peak = v.get("peak_vram_mib")
+            cache = (v.get("log_runtime") or {}).get("gpu_expert_cache_mib") or 0
+            rates = [(v.get(key) or {}).get("server_decode_tok_s") for key in ("prose_probe", "code_probe")]
+            scores = [f"{rate * 1024 / peak:.2f}" if peak and rate else "—" for rate in rates]
+            lines.append(f"| `{v['name']}` | {cache:.1f} | {peak or '—'} | {scores[0]} | {scores[1]} |")
+        lines.append("")
+
     first_ok = next((v for v in (report.get("variants") or []) if not v.get("error")), None)
     if first_ok:
         rt = first_ok.get("log_runtime") or {}
@@ -2425,19 +2534,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--full", action="store_true", help="Run extended A/B matrix including -fa off, --load-mode none, and MTP")
     ap.add_argument("--variants", help="Comma-separated subset of variant names to run")
     ap.add_argument("--inkling-residency", action="store_true", help="Check Inkling residency, optionally testing --draft-model DSpark for 2x decode")
+    ap.add_argument("--inkling-expert-cache-mib", type=int, nargs="+", metavar="MIB",
+                    help="Test CUDA expert cache budgets against static residency (e.g. 512 1280 2560)")
     ap.add_argument("--no-depth-sweep", action="store_true", help="Skip context-depth scaling sweep")
     ap.add_argument("--out-dir", help=f"Output directory for JSON/MD reports (default: {DATA_DIR})")
     args = ap.parse_args(argv)
+    cache_sizes = args.inkling_expert_cache_mib
+    if cache_sizes:
+        if min(cache_sizes) <= 0:
+            ap.error("--inkling-expert-cache-mib must be positive")
+        args.inkling_residency = True
     if args.inkling_residency and (args.live_only or args.variants or args.quick or args.full):
         ap.error("--inkling-residency is a standalone A/B run")
 
     settings = load_localai_settings()
-    residency_failures: list[str] = []
+    passed = True
     if args.ctx:
         settings["context_size"] = args.ctx
 
     server_path = str(Path(args.server).resolve()) if args.server else settings.get("llama_server_path")
     backend = _infer_backend(server_path)
+    if cache_sizes and backend != "cuda":
+        ap.error("--inkling-expert-cache-mib requires a CUDA server")
     if server_path:
         settings["llama_server_path"] = server_path
     model_path = _resolve_model_path(args.model, settings)
@@ -2518,9 +2636,9 @@ def main(argv: list[str] | None = None) -> int:
         mode = "full" if args.full else ("quick" if args.quick else "standard")
         free_vram_mib = (hw.get("nvidia_smi") or {}).get("vram_free_mib")
         if args.inkling_residency:
-            mode = "inkling-residency"
-            settings["inkling_decode_residency"] = False
-            if args.draft_model:
+            mode = "inkling-expert-cache" if cache_sizes else "inkling-residency"
+            settings.update(inkling_decode_residency=False, inkling_expert_cache_mib=0)
+            if args.draft_model or cache_sizes:
                 settings.update(draft_model=None, spec_decode="none")
         base_args = build_base_args(settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
         if args.inkling_residency:
@@ -2537,19 +2655,29 @@ def main(argv: list[str] | None = None) -> int:
                     env["GGML_CUDA_WDDM_SPIN_US"] = os.environ.get("GGML_CUDA_WDDM_SPIN_US", "2000")
             variants.append({**variants[0], "name": "inkling_residency", "args": candidate,
                              "description": "CPU embedding lookup + projection packing"})
+            block_settings = {**settings, "inkling_decode_residency": True}
+            draft = None
             if args.draft_model:
                 draft = Path(args.draft_model).resolve()
                 if not draft.is_file() or "dspark" not in draft.name.lower():
                     ap.error("Expected an Inkling DSpark GGUF for --draft-model")
-                block_settings = {**settings, "inkling_decode_residency": True, "draft_model": str(draft),
-                                  "spec_decode": "draft-dspark", "spec_ctx_reserve": 0}
-                block = build_base_args(block_settings, model_path, bench_port, free_vram_mib=free_vram_mib)
-                if ("-md" not in block or block[block.index("-md") + 1] != str(draft)
+                block_settings.update(draft_model=str(draft), spec_decode="draft-dspark", spec_ctx_reserve=0)
+            for size in dict.fromkeys(cache_sizes or ([0] if draft else [])):
+                block_settings["inkling_expert_cache_mib"] = size
+                try:
+                    block = build_base_args(block_settings, model_path, bench_port, free_vram_mib=free_vram_mib)
+                except ValueError as exc:
+                    ap.error(str(exc))
+                if size and ("--moe-cache-mib" not in block or "-ot" not in block or "--no-op-offload" not in block
+                             or block[block.index("--moe-cache-mib") + 1] != str(size)):
+                    ap.error("No compatible Inkling cache plan. Check available VRAM, requested size and overrides.")
+                if draft and ("-md" not in block or block[block.index("-md") + 1] != str(draft)
                         or "draft-dspark" not in block or "-ot" not in block or "--no-op-offload" not in block
                         or "--spec-type" in candidate):
                     ap.error("No paired DSpark residency plan; check draft name, VRAM and explicit spec overrides.")
-                variants.append({**variants[0], "name": "inkling_dspark", "args": block,
-                                 "description": "Three-token DSpark blocks with full target verification"})
+                name = f"inkling_cache_{size}" if size else "inkling_dspark"
+                variants.append({**variants[0], "name": name, "args": block,
+                                 "description": f"{size} MiB CUDA expert cache" if size else "Three-token DSpark blocks"})
         else:
             q8_settings = {**settings, "kv_cache_type": "q8_0"}
             q8_base_args = build_base_args(q8_settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
@@ -2566,15 +2694,20 @@ def main(argv: list[str] | None = None) -> int:
         results: list[dict[str, Any]] = []
         for idx, var in enumerate(variants, 1):
             print(f"[profiler] ({idx}/{len(variants)}) Running variant `{var['name']}` — {var['description']}...", flush=True)
+            idle = _query_nvidia_smi_static() if cache_sizes else None
             res = run_managed_variant(
                 server_path,
                 var,
                 bench_port,
                 max_tokens=args.tokens,
             )
+            if cache_sizes:
+                res["idle_vram_mib"] = (idle or {}).get("vram_used_mib")
+                res["peak_vram_mib"] = inkling_peak_mib(res, res["idle_vram_mib"])
             if not res.get("error"):
                 pp = res.get("prose_probe") or {}
-                res["roofline"] = compute_roofline(
+                # Static layer splits cannot predict the cache's hit rate or PCIe traffic.
+                res["roofline"] = None if "--moe-cache-mib" in var["args"] else compute_roofline(
                     model_info,
                     res.get("log_runtime") or {},
                     hw,
@@ -2598,11 +2731,7 @@ def main(argv: list[str] | None = None) -> int:
 
         depth_sweep: list[dict[str, Any]] = []
         sweep_variant_name: str | None = None
-        if args.inkling_residency:
-            residency_failures = check_inkling_residency(results[0], results[-1], results[1] if args.draft_model else None)
-            if any((r.get("log_runtime") or {}).get("backend") != backend for r in results):
-                residency_failures.append(f"Not all runs confirmed {backend.upper()} model buffers.")
-        elif not args.no_depth_sweep:
+        if not args.inkling_residency and not args.no_depth_sweep:
             ok_results = [r for r in results if not r.get("error") and (r.get("prose_probe") or {}).get("decode_tok_s")]
             if ok_results:
                 best_res = max(ok_results, key=lambda r: (r.get("prose_probe") or {}).get("decode_tok_s") or 0.0)
@@ -2632,7 +2761,13 @@ def main(argv: list[str] | None = None) -> int:
             "depth_sweep_variant": sweep_variant_name,
             "depth_sweep": depth_sweep,
         }
-        if args.inkling_residency:
+        if cache_sizes:
+            report["findings"], passed = rank_inkling_caches(results)
+        elif args.inkling_residency:
+            residency_failures = check_inkling_residency(results[0], results[-1], results[1] if args.draft_model else None)
+            if any((r.get("log_runtime") or {}).get("backend") != backend for r in results):
+                residency_failures.append(f"Not all runs confirmed {backend.upper()} model buffers.")
+            passed = not residency_failures
             success = ("DSpark matched both greedy probes and reached at least 2x decode vs both baselines."
                        if args.draft_model else "Both greedy probes matched exactly, decoded faster and used more GPU model memory.")
             report["findings"] = ["REJECT: " + message for message in residency_failures] or [success]
@@ -2649,7 +2784,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\n" + md, flush=True)
     print(f"[profiler] Saved JSON: {json_path}", flush=True)
     print(f"[profiler] Saved Markdown: {md_path}", flush=True)
-    return 1 if residency_failures else 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
