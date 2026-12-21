@@ -154,12 +154,12 @@ def test_incremental_tool_call_fsm_handles_chunked_nested_json():
 def test_zcc_sae_think_tiers_and_midstream_prefetch():
     live_mod = _load_mod("_test_live_zcc", "mcp/live.py")
 
-    # Tier 1 on initial locate step
+    # The initial planning step keeps the user's full budget
     nt1, b1, t1 = live_mod.select_sae_think(
         1200, no_think=False, retry_streak=0, steps_done=1,
         located=False, did_edit=False, verify_state="none", enabled=True,
     )
-    assert (nt1, b1, t1) == (False, 256, 1)
+    assert (nt1, b1, t1) == (False, 1200, 2)
 
     # Tier 2 when debugging failed verification
     nt2, b2, t2 = live_mod.select_sae_think(

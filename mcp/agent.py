@@ -133,7 +133,7 @@ Sources:
 - Conversation/pasted text: no tools. Combine only needed sources for mixed asks.
 
 Speed (each step = one full model round-trip):
-- Think briefly; do only what was asked, no extra polish.
+- Think until the next action is clear; do only what was asked, no extra polish.
 - Batch independent calls in one reply; prefer one complete command over several small ones.
 - Never repeat a <findings> search or a passed check; read a cited path.
 - On empty/blocked results, switch source/tool once; never widen root scans or repeat failing calls.

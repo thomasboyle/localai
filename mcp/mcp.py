@@ -463,7 +463,7 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
     total = len(order)
     if total == 0:
         return text
-    per = wide_per_file if total > file_cap else narrow_per_file
+    per = wide_per_file if total > file_cap else (narrow_per_file * 5 if total == 1 else narrow_per_file)
     shown = order[:file_cap]
     body: list[str] = []
     dropped_lines = 0
@@ -484,7 +484,7 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
             "Call grep with a specific subdirectory or read_file on one of the paths above.]"
         )
     else:
-        notes.append("[Showing up to 8 matching lines per file. read_file a path above for the rest.]")
+        notes.append(f"[Showing up to {per} matching lines per file. read_file a path above for the rest.]")
     return "\n".join(body + notes)
 
 
@@ -2032,6 +2032,11 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     if mode not in ("content", "files", "count", "index", "ranked"):
         raise ToolError("mode must be 'content', 'files', 'count', 'index' or 'ranked'.")
     target = _safe(path)
+    # Index mode is literal-only; alternation or a single-file target is served by a live scan.
+    if mode == "index" and ("|" in pattern or target.is_file()):
+        if "|" not in pattern:
+            pattern = re.escape(pattern)
+        mode = "content"
     if mode in ("index", "ranked"):
         if context:
             raise ToolError("Use read_file at a matching line for context, or grep with mode='content'.")

@@ -1728,13 +1728,12 @@ def test_agnostic_efficiency_monitor_and_done_stats(ws_env):
     s_good = em_good.summary(2)
     assert s_good["score"] == 100 and s_good["batch_ratio"] == 2.0 and s_good["nudges"] == 0
 
-    # 2) Unbatched single-call shell trickle (e.g. mkdir A -> move A -> mkdir B) triggers shell consolidation cue + think cap
+    # 2) Unbatched single-call shell trickle (e.g. mkdir A -> move A -> mkdir B) triggers shell consolidation cue
     em_shell = live.EfficiencyMonitor()
     for step in range(1, 4):
         em_shell.record_step([("run_command", False, True, False)])
     cue = em_shell.check(3, ctx_fill=0.3)
     assert "[efficiency]" in cue and "ONE single script/command" in cue
-    assert em_shell.think_cap() == 256
     # Cooldown prevents prompt spam on step 4
     assert em_shell.check(4, ctx_fill=0.3) == ""
 
@@ -1754,17 +1753,14 @@ def test_agnostic_efficiency_monitor_and_done_stats(ws_env):
     assert "[efficiency]" in ctx_cue and "78% full" in ctx_cue
     assert em_ctx.check(2, ctx_fill=0.80) == ""
 
-    # 5) select_sae_think respects efficiency_cap on routine post-locate steps without breaking error debugging
+    # 5) A stalled read-only streak keeps the full budget: that is when the model must work out what it is missing
     assert live.select_sae_think(
         1024, no_think=False, retry_streak=0, steps_done=4,
-        located=True, did_edit=False, verify_state="none",
-        last_step_kind="read", efficiency_cap=256,
-    ) == (False, 256, 1)
-    # Failure debugging still keeps full stepped budget
+        located=True, did_edit=False, verify_state="none", last_step_kind="read",
+    ) == (False, 1024, 2)
     assert live.select_sae_think(
-        1024, no_think=False, retry_streak=0, steps_done=4,
+        1024, no_think=False, retry_streak=2, steps_done=4,
         located=True, did_edit=True, verify_state="failed",
-        efficiency_cap=256,
     ) == (False, 1024, 2)
 
     # 6) Repeatedly paging the same file (e.g. _listing.txt) triggers the paging-spiral cue
@@ -1775,7 +1771,6 @@ def test_agnostic_efficiency_monitor_and_done_stats(ws_env):
                         read_paths=["D:\\Videos\\Movies\\_listing.txt"])
     page_cue = em_page.check(2, ctx_fill=0.4)
     assert "[efficiency]" in page_cue and "paged" in page_cue and "3+ times" in page_cue
-    assert em_page.think_cap() == 256
 
 
 def test_file_ops_batch_organise_and_run_command_hardening(ws_env, tmp_path_factory):
@@ -3475,10 +3470,12 @@ def test_no_think_sets_inkling_reasoning_effort_none():
 
 def test_first_step_and_post_verify_token_caps():
     live = _load_mod("live", MCP_DIR / "live.py")
-    assert live.cap_step_max_tokens(4096, 1, False) == 1024
+    assert live.cap_step_max_tokens(4096, 1, False) == 4096
     assert live.cap_step_max_tokens(4096, 2, False) == 4096
     assert live.cap_step_max_tokens(4096, 3, True) == 384
     assert live.cap_step_max_tokens(None, 1, False) is None
+    assert live.cap_step_max_tokens(2048, 2, False, think_budget=2048) == 3072
+    assert live.cap_step_max_tokens(2048, 2, False, think_unlimited=True, ctx=32768, prompt_est=1000) == 31704
     assert live.cap_step_max_tokens(4096, 1, False, no_think=True) == 2048
     assert live.cap_step_max_tokens(4096, 1, False, no_think=True, ctx=8192, prompt_est=7000) == 1128
     infer_req = ("Read dsl_examples.txt. Infer the grammar from the 5 examples, verify your hypothesis against "
@@ -3502,3 +3499,105 @@ def test_first_step_and_post_verify_token_caps():
 
 
 
+
+
+def test_repeated_truncated_read_pages_forward_and_index_grep_on_file(ws_env):
+    """A repeated read_file of a truncated range continues at the next offset instead of being refused,
+    and index grep with alternation on an existing file scans it live without a 'create it now' nudge."""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    cfg = a.Config(url="http://127.0.0.1:9/v1", ctx=8192, mode="yolo", workdir=ws_env, light_context=True)
+    tb = a.ToolBox()
+    seen = []
+
+    async def _fake_read(args):
+        o = args.get("offset", 1)
+        seen.append(o)
+        return f"{o}\tx\n[lines {o}-{o + 47} of 239. Use offset={o + 48} to continue.]", False
+
+    props = {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}
+    tb.add(a.Tool("read_file", "read", {"type": "object", "properties": props}, _fake_read, read_only=True))
+    sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    sess.events.append({"role": "user", "content": "fix the start button"})
+
+    async def _go():
+        q = json.dumps({"path": "app/main.py", "offset": 30, "limit": 80})
+        for i in range(3):
+            t, e = await sess._run_tool("read_file", q, f"r{i}")
+            assert not e and "already ran this exact" not in t
+        await sess.aclose()
+
+    asyncio.run(_go())
+    assert seen == [30, 78, 126]
+
+    m = _load_mod("test_mcp_mod", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    out = m.grep("greet|nomatch", path="app/main.py", mode="index")
+    assert "def greet" in out
+
+
+@pytest.mark.parametrize("think_budget", [-1, 2048])
+def test_thinking_level_is_never_reduced_during_investigation(ws_env, think_budget):
+    """Replays the rally-game run shape (8 read-only steps, then an answer) and inspects every model request.
+    The UI level must reach every step intact: ultra (-1) is unlimited and not bounded by max_tokens, and
+    no prompt tells the model to think briefly."""
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    calls_seen: list[dict] = []
+    tools = ["read_file", "grep"] * 4
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+            calls_seen.append(body)
+            n = len(calls_seen)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if n <= len(tools):
+                name = tools[n - 1]
+                args = {"path": "app/big.txt", "offset": n * 10} if name == "read_file" else {"pattern": f"payload{n}"}
+                delta = {"tool_calls": [{"index": 0, "id": f"c{n}", "function": {"name": name, "arguments": json.dumps(args)}}]}
+                ch = {"choices": [{"delta": delta, "finish_reason": "tool_calls"}]}
+            else:
+                ch = {"choices": [{"delta": {"content": "The start handler resets the mode; fixed."}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        async def run():
+            cfg = a.Config(url=f"http://127.0.0.1:{srv.server_address[1]}/v1", ctx=32768, mode="yolo",
+                           workdir=ws_env, light_context=True, max_tokens=2048)
+            tb = a.ToolBox()
+
+            async def _ok(args):
+                return f"app/big.txt:{args.get('offset', 5)}:line payload_data_here", False
+
+            props = {"path": {"type": "string"}, "offset": {"type": "integer"}, "pattern": {"type": "string"}}
+            for nm in ("read_file", "grep"):
+                tb.add(a.Tool(nm, nm, {"type": "object", "properties": props}, _ok, read_only=True))
+            sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"),
+                                    on_event=lambda _: None, think_budget=think_budget)
+            sess.feed("When I press click to start in the rally game nothing happens. Fix it.")
+            await sess.wait_idle()
+            await sess.aclose()
+
+        asyncio.run(run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert len(calls_seen) > len(tools)
+    for i, body in enumerate(calls_seen, 1):
+        system = " ".join(str(m.get("content")) for m in body["messages"] if m.get("role") == "system")
+        assert "think briefly" not in system.lower(), f"step {i}"
+        assert body.get("chat_template_kwargs") == {"enable_thinking": True}, f"step {i}"
+        assert body.get("reasoning_budget_tokens") == think_budget, f"step {i}: {body.get('reasoning_budget_tokens')}"
+        if think_budget < 0:
+            assert body.get("max_tokens") is None or body["max_tokens"] > 2048, f"step {i}: {body.get('max_tokens')}"
+        else:
+            assert body.get("max_tokens") >= think_budget + 1024, f"step {i}: {body.get('max_tokens')}"

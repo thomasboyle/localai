@@ -169,7 +169,7 @@ Tools:
 - <4 words with no action verb: ask one clarifying question; no workspace tools.
 
 Speed (minimise tool calls — each step is a full model round-trip):
-- Think briefly. If [auto-listing] says INDEX complete, that index is the inventory: act directly in the next call. A closed range already counts every file in that directory. Do NOT re-list, print a walk, or read the index back.
+- Think until you know the exact next action and what it must return, then act. If [auto-listing] says INDEX complete, that index is the inventory: act directly in the next call. A closed range already counts every file in that directory. Do NOT re-list, print a walk, or read the index back.
 - Organising/moving/renaming: classify from the listing you already have and mutate in that same next call (file_ops or one python script, dry_run=false). A script that only prints is a lookup, not that call. Do not re-list, do not lower max_depth, and do not dry_run first. When flattening, move files up and remove only the inner folder that is empty afterwards. Keep franchise folders grouped. Fix [check] warnings. Summarise ONLY paths verified in Result layout or script output.
 - Duplicates: same size is only a candidate; size and content must match. If [duplicate-report] is present, summarise those counts and stop. Else call find_duplicates(path=...). A list changes nothing. Dedupe only when asked, with dedupe_files. Leave program-tree paths in place. Quote only measured numbers.
 - Batch independent calls in one reply (list_dir, read_file, grep, edit_file, read-only scripts). They run together. Never repeat identical calls.
@@ -196,15 +196,20 @@ WORKSPACE_TOOLS = frozenset({
     "find_duplicates", "dedupe_files",
 })
 # Full budget on the first step of a request; step down after consecutive tool-error turns.
-_RETRY_THINK_BUDGETS = (512, 256)
-_FIRST_STEP_MAX_TOKENS = 1024
 _NO_THINK_STEP_MAX_TOKENS = 2048
 _NO_THINK_REASONING_CHAR_CAP = 2600
 _POST_VERIFY_MAX_TOKENS = 384
+_ACTION_TOKENS = 1024
 
 
 def cap_step_max_tokens(max_tokens, steps_done: int, verify_passed: bool, no_think: bool = False,
-                       ctx: int | None = None, prompt_est: int | None = None):
+                       ctx: int | None = None, prompt_est: int | None = None, think_unlimited: bool = False,
+                       think_budget: int | None = None):
+    if think_unlimited:
+        # Unlimited thinking (UI "ultra"): reasoning counts against max_tokens, so only the context bounds it.
+        if ctx and prompt_est and int(ctx) - int(prompt_est) - 64 > 0:
+            return max(256, int(ctx) - int(prompt_est) - 64)
+        return None
     if not max_tokens:
         return max_tokens
     cap = int(max_tokens)
@@ -212,11 +217,11 @@ def cap_step_max_tokens(max_tokens, steps_done: int, verify_passed: bool, no_thi
     # without letting prompt+generation overflow n_ctx.
     if no_think:
         cap = min(cap, _NO_THINK_STEP_MAX_TOKENS)
-    else:
-        if steps_done <= 1:
-            cap = min(cap, _FIRST_STEP_MAX_TOKENS)
-        if verify_passed:
-            cap = min(cap, _POST_VERIFY_MAX_TOKENS)
+    elif verify_passed:
+        cap = min(cap, _POST_VERIFY_MAX_TOKENS)
+    elif think_budget and think_budget > 0:
+        # A full thought must leave room for the tool call; otherwise the step is cut and thinking is switched off.
+        cap = max(cap, int(think_budget) + _ACTION_TOKENS)
     if ctx and prompt_est:
         remain = int(ctx) - int(prompt_est) - 64
         if remain > 0:
@@ -348,20 +353,6 @@ def is_low_signal(text: str) -> bool:
     return not any(w.lower() in _ACTION_VERBS for w in words)
 
 
-def step_think_budget(base: int | None, retry_streak: int) -> int | None:
-    """Full budget on turn 1; 512 then 256 after consecutive tool-error turns."""
-    if base is None:
-        return None
-    b = int(base)
-    if b < 0:
-        return b
-    streak = int(retry_streak or 0)
-    if streak <= 0:
-        return b
-    stepped = _RETRY_THINK_BUDGETS[0] if streak == 1 else _RETRY_THINK_BUDGETS[1]
-    return min(b, stepped)
-
-
 def _can_midstream_prefetch(idx: int, name: str, tool_calls: list[dict[str, Any]], tools: dict[str, Any]) -> bool:
     """Return True iff slot `idx` can be safely prefetched mid-stream without RAW or network hazards."""
     if name not in _PREFETCH_TOOLS:
@@ -393,66 +384,40 @@ def select_sae_think(
     enabled: bool = SAE_THINK_ENABLED,
     last_finish: str = "",
     last_step_kind: str = "",
-    efficiency_cap: int | None = None,
     has_auto_listing: bool = False,
     has_pending_checks: bool = False,
 ) -> tuple[bool, int | None, int]:
-    """Step-Aware 3-Tier Thinking controller (SAE-Think): returns (effective_no_think, budget, tier).
+    """Step-Aware Thinking controller (SAE-Think): returns (effective_no_think, budget, tier).
 
-    Tier 0: deterministic follow-ups (post-edit verify pass/stale, post-command summary, or after
-            thinking token-limit/repetition exhaustion) -> direct action without wasting think tokens.
-    Tier 1: initial locate / broad read steps or post-file_ops clean check -> compact 256-token budget.
-    Tier 2: Turn 1 with complete [auto-listing] ready to plan+execute, editing, failure/check fixing,
-            synthesis, or retries -> full stepped budget.
+    The user's thinking level is the budget for every step that plans, investigates, or decides:
+    planning, reading, stalls, and failures all keep it in full. A negative budget (UI "ultra") is
+    unlimited and is never reduced. Only steps whose action is already determined are trimmed:
+    Tier 0: the summary after a passing verify, after a clean mutating command, or recovery after a
+            token-limit/repetition cutoff inside <think>.
+    Tier 1: a 384-token check after edits made a build stale or after a clean file_ops.
     """
-    stepped = step_think_budget(base, retry_streak)
-    if no_think or not enabled or stepped is None or stepped < 0:
-        return no_think, stepped, 2
-    # Recovery after token-limit or repetition cutoff inside <think>: emit tool call / answer directly.
+    if no_think or not enabled or base is None or base < 0:
+        return no_think, base, 2
     if last_finish in ("length", "repetition"):
         return True, 0, 0
     if retry_streak > 0 or verify_state == "failed" or has_pending_checks or last_step_kind == "error":
-        return False, stepped, 2
-    # When [auto-listing] already supplied the full inventory on Turn 1, Turn 1 IS the plan+execute turn:
-    # give full Tier-2 thinking budget so the model classifies every item accurately in ONE call!
-    if has_auto_listing and steps_done <= 1:
-        return False, stepped, 2
-    # Tier 0: after edits when verification just passed (final summary),
-    # or immediately after a clean effectful run_command (e.g. build/script execution).
+        return False, base, 2
     if did_edit and verify_state == "passed" and steps_done >= 2:
         return True, 0, 0
-    # After edits when an earlier build/test became stale, keep a 384-token budget so multi-file edits don't run blind.
     if did_edit and verify_state == "stale" and steps_done >= 2:
-        return False, min(stepped, 384), 1
+        return False, min(base, 384), 1
     if last_step_kind == "command_ok" and steps_done >= 2:
         return True, 0, 0
-    # The first tool step was a lookup. This generation is the plan: full budget, then one
-    # batch (parallel reads, or the single mutating script). Later lookups stay short.
-    if not did_edit and last_step_kind == "read" and steps_done == 2:
-        return False, stepped, 2
-    # After file_ops with zero [check] warnings, keep a dedicated Verification Thinking budget (384 tokens)
-    # so the model verifies every placement, grouping, and path against the user's request before replying.
     if last_step_kind == "file_ops_ok" and steps_done >= 2:
-        return False, min(stepped, 384), 1
-    # Tier 1: initial locate step before entering synthesis/edit phase (only step 1 so web/shell/media tasks aren't permanently capped).
-    if not did_edit and steps_done <= 1:
-        return False, min(stepped, 256), 1
-    # Routine read/inspection step after locating (not editing yet, no failures): stay crisp.
-    if not did_edit and last_step_kind in ("read", "web") and steps_done >= 2:
-        cap = min(stepped, 512)
-        if efficiency_cap is not None and efficiency_cap > 0:
-            cap = min(cap, efficiency_cap)
-        return False, cap, 1
-    if efficiency_cap is not None and efficiency_cap > 0:
-        return False, min(stepped, efficiency_cap), 1
-    return False, stepped, 2
+        return False, min(base, 384), 1
+    return False, base, 2
 
 
 class EfficiencyMonitor:
     """Task-agnostic runtime efficiency controller for any agent burst (coding, filesystem, shell,
     web research, diagnostics). Never hard-blocks tools; detects universal waste patterns (unbatched
     single-call trickles, discovery drift, zero-gain spin loops, context pressure), emits rate-limited
-    append-only 1-line cues, gently caps redundant think tokens, and reports burst efficiency stats."""
+    append-only 1-line cues, and reports burst efficiency stats. It never reduces thinking."""
 
     def __init__(self) -> None:
         self.reset()
@@ -511,12 +476,6 @@ class EfficiencyMonitor:
         any_gain = any(not err and not lg for _, err, _, lg in step_records)
         self.readonly_streak = 0 if any_effect else self.readonly_streak + 1
         self.zero_gain_streak = 0 if any_gain else self.zero_gain_streak + 1
-
-    def think_cap(self) -> int | None:
-        """Suggest a tighter thinking budget during routine trickles, drift, paging spirals, or zero-gain spins."""
-        if self.zero_gain_streak >= 2 or self.readonly_streak >= 3 or self._single_streak >= 3 or self._paged_path:
-            return 256
-        return None
 
     def check(self, step_num: int, ctx_fill: float = 0.0) -> str:
         """Return at most one short, rate-limited, task-agnostic [efficiency] cue (or '')."""
@@ -631,6 +590,7 @@ def grep_is_refinement(searches: list[dict], path: str, pattern: str) -> bool:
     return False
 
 
+_READ_MORE_RE = re.compile(r"Use offset=(\d+) to continue")
 _GREP_LINE_RE = re.compile(r"^(.*?):(\d+):")
 _GREP_COUNT_RE = re.compile(r"^[^:]+:\d+$")
 
@@ -674,7 +634,7 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
     total = len(order)
     if total == 0:
         return text
-    per = wide_per_file if total > file_cap else narrow_per_file
+    per = wide_per_file if total > file_cap else (narrow_per_file * 5 if total == 1 else narrow_per_file)
     shown = order[:file_cap]
     body: list[str] = []
     dropped_lines = 0
@@ -695,7 +655,7 @@ def cap_grep_output(text: str, file_cap: int = 15, wide_per_file: int = 2, narro
             "Call grep with a specific subdirectory or read_file on one of the paths above.]"
         )
     else:
-        notes.append("[Showing up to 8 matching lines per file. read_file a path above for the rest.]")
+        notes.append(f"[Showing up to {per} matching lines per file. read_file a path above for the rest.]")
     return "\n".join(body + notes)
 
 
@@ -4661,6 +4621,20 @@ class LiveSession:
             name == "run_command" and is_explore_command(str(args.get("command") or ""))
         )
         prior_n = call_counts.get(sig, 0)
+        read_next = getattr(self, "_read_next", None)
+        if not isinstance(read_next, dict):
+            read_next = self._read_next = {}
+        # A repeated read_file of a truncated range pages forward instead of dead-ending the model.
+        for _ in range(20):
+            if not (name == "read_file" and prior_n >= 1 and read_next.get(sig)):
+                break
+            args = {**args, "offset": read_next[sig]}
+            sig = name + json.dumps(args, sort_keys=True, default=str)
+            prior_n = call_counts.get(sig, 0)
+            if prior_n == 0:
+                _n = (f"[harness] You already read that range, so this shows the next lines "
+                      f"(offset={args['offset']}).")
+                note = _n if not note else note + "\n" + _n
         # Stop alternating identical read/explore loops (e.g. dir -> read -> dir) on the 2nd call,
         # surviving compaction! Non-explore effectful calls still allow up to 2 repeats.
         if (is_ro_or_explore and prior_n >= 1) or self._recent_calls[-3:].count(sig) >= 2:
@@ -5013,6 +4987,9 @@ class LiveSession:
             call_counts.clear()
             seen_heads.clear()
         self._call_digests[call_id] = self.ledger.record(name, args, text, is_err)
+        if name == "read_file" and not is_err:
+            m_more = _READ_MORE_RE.search(raw_text or "")
+            read_next[sig] = int(m_more.group(1)) if m_more else None
         root = getattr(self.ws, "root", None)
         request = self._last_user_text()
         if name == "read_file" and not is_err:
@@ -5028,7 +5005,9 @@ class LiveSession:
         if name in ("edit_file", "write_file") and not is_err:
             self.ledger.note_project(project_root_of(root, str(args.get("path") or "")))
             self._shown_sources = False
-        if not deduped_out and name in ("grep", "glob") and not is_err and _is_empty_search(name, text):
+        _search_fp = _resolve_under(root, str(args.get("path") or ".")) if name in ("grep", "glob") else None
+        if (not deduped_out and name in ("grep", "glob") and not is_err and _is_empty_search(name, text)
+                and not (_search_fp is not None and _search_fp.is_file())):
             where = str(args.get("path") or ".")
             text = (text + f"\n[harness] Nothing matching exists yet under {where}. If the request needs it, "
                     "create it now (write_file/edit_file) instead of searching again.")
@@ -5159,7 +5138,6 @@ class LiveSession:
                     verify_state=str(self._verify_state or "none"),
                     last_finish=self._last_finish,
                     last_step_kind=self._last_step_kind,
-                    efficiency_cap=self.efficiency.think_cap(),
                     has_auto_listing=bool(getattr(self, "_prompt_host_dirs", None)),
                     has_pending_checks=bool(
                         getattr(self, "_file_ops_checks", None) or getattr(self, "_file_ops_failed", 0) > 0
@@ -5205,6 +5183,8 @@ class LiveSession:
                     self.cfg.max_tokens, self._steps_done, self._verify_state == "passed",
                     no_think=eff_no_think, ctx=int(getattr(self.cfg, "ctx", 0) or 0) or None,
                     prompt_est=prompt_est or None,
+                    think_unlimited=not eff_no_think and think_budget is not None and think_budget < 0,
+                    think_budget=None if eff_no_think else think_budget,
                 )
                 self._log({"type": "model_request", "iteration": self._steps_done,
                            "max_tokens": step_max_tokens, "no_think": eff_no_think,
