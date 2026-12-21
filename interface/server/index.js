@@ -325,7 +325,8 @@ async function handleApi(req, res, url) {
         .filter(([, v]) => v)
         .map(([k]) => k);
       write({ type: 'harness', name: harnessName(), simulate: agentBridge.status.simulate, live: Boolean(agentBridge.status.live) });
-      const thinkBudget = payload.thinking_level != null && String(payload.thinking_level) !== ''
+      const thinkBudget = llama.isReasoningEnabled(settings)
+        && payload.thinking_level != null && String(payload.thinking_level) !== ''
         ? budgetFor(payload.thinking_level)
         : undefined;
       const emitOnce = (ev) => {
@@ -540,7 +541,8 @@ async function handleApi(req, res, url) {
       .then((result) => {
         if (result && result.cancelled) {
           if (!closed) writeEv({ phase: 'cancelled', ...result });
-        } else {
+        } else if (agentBridge.status.running) {
+          // Warmup fills the shared llama slot with [system + tools] (~2k+ tokens); skip until MCP agent is active.
           scheduleAgentWarmup(s, { force: true });
         }
       })
@@ -726,8 +728,15 @@ async function proxyChatCompletions(req, res, settings) {
     return sendJson(res, 400, { error: 'invalid json' });
   }
 
-  // Thinking level (UI) -> llama.cpp reasoning budget. Absent for non-UI callers.
-  applyThinkingParams(payload, payload.thinking_level);
+  // Thinking level (UI) -> llama.cpp reasoning budget only when reasoning is enabled.
+  if (llama.isReasoningEnabled(settings)) {
+    applyThinkingParams(payload, payload.thinking_level);
+  } else {
+    delete payload.thinking_level;
+    delete payload.reasoning_budget_tokens;
+    if (payload.chat_template_kwargs) delete payload.chat_template_kwargs.enable_thinking;
+    if (payload.reasoning_effort == null || payload.reasoning_effort === '') payload.reasoning_effort = 'none';
+  }
   // The UI asks for a compaction notice inline in the stream; other clients never see it
   const wantsCompactionNotice = payload.compaction_notice === true;
   delete payload.compaction_notice;
@@ -759,7 +768,7 @@ async function proxyChatCompletions(req, res, settings) {
   let compactionEvent = null;
   if (!payload.synthetic && Array.isArray(payload.messages) && payload.messages.length > 3) {
     const compacted = await compaction.compactHistoryStable(payload.messages, {
-      contextSize: Number(settings.context_size || 8192),
+      contextSize: llama.effectiveServerContextSize(settings),
       hasTools: false,
     });
     if (compacted.compacted || compacted.reusedCheckpoint || compacted.clearedCount > 0) {
@@ -920,7 +929,7 @@ server.listen(UI_PORT, '127.0.0.1', async () => {
     const adopted = await llama.adoptIfMatching(bootSettings, bootSettings.selected_model);
     if (adopted) {
       console.log('[localai-interface] adopted llama-server', adopted);
-      scheduleAgentWarmup(bootSettings, { force: false });
+      if (agentBridge.status.running) scheduleAgentWarmup(bootSettings, { force: false });
     } else {
       console.log('[localai-interface] no llama-server adopted; load a model from the UI');
     }

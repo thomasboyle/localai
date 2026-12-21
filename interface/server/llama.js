@@ -5,6 +5,12 @@ const fs = require('fs');
 const path = require('path');
 const { DATA } = require('./paths');
 const { readGgufMeta, planLoopedMoePlacement, planDenseFullGpuLaunch } = require('./ggufMeta');
+const {
+  draftPairsWithTarget,
+  findPairedDraftForTarget,
+  inferChainedSpecFromDraftFilename,
+  inferDraftSpecType,
+} = require('./models');
 
 const state = {
   child: null,
@@ -352,9 +358,40 @@ function resolveKvCacheTypes(settings, extras = null) {
   const unquantizedV = configuredV === 'f16' || configuredV === 'bf16' || configuredV === 'f32';
   const defaultCtk = configuredK;
   const defaultCtv = (!flashAttn && !unquantizedV) ? 'f16' : configuredV;
-  const ctk = extrasGetFlagValue(ex, ['-ctk', '--cache-type-k']) || defaultCtk;
-  const ctv = extrasGetFlagValue(ex, ['-ctv', '--cache-type-v']) || defaultCtv;
+  let ctk = extrasGetFlagValue(ex, ['-ctk', '--cache-type-k']) || defaultCtk;
+  let ctv = extrasGetFlagValue(ex, ['-ctv', '--cache-type-v']) || defaultCtv;
+  // CUDA flash-attn has no vec kernel for q8_0 K + q5_1 V; llama promotes both to f16 (slow).
+  if (flashAttn && ctk === 'q8_0' && ctv === 'q5_1') {
+    ctv = 'q8_0';
+  }
   return { ctk, ctv };
+}
+
+function specUsesDraftModel(settings, opts = null) {
+  const spec = settings.spec_decode == null ? '' : String(settings.spec_decode).trim().toLowerCase();
+  const specOff = spec === 'off' || spec === 'false';
+  if (specOff) return false;
+  if (opts && opts.draftModelPath) return true;
+  if (spec.includes('draft-dflash') || spec.includes('draft-dspark') || spec === 'draft' || spec.includes('ngram-mod,draft')) return true;
+  if (settings.draft_model) return true;
+  return false;
+}
+
+/** Reserve KV slots below -c for DFlash verify batches (avoids "memory slot for batch of size 8" at ctx fill). */
+function effectiveServerContextSize(settings, opts = null) {
+  const ctx = Number(settings.context_size) || 32768;
+  if (!specUsesDraftModel(settings, opts)) return ctx;
+  const reserveRaw = settings.spec_ctx_reserve;
+  const reserve = reserveRaw == null || reserveRaw === ''
+    ? 128
+    : Number(reserveRaw);
+  const r = Number.isFinite(reserve) && reserve >= 0 ? reserve : 128;
+  return Math.max(2048, ctx - r);
+}
+
+function isReasoningEnabled(settings) {
+  const mode = settings.reasoning == null ? '' : String(settings.reasoning).trim().toLowerCase();
+  return Boolean(mode) && !['off', 'false', '0', 'none'].includes(mode);
 }
 
 function effectiveSpecType(extras, settings) {
@@ -407,6 +444,39 @@ const BOOLEAN_EXTRA_FLAGS = new Set([
   '--jinja',
   '--spec-default',
 ]);
+
+function stripSidecarDraftFromExtras(extras) {
+  let out = stripExtrasFlags(extras, [
+    '-md', '--model-draft',
+    '-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft',
+    '-ctkd', '--spec-draft-type-k', '--cache-type-k-draft',
+    '-ctvd', '--spec-draft-type-v', '--cache-type-v-draft',
+    '--spec-draft-n-max', '--draft-max',
+    '--spec-ngram-mod-n-match',
+    '--spec-ngram-mod-n-min',
+    '--spec-ngram-mod-n-max',
+  ]);
+  const specIdx = out.findIndex((a) => a === '--spec-type');
+  if (specIdx >= 0 && specIdx + 1 < out.length) {
+    const types = parseSpecTypes(out[specIdx + 1])
+      .filter((t) => !t.startsWith('draft') && !t.startsWith('eagle'));
+    if (types.length === 0) {
+      out.splice(specIdx, 2);
+    } else {
+      out[specIdx + 1] = types.join(',');
+    }
+  }
+  return out;
+}
+
+/** Merge tensor override patterns into one -ot value (llama.cpp rejects duplicate -ot). */
+function appendTensorOverrides(extras, overrides) {
+  const patterns = (overrides || []).map((s) => String(s).trim()).filter(Boolean);
+  if (patterns.length === 0) return;
+  const stripped = stripExtrasFlags(extras, ['-ot', '--override-tensor']);
+  extras.length = 0;
+  extras.push(...stripped, '-ot', patterns.join(','));
+}
 
 function stripExtrasFlags(extras, names, { stripValues = true, dropCpuExpsOt = false } = {}) {
   const set = new Set(names);
@@ -540,6 +610,12 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (platform === 'win32' && !hasEnvKey(childEnv, 'GGML_CUDA_WDDM_SPIN_US')) {
       childEnv.GGML_CUDA_WDDM_SPIN_US = '2000';
+    }
+    if (platform === 'win32' && !hasEnvKey(childEnv, 'GGML_CUDA_CACHE_SAME_STREAM')) {
+      childEnv.GGML_CUDA_CACHE_SAME_STREAM = '1';
+    }
+    if (platform === 'win32' && !hasEnvKey(childEnv, 'GGML_CUDA_CACHE_FILL_BLOCKS')) {
+      childEnv.GGML_CUDA_CACHE_FILL_BLOCKS = '8';
     }
     if (!hasEnvKey(childEnv, 'LLAMA_SPEC_DFLASH_NGRAM_EXTEND')) {
       childEnv.LLAMA_SPEC_DFLASH_NGRAM_EXTEND = '1';
@@ -738,6 +814,7 @@ function evaluateRuntimeHealth(runtime) {
  */
 function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   const ctx = Number(settings.context_size) || 32768;
+  const serverCtx = effectiveServerContextSize(settings, opts);
   const autoNgl = isGpuLayersAuto(settings.gpu_layers);
   const nglArg = autoNgl ? 'auto' : String(settings.gpu_layers);
 
@@ -745,7 +822,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     '-m', modelPath,
     '--host', '127.0.0.1',
     '--port', String(settings.llama_port),
-    '-c', String(ctx),
+    '-c', String(serverCtx),
     '-ngl', nglArg,
     '-t', String(settings.threads),
     '--metrics',
@@ -773,13 +850,21 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   }
 
   if (settings.parallel_slots) args.push('-np', String(settings.parallel_slots));
-  if (settings.reasoning) args.push('--reasoning', String(settings.reasoning));
-  // Extract <think>/channel thought into reasoning_content for every thinking model.
-  // Skip if the user already set --reasoning-format in extra_args.
-  const extrasHasReasonFmt = extrasHasFlag(extrasRaw, ['--reasoning-format']);
-  if (!extrasHasReasonFmt) args.push('--reasoning-format', 'deepseek');
+  if (isReasoningEnabled(settings)) {
+    args.push('--reasoning', String(settings.reasoning));
+    const extrasHasReasonFmt = extrasHasFlag(extrasRaw, ['--reasoning-format']);
+    if (!extrasHasReasonFmt) args.push('--reasoning-format', 'deepseek');
+  } else if (!extrasHasFlag(extrasRaw, ['--no-reasoning-preserve', '--reasoning-preserve'])) {
+    // Template defaults to preserving reasoning, which spends the decode budget on a hidden thinking block.
+    extrasRaw.push('--no-reasoning-preserve');
+  }
+  if (!isReasoningEnabled(settings) && !extrasHasFlag(extrasRaw, ['--reasoning-effort'])) {
+    // Inkling's template otherwise injects thinking effort 0.9 on every turn.
+    extrasRaw.push('--reasoning-effort', 'none');
+  }
   if (mmprojPath) args.push('--mmproj', mmprojPath);
 
+  let autoInjectedMoeCacheFit = false;
   if (autoNgl) {
     // Auto mode: let fit (or looped-core planner) pack whole MoE experts into VRAM.
     extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe'], { dropCpuExpsOt: true });
@@ -791,6 +876,10 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       }
       if (!extrasHasFlag(extrasRaw, ['--no-op-offload', '--op-offload'])) {
         extrasRaw.push('--no-op-offload');
+      }
+      if (!extrasHasFlag(extrasRaw, ['--moe-cache-fit', '--moe-cache-mib'])) {
+        extrasRaw.push('--moe-cache-fit');
+        autoInjectedMoeCacheFit = true;
       }
     }
   }
@@ -809,37 +898,79 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   // Opt-in lossless speculative decoding (n-gram, draft / DFlash2 sidecar, or hybrid ngram-mod,draft-dflash2).
   const rawSpecSetting = settings.spec_decode == null ? 'none' : String(settings.spec_decode).trim().toLowerCase();
   const specExplicitlyDisabled = rawSpecSetting === 'off' || rawSpecSetting === 'false';
-  const draftModelPath = specExplicitlyDisabled
+  let draftModelPath = specExplicitlyDisabled
     ? null
     : ((opts && opts.draftModelPath) || settings.draft_model || null);
+  let effectiveSpecSetting = rawSpecSetting;
+  if (
+    draftModelPath
+    && modelPath
+    && !draftPairsWithTarget(modelPath, draftModelPath)
+  ) {
+    draftModelPath = null;
+    const withoutDraft = parseSpecTypes(effectiveSpecSetting)
+      .filter((t) => !t.startsWith('draft') && !t.startsWith('eagle'));
+    effectiveSpecSetting = withoutDraft.length ? withoutDraft.join(',') : 'none';
+  }
+  const specRequestsSidecarDraft = parseSpecTypes(rawSpecSetting)
+    .some((t) => t.startsWith('draft') || t.startsWith('eagle'));
+  if (
+    !draftModelPath
+    && modelPath
+    && !specExplicitlyDisabled
+    && (specRequestsSidecarDraft || settings.draft_model)
+  ) {
+    const paired = findPairedDraftForTarget(modelPath, settings.models_folder);
+    if (paired) draftModelPath = paired.path;
+  }
+  if (draftModelPath && modelPath && draftPairsWithTarget(modelPath, draftModelPath)) {
+    const draftType = inferDraftSpecType(path.basename(draftModelPath));
+    const types = parseSpecTypes(effectiveSpecSetting);
+    const draftTypes = types.filter((t) => t.startsWith('draft') || t.startsWith('eagle'));
+    const hasNgramInSettings = types.includes('ngram-mod');
+    if (
+      (draftTypes.length === 0 || !draftTypes.includes(draftType))
+      && (specRequestsSidecarDraft || settings.draft_model || (opts && opts.draftModelPath))
+    ) {
+      effectiveSpecSetting = hasNgramInSettings || draftType !== 'draft'
+        ? inferChainedSpecFromDraftFilename(path.basename(draftModelPath))
+        : draftType;
+    }
+  }
+  if (
+    draftModelPath
+    && modelPath
+    && !draftPairsWithTarget(modelPath, draftModelPath)
+  ) {
+    draftModelPath = null;
+    const withoutDraft = parseSpecTypes(effectiveSpecSetting)
+      .filter((t) => !t.startsWith('draft') && !t.startsWith('eagle'));
+    effectiveSpecSetting = withoutDraft.length ? withoutDraft.join(',') : 'none';
+  }
   const hasExplicitDraftFlag = extrasHasFlag(extras, ['-md', '--model-draft']);
   if (!extrasHasFlag(extras, ['--spec-type', '--spec-default'])) {
-    if (rawSpecSetting && rawSpecSetting !== 'none' && !specExplicitlyDisabled) {
-      extras.push('--spec-type', rawSpecSetting);
+    if (effectiveSpecSetting && effectiveSpecSetting !== 'none' && !specExplicitlyDisabled) {
+      extras.push('--spec-type', effectiveSpecSetting);
     } else if (draftModelPath && !hasExplicitDraftFlag) {
-      const dn = path.basename(String(draftModelPath)).toLowerCase();
-      // Chain zero-cost ngram-mod before DFlash2 so >=8-token exact repeats skip the draft GPU pass
-      // and verify up to 16 tokens in one pass while non-repeats fall through to DFlash2.
-      const inferredSpec = dn.includes('dflash2')
-        ? 'ngram-mod,draft-dflash2'
-        : (dn.includes('dflash') ? 'ngram-mod,draft-dflash' : 'draft');
-      extras.push('--spec-type', inferredSpec);
+      extras.push('--spec-type', inferChainedSpecFromDraftFilename(path.basename(draftModelPath)));
     }
   }
   const activeSpecType = effectiveSpecType(extras, settings);
   const activeSpecTypes = parseSpecTypes(activeSpecType);
-  const hasDflashSpec = activeSpecTypes.some((t) => t === 'draft-dflash2' || t === 'draft-dflash');
+  const hasBlockDraftSpec = activeSpecTypes.some(
+    (t) => t === 'draft-dflash2' || t === 'draft-dflash' || t === 'draft-dspark',
+  );
   const hasNgramModSpec = activeSpecTypes.includes('ngram-mod');
   const isDraftSpec = activeSpecTypes.some((t) => t.startsWith('draft') || t.startsWith('eagle'));
   if (hasNgramModSpec) {
-    appendNgramModDefaults(extras, { chainedWithDflash: hasDflashSpec });
+    appendNgramModDefaults(extras, { chainedWithDflash: hasBlockDraftSpec });
   }
   if (draftModelPath && !hasExplicitDraftFlag && isDraftSpec) {
     extras.push('-md', String(draftModelPath));
     if (!extrasHasFlag(extras, ['-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft'])) {
       extras.push('-ngld', '99');
     }
-    if (hasDflashSpec && !extrasHasFlag(extras, ['--spec-draft-n-max', '--draft-max'])) {
+    if (hasBlockDraftSpec && !extrasHasFlag(extras, ['--spec-draft-n-max', '--draft-max'])) {
       extras.push('--spec-draft-n-max', '7');
     }
     if (settings.flash_attn !== false) {
@@ -874,6 +1005,22 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('-ctv', ctv);
   }
 
+  const isLoopedMoe = Boolean(
+    ggufInfo && ggufInfo.isMoE && ggufInfo.loopCount != null && ggufInfo.loopCount > 1
+  );
+  // Looped-MoE prefill is PCIe-bound at ub=512. Raise the launch ubatch and plan
+  // expert placement with that same ub so the compute buffer stays inside VRAM.
+  if (isLoopedMoe && effectiveUb < 2048) {
+    effectiveUb = 2048;
+    const ubIdxPre = extras.indexOf('-ub');
+    if (ubIdxPre >= 0 && ubIdxPre + 1 < extras.length) {
+      extras[ubIdxPre + 1] = '2048';
+    } else if (!extrasHasFlag(extras, ['-ub', '--ubatch-size'])) {
+      extras.push('-ub', '2048');
+    }
+  }
+  const planUb = effectiveUb;
+
   // Generic looped-MoE core-first placement: stock -fit ignores loop_count > 1 and
   // aborts when -ot is set, so when a looped MoE model exceeds free VRAM, compute an
   // exact -ot plan that fills VRAM with contiguous looped-core experts first.
@@ -894,20 +1041,46 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   }
   let loopPlan = null;
   let denseFullGpu = null;
+  let hybridDropSidecarDraft = false;
   if (autoNgl && !userHasOt && ggufInfo && freeVramMib != null && freeVramMib > 0) {
     let fileSizeBytes = opts && opts.fileSizeBytes != null ? Number(opts.fileSizeBytes) : null;
     if (fileSizeBytes == null && modelPath) {
       try { fileSizeBytes = fs.statSync(modelPath).size; } catch { /* ignore */ }
     }
+    const sidecarDraftPlanned = Boolean(draftReserveMib > 0 && (draftModelPath || effectiveDraftPath));
     loopPlan = planLoopedMoePlacement(ggufInfo, {
-      freeVramMib,
+      freeVramMib: sidecarDraftPlanned
+        ? Math.max(512, freeVramMib - draftReserveMib)
+        : freeVramMib,
       ctx,
       ctk,
       ctv,
-      ubatchSize: effectiveUb,
+      ubatchSize: planUb,
       fitTargetMib,
       fileSizeBytes,
     });
+    // Sidecar draft (dspark/DFlash) on partial GPU offload costs ~10x decode vs ngram-mod alone.
+    if (loopPlan && sidecarDraftPlanned && !hasExplicitDraftFlag) {
+      hybridDropSidecarDraft = true;
+      const replanned = stripSidecarDraftFromExtras(extras);
+      extras.length = 0;
+      extras.push(...replanned);
+      if (parseSpecTypes(extrasGetFlagValue(extras, ['--spec-type']) || '').includes('ngram-mod')) {
+        appendNgramModDefaults(extras, { chainedWithDflash: false });
+      } else if (!extrasHasFlag(extras, ['--spec-type', '--spec-default'])) {
+        extras.push('--spec-type', 'ngram-mod');
+        appendNgramModDefaults(extras, { chainedWithDflash: false });
+      }
+      loopPlan = planLoopedMoePlacement(ggufInfo, {
+        freeVramMib,
+        ctx,
+        ctk,
+        ctv,
+        ubatchSize: planUb,
+        fitTargetMib,
+        fileSizeBytes,
+      });
+    }
     if (!loopPlan && !ggufInfo.isMoE) {
       denseFullGpu = planDenseFullGpuLaunch(ggufInfo, {
         freeVramMib,
@@ -925,9 +1098,28 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   // Inject / normalize fit policy for auto offload.
   if (loopPlan) {
     const nglIdx = args.indexOf('-ngl');
-    if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
-    for (const ov of loopPlan.overrides) {
-      extras.push('-ot', ov);
+    // Inkling hybrid offload: ngl 99 + -ot (not 999) avoids WDDM VRAM overcommit on 8GB Pascal.
+    if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '99';
+    appendTensorOverrides(extras, loopPlan.overrides);
+    // Looped hybrid decode with ngram-mod is faster packing GPU expert layers than
+    // giving that VRAM to a tiny MoE cache. Honor explicit --moe-cache-fit / --moe-cache-mib.
+    if (autoInjectedMoeCacheFit && !extrasHasFlag(extras, ['--moe-cache-cpu-share', '--moe-cache-mib'])) {
+      const strippedCache = stripExtrasFlags(extras, ['--moe-cache-fit']);
+      extras.length = 0;
+      extras.push(...strippedCache);
+    }
+    // Partial MoE offload: op-offload + poll beat --no-op-offload on hybrid decode (see vulkan_decode_profile).
+    const strippedOp = stripExtrasFlags(extras, ['--no-op-offload', '--op-offload']);
+    extras.length = 0;
+    extras.push(...strippedOp, '--op-offload');
+    if (!extrasHasFlag(extras, ['--poll'])) {
+      extras.push('--poll', '100');
+    }
+    if (!extrasHasFlag(extras, ['-b', '--batch-size'])) {
+      extras.push('-b', '2048');
+    }
+    if (!extrasHasFlag(extras, ['-tb', '--threads-batch'])) {
+      extras.push('-tb', '16');
     }
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'off');
@@ -941,9 +1133,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   } else if (denseFullGpu) {
     const nglIdx = args.indexOf('-ngl');
     if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
-    for (const ov of denseFullGpu.overrides || []) {
-      extras.push('-ot', ov);
-    }
+    appendTensorOverrides(extras, denseFullGpu.overrides || []);
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'off');
     } else {
@@ -973,12 +1163,12 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       }
     }
     if (!extrasHasFlag(extras, ['-fitc', '--fit-ctx'])) {
-      extras.push('-fitc', String(ctx));
+      extras.push('-fitc', String(serverCtx));
     } else {
       for (let i = 0; i < extras.length; i++) {
         if ((extras[i] === '-fitc' || extras[i] === '--fit-ctx') && i + 1 < extras.length) {
           const cur = Number(extras[i + 1]);
-          if (!Number.isFinite(cur) || cur < ctx) extras[i + 1] = String(ctx);
+          if (!Number.isFinite(cur) || cur < serverCtx) extras[i + 1] = String(serverCtx);
         }
       }
     }
@@ -1527,6 +1717,9 @@ module.exports = {
   status,
   baseUrl,
   buildArgs,
+  appendTensorOverrides,
+  effectiveServerContextSize,
+  isReasoningEnabled,
   subscribe,
   emit,
 };

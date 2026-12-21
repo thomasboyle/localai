@@ -1645,7 +1645,10 @@ function buildUserContent(text, attachments) {
 
 
 async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = state.thinkingLevel, chatId = null) {
-  const body = { messages: apiMessages, thinking_level: thinkingLevel };
+  const body = { messages: apiMessages };
+  if (state.settings?.reasoning && String(state.settings.reasoning).toLowerCase() !== 'off') {
+    body.thinking_level = thinkingLevel;
+  }
   if (chatId) body.chat_id = chatId;
   const res = await fetch('/api/v1/agent', {
     method: 'POST',
@@ -2105,7 +2108,9 @@ async function runTurn({ chatId, text, atts, thinkingLevel, draftChat = null }) 
         body: JSON.stringify({
           messages: apiMessages,
           stream: true,
-          thinking_level: thinkingLevel,
+          ...(state.settings?.reasoning && String(state.settings.reasoning).toLowerCase() !== 'off'
+            ? { thinking_level: thinkingLevel }
+            : {}),
           compaction_notice: true,
         }),
         signal: ac.signal,

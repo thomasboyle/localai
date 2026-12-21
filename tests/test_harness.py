@@ -6,8 +6,11 @@ import http.server
 import importlib.util
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -891,14 +894,14 @@ def test_live_media_folder_organisation_unblocked(ws_env, tmp_path_factory):
         evs = asyncio.run(run())
         # Exactly 4 model turns (no forced extra turn after confirmation proposal!)
         assert step["n"] == 4
-        # All 6 list_dir calls ran + 1 run_command ran; ZERO phantom grep calls!
-        tool_names = [nm for nm, _ in observed_tools]
-        assert tool_names.count("list_dir") == 6
-        assert tool_names.count("run_command") == 1
-        assert tool_names.count("grep") == 0
-        # Zero tool errors!
-        tool_errors = [e for e in evs if e.get("type") == "tool_result" and e.get("status") == "error"]
-        assert tool_errors == []
+        # Named host folder is auto-indexed, so repeat list_dir/dir lookups are refused.
+        # The explore command must stay run_command and never be rewritten to grep.
+        tool_calls = [e for e in evs if e.get("type") == "tool_call" and e.get("status") == "pending"]
+        assert any(e.get("name") == "run_command" for e in tool_calls)
+        assert not any(e.get("name") == "grep" for e in tool_calls)
+        tool_results = [e for e in evs if e.get("type") == "tool_result"]
+        assert any("INDEX complete" in str(e.get("content") or "") for e in tool_results)
+        assert not any("Tool crashed" in str(e.get("content") or "") for e in tool_results)
         done = [e for e in evs if e.get("type") == "done"]
         assert len(done) == 1 and "proposed Jellyfin folder structure" in done[0]["content"]
     finally:
@@ -909,12 +912,13 @@ def test_live_media_folder_organisation_unblocked(ws_env, tmp_path_factory):
 def test_inproc_mcp_toolbox_and_windows_json_repair(ws_env):
     a = _load_mod("agent", MCP_DIR / "agent.py")
 
-    # 1) In-process ToolBox loads all 10 built-in tools without spawning a subprocess
+    # 1) In-process ToolBox loads all built-in tools without spawning a subprocess
     tb = a.ToolBox()
     tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
     assert set(tb.tools) == {
         "glob", "list_dir", "grep", "read_file", "write_file",
         "edit_file", "file_ops", "run_command", "web_search", "web_fetch", "system_info",
+        "find_duplicates", "dedupe_files",
     }
     # Schemas are compact: no Pydantic 'title', nullable start_line collapsed to integer
     assert "title" not in tb.tools["edit_file"].schema
@@ -1043,6 +1047,8 @@ def test_live_resilience_overflow_503_repetition_and_sae_tier0(ws_env):
         assert any(e.get("type") == "repetition_cut" and e.get("where") == "reasoning" for e in evs)
         # Final recovery request forced Tier 0 (enable_thinking=False)
         assert calls_seen[4].get("chat_template_kwargs") == {"enable_thinking": False}
+        assert calls_seen[4].get("reasoning_effort") == "none"
+        assert calls_seen[4].get("reasoning_budget_tokens") == 512
         done = [e for e in evs if e.get("type") == "done"]
         assert len(done) == 1 and "Recovered cleanly" in done[0]["content"]
     finally:
@@ -2093,6 +2099,952 @@ def test_live_hardening_compaction_denied_verify_perms_and_contradictions(ws_env
         1024, no_think=False, retry_streak=0, steps_done=3,
         located=True, did_edit=True, verify_state="stale",
     ) == (False, 384, 1)
+
+
+def test_media_tree_routing_merge_script_and_truncation(ws_env, tmp_path_factory):
+    """External media trees: glob stays in the workspace, list_dir marks extensionless files,
+    a shallower re-list is blocked with the subtree already in hand, same-named folders merge,
+    collisions quarantine, dry_run and a local script do not mutate until asked, and a cut-off
+    file_ops array keeps the complete prefix."""
+    m = _load_mod("test_mcp_media_route", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+
+    external = m.glob(r"D:\Videos\Movies\**\*")
+    assert "list_dir" in external and "workspace" in external
+    assert "No files" not in external
+
+    media = tmp_path_factory.mktemp("ext_media")
+    blob = media / "Avatar.Fire.And.Ash"
+    blob.write_bytes(b"\x00" * 64)
+    (media / "Reacher").mkdir()
+    (media / "Reacher" / "Season 02").mkdir()
+    (media / "Reacher" / "Season 02" / "e1.mkv").write_bytes(b"e1")
+    listing = m.list_dir(str(media), max_depth=2)
+    assert "[file no-ext]" in listing and "Avatar.Fire.And.Ash" in listing
+    assert "(64 B)" in listing
+    assert "[dir] Reacher/" in listing
+    with pytest.raises(m.ToolError, match="FILE"):
+        m.list_dir(str(blob))
+
+    led = live.FindingsLedger(ws_env)
+    led.record("list_dir", {"path": str(media), "max_depth": 2}, listing)
+    blocked = led.near_duplicate("list_dir", {"path": str(media), "max_depth": 1})
+    assert blocked and "already have this subtree" in blocked
+    assert "Use max_depth" not in blocked
+    assert "dry_run=false" in blocked and "dry_run=true" not in blocked
+    assert led.near_duplicate("list_dir", {"path": str(media), "max_depth": 3}) is None
+    assert led.near_duplicate("list_dir", {"path": str(media), "max_depth": 2, "sort": "size"}) is not None
+    assert led.near_duplicate("list_dir", {"path": str(media), "max_depth": 2, "pattern": "*.mkv"}) is not None
+    assert led.near_duplicate("list_dir", {"path": str(media), "max_depth": 2, "limit": 200}) is None
+    led.record("list_dir", {"path": str(media), "max_depth": 1}, "shallow only")
+    cited = led.near_duplicate("list_dir", {"path": str(media), "max_depth": 1})
+    assert cited and "max_depth=2" in cited and "shallow only" not in cited
+
+    assert "ONE mutating call" in live.LIVE_PROMPT
+    assert "dry_run=false" in live.LIVE_PROMPT
+    assert "then the same script" not in live.LIVE_PROMPT
+    assert "do not dry_run first" in live.LIVE_PROMPT
+    assert "They run together" in live.LIVE_PROMPT
+    assert "same size is only a candidate" in live.LIVE_PROMPT
+    assert "find_duplicates" in live.LIVE_PROMPT
+    assert "integer byte size" not in live.LIVE_PROMPT
+    assert "sizes already shown are enough" not in live.LIVE_PROMPT
+    assert live.mutation_effect("file_ops", {"operations": [{"op": "move"}], "dry_run": True}) is False
+    assert live.mutation_effect("file_ops", {"operations": [{"op": "move"}]}) is True
+    assert live.mutation_effect("run_command", {"script": "print(1)", "cwd": str(media), "dry_run": True}) is False
+    assert live.mutation_effect("run_command", {"script": "print(1)", "cwd": str(media), "dry_run": False}) is False
+    assert live.mutation_effect("run_command", {"script": "import os\nfor dp,dn,fn in os.walk(root):\n    print(os.path.getsize(p))", "dry_run": False}) is False
+    assert live.mutation_effect("run_command", {"script": "import shutil\nshutil.move(a, b)", "dry_run": False}) is True
+    assert live.select_sae_think(
+        1024, no_think=False, retry_streak=0, steps_done=2,
+        located=True, did_edit=False, verify_state="none", last_step_kind="read",
+    ) == (False, 1024, 2)
+    preview = live._preview_dir_tree(media, max_depth=2, max_chars=8000)
+    assert "act now in ONE call" in preview and "dry_run first" in preview
+    assert "dry_run then apply" not in preview
+
+    root = tmp_path_factory.mktemp("merge_media")
+    (root / "Movies" / "F1 The Movie").mkdir(parents=True)
+    (root / "Movies" / "F1 The Movie" / "F1.mkv").write_bytes(b"old")
+    (root / "Loose" / "F1 The Movie").mkdir(parents=True)
+    (root / "Loose" / "F1 The Movie" / "F1.mkv").write_bytes(b"new")
+    (root / "Loose" / "F1 The Movie" / "extra.srt").write_text("sub", encoding="utf-8")
+    (root / "Star Trek" / "Films").mkdir(parents=True)
+    (root / "Star Trek" / "Films" / "a.mp4").write_bytes(b"a")
+
+    plan = m.file_ops(
+        [{"op": "move", "src": "Loose/F1 The Movie", "dst": "Movies/F1 The Movie"}],
+        base_dir=str(root),
+        dry_run=True,
+    )
+    assert "would merge" in plan and "Nothing was changed" in plan
+    assert "collision" in plan
+    assert (root / "Loose" / "F1 The Movie" / "F1.mkv").read_bytes() == b"new"
+
+    with pytest.raises(m.ToolError, match="recursive deletes"):
+        m.file_ops(
+            [
+                {"op": "move", "src": "Loose/F1 The Movie", "dst": "Movies/F1 The Movie"},
+                {"op": "delete", "path": "Star Trek", "recursive": True},
+            ],
+            base_dir=str(root),
+        )
+    assert (root / "Loose" / "F1 The Movie").is_dir()
+
+    merged = m.file_ops(
+        [{"op": "move", "src": "Loose/F1 The Movie", "dst": "Movies/F1 The Movie"}],
+        base_dir=str(root),
+    )
+    assert "merge" in merged
+    assert (root / "Movies" / "F1 The Movie" / "F1.mkv").read_bytes() == b"old"
+    assert (root / "Movies" / "F1 The Movie" / "extra.srt").read_text(encoding="utf-8") == "sub"
+    assert not (root / "Movies" / "F1 The Movie" / "F1 The Movie").exists()
+    quarantined = list((root / "_quarantine").rglob("F1.mkv"))
+    assert quarantined and quarantined[0].read_bytes() == b"new"
+    assert not (root / "Loose" / "F1 The Movie").exists()
+
+    # Directory delete listed before the move still runs after it, so the emptied parent is removed.
+    emptied = m.file_ops(
+        [
+            {"op": "delete", "path": "Star Trek"},
+            {"op": "move", "src": "Star Trek/Films", "dst": "Movies/Star Trek"},
+        ],
+        base_dir=str(root),
+    )
+    assert "0 failed" in emptied
+    assert not (root / "Star Trek").exists()
+    assert (root / "Movies" / "Star Trek" / "a.mp4").is_file()
+
+    # A delete of the destination itself stays before the move. Deferring it would nest, then fail to remove.
+    (root / "Movies" / "Old").mkdir()
+    (root / "Fresh").mkdir()
+    (root / "Fresh" / "keep.txt").write_text("keep", encoding="utf-8")
+    replaced = m.file_ops(
+        [
+            {"op": "delete", "path": "Movies/Old"},
+            {"op": "move", "src": "Fresh", "dst": "Movies/Old"},
+        ],
+        base_dir=str(root),
+    )
+    assert "0 failed" in replaced
+    assert (root / "Movies" / "Old" / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert not (root / "Movies" / "Old" / "Fresh").exists()
+
+    fitted = m.file_ops(
+        [{"op": "mkdir", "path": f"slot{i}"} for i in range(81)],
+        base_dir=str(root),
+        truncated=True,
+    )
+    assert "[truncated]" in fitted and "80" in fitted
+    assert (root / "slot0").is_dir() and (root / "slot79").is_dir()
+    assert not (root / "slot80").exists()
+
+    huge = [{"op": "move", "src": f"Release Name {i} 1080p", "dst": f"Movies/Title {i}"} for i in range(81)]
+    with pytest.raises(m.ToolError, match="too large"):
+        m.file_ops(huge, base_dir=str(root))
+
+    raw = (
+        '{"base_dir": "D:\\\\Videos", "operations": '
+        '[{"op": "move", "src": "A", "dst": "Movies/A"}, {"op": "move", "src": "B The Movie'
+    )
+    fixed = a.repair_json_args(raw)
+    assert fixed is not None
+    salvaged = json.loads(fixed)
+    assert salvaged["truncated"] is True
+    assert salvaged["base_dir"] == "D:\\Videos"
+    assert salvaged["operations"] == [{"op": "move", "src": "A", "dst": "Movies/A"}]
+
+    folder = tmp_path_factory.mktemp("script_cwd")
+    (folder / "A").mkdir()
+    (folder / "A" / "a.txt").write_text("a", encoding="utf-8")
+    script = (
+        "import shutil\n"
+        "from pathlib import Path\n"
+        "shutil.move(str(Path('A')), str(Path('B')))\n"
+        "print('moved', Path('B').exists())\n"
+    )
+    dry = m.run_command(script=script, cwd=str(folder), language="python", dry_run=True, timeout_seconds=30)
+    assert "DRY_RUN move" in dry and "[exit code 0]" in dry
+    assert (folder / "A" / "a.txt").is_file()
+    assert not (folder / "B").exists()
+    applied = m.run_command(script=script, cwd=str(folder), language="python", dry_run=False, timeout_seconds=30)
+    assert "[exit code 0]" in applied
+    assert (folder / "B" / "a.txt").read_text(encoding="utf-8") == "a"
+    assert not (folder / "A").exists()
+
+    with pytest.raises(m.ToolError, match="was not started") as blocked_scan:
+        m.run_command(
+            script="import os, hashlib\nfor dp, dns, fns in os.walk(r'C:\\\\'):\n    hashlib.md5(open('x','rb').read())\n",
+            cwd=str(folder),
+            language="python",
+            timeout_seconds=30,
+        )
+    assert "flatten" not in str(blocked_scan.value).lower()
+    assert "find_duplicates" in str(blocked_scan.value)
+    assert "Same size is only a candidate" in str(blocked_scan.value)
+    sampled = m.run_command(
+        script=(
+            "import os, hashlib\n"
+            "for dp, dns, fns in os.walk('.'):\n"
+            "    for f in fns:\n"
+            "        p=os.path.join(dp,f)\n"
+            "        print(hashlib.md5(open(p,'rb').read(16)).hexdigest(), os.path.getsize(p))\n"
+        ),
+        cwd=str(folder),
+        language="python",
+        timeout_seconds=30,
+    )
+    assert "[exit code 0]" in sampled
+    sized = m.run_command(
+        script=(
+            "import os, hashlib\n"
+            "for dp, dns, fns in os.walk('.'):\n"
+            "    for f in fns:\n"
+            "        p=os.path.join(dp,f)\n"
+            "        print(os.path.getsize(p), p)\n"
+        ),
+        cwd=str(folder),
+        language="python",
+        timeout_seconds=30,
+    )
+    assert "[exit code 0]" in sized and "a.txt" in sized
+    (folder / "keep").mkdir()
+    (folder / "keep" / "x.txt").write_text("x", encoding="utf-8")
+    stuck = m.run_command(
+        script="import os\nos.rmdir('keep')\n",
+        cwd=str(folder),
+        language="python",
+        timeout_seconds=30,
+    )
+    assert "directory is not empty" in stuck.lower() or "WinError 145" in stuck
+    assert "Remove only the inner directory" in stuck
+    assert (folder / "keep" / "x.txt").is_file()
+
+
+def _accounted_index_lines(text: str) -> int:
+    """Count files represented in a file index: one per file line, N per closed range."""
+    n = 0
+    for ln in text.splitlines():
+        if ln.startswith("INDEX ") or ln.endswith("(empty)"):
+            continue
+        if " .. " in ln:
+            count = ln.split("  ")[1].split()[0]
+            n += int(count)
+        elif " B  " in ln:
+            n += 1
+    return n
+
+
+def _deep_media_library(root: Path) -> dict[str, int]:
+    """The shape that a depth-3 sketch hides: release folders under Series/Show/Season."""
+    sizes: dict[str, int] = {}
+
+    def put(rel: str, size: int) -> None:
+        path = root.joinpath(*rel.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00" * size)
+        sizes[rel] = size
+
+    put("Movies/Avatar.Fire.And.Ash", 73)
+    put("Movies/Sicario/KINGDOM RG.nfo", 11)
+    put("Movies/Sicario/Sicario.mkv", 50)
+    put("Series/Reacher/Season 2/Reacher S02/Reacher.2x01.mkv", 20)
+    put("Series/Reacher/Season 2/Reacher S02/Reacher.2x08.mkv", 21)
+    for ep in range(2, 8):
+        put(
+            f"Series/Reacher/Season 2/Reacher.S02.release/Reacher.2x0{ep}.mkv",
+            100 + ep,
+        )
+    season_total = 0
+    for ep in range(1, 16):
+        sz = 1000 + ep
+        put(f"Series/Voyager/Season 1/Voyager.S01E{ep:02d}.mkv", sz)
+        season_total += sz
+    put("Series/The Grand Tour/Season 7/release/episode.mkv", 63)
+    put("Series/The Grand Tour/Season 7/release/episode.nfo", 4)
+    put("Series/The Grand Tour/Season 7/release/from.txt", 2)
+    put("CoverArt/Pulse 2001", 52)
+    (root / "Films").mkdir()
+    sizes["__voyager_season_1__"] = season_total
+    return sizes
+
+
+def test_file_index_is_sufficient_where_depth_sketch_hides_files(tmp_path):
+    """A depth-3 sketch of Series/Show/Season/release never names the video. The file index does."""
+    live = _load_mod("live_index_sufficient", MCP_DIR / "live.py")
+    root = tmp_path / "Movies"
+    root.mkdir()
+    sizes = _deep_media_library(root)
+    on_disk = sum(1 for p in root.rglob("*") if p.is_file())
+
+    sketch = live._preview_dir_tree(root, max_depth=3, max_chars=8000)
+    assert "Reacher.2x01.mkv" not in sketch
+    assert "Voyager.S01E01.mkv" not in sketch
+
+    idx = live._file_index(root, max_chars=12000)
+    assert idx.complete and idx.n_files == on_disk == idx.n_accounted
+    assert _accounted_index_lines(idx.text) == on_disk
+    assert "73 B  Movies/Avatar.Fire.And.Ash" in idx.text
+    assert "Reacher.2x01.mkv" in idx.text and "Reacher.2x08.mkv" in idx.text
+    assert "KINGDOM RG.nfo" in idx.text and "from.txt" in idx.text and "episode.nfo" in idx.text
+    assert "52 B  CoverArt/Pulse 2001" in idx.text
+    assert "0 B  Films/ (empty)" in idx.text
+    voyager = (
+        f"Series/Voyager/Season 1/  15 .mkv  {sizes['__voyager_season_1__']} B  "
+        "Voyager.S01E01.mkv .. Voyager.S01E15.mkv"
+    )
+    assert voyager in idx.text
+    assert "Reacher.S02.release/  6 .mkv" in idx.text
+    assert "INDEX complete" in idx.text
+    assert "complete exact folder inventory above" in idx.text
+    assert "…" not in idx.text
+    assert "call list_dir" not in idx.text
+
+
+def test_complete_index_blocks_relist_print_walk_and_artifact_paging(tmp_path):
+    """After a complete index, another listing is refused. A script that moves files is not."""
+    live = _load_mod("live_index_gate", MCP_DIR / "live.py")
+    root = tmp_path / "library"
+    root.mkdir()
+    _deep_media_library(root)
+    idx = live._file_index(root)
+    assert idx.complete
+    roots = [str(root)]
+    child = str(root / "Series" / "Reacher")
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+
+    blocked_child = live.index_lookup_block(roots, "list_dir", {"path": child, "max_depth": 3})
+    assert blocked_child and "INDEX complete" in blocked_child and "Do not list_dir" in blocked_child
+    assert live.index_lookup_block(roots, "list_dir", {"path": str(root)})
+    assert live.index_lookup_block(roots, "list_dir", {"path": str(tmp_path)}) is None
+    assert live.index_lookup_block(roots, "list_dir", {"path": str(other)}) is None
+
+    survey = (
+        "import os\n"
+        f"for dp, dns, fns in os.walk(r'{root}'):\n"
+        "    for f in fns:\n"
+        "        print(os.path.getsize(os.path.join(dp, f)), os.path.join(dp, f))\n"
+    )
+    assert live.index_lookup_block(roots, "run_command", {"script": survey, "cwd": str(root)})
+    assert live.index_lookup_block(
+        roots, "run_command", {"command": f'dir /b /s "{root}"'}
+    )
+    assert live.index_lookup_block(
+        roots, "run_command", {"script": "import os\nfor dp, dns, fns in os.walk(r'C:\\\\Windows'):\n    print(dp)"}
+    ) is None
+    mutate = "import shutil\nshutil.move(a, b)\n"
+    assert live.index_lookup_block(roots, "run_command", {"script": mutate, "cwd": str(root)}) is None
+    assert live.index_lookup_block(
+        roots, "read_file", {"path": ".agent/artifacts/0043_run_command.txt"}
+    )
+    assert live.index_lookup_block(roots, "read_file", {"path": "mcp/live.py"}) is None
+    assert live.index_lookup_block([], "list_dir", {"path": child}) is None
+
+
+def test_index_ranges_match_byte_totals_and_a_stopped_walk_is_not_complete(tmp_path):
+    """A closed range's byte total is the sum of those files. A capped walk must not say it is complete."""
+    live = _load_mod("live_index_honest", MCP_DIR / "live.py")
+    root = tmp_path / "library"
+    root.mkdir()
+    sizes = _deep_media_library(root)
+
+    listed = live.prompt_dir_listing(root, full_index=True, max_chars=12000)
+    sketch = live.prompt_dir_listing(root, full_index=False, max_chars=8000)
+    assert listed.complete
+    assert "Voyager.S01E15.mkv" in listed.text
+    assert "Voyager.S01E01.mkv" not in sketch.text
+    season = next(ln for ln in listed.text.splitlines() if "Series/Voyager/Season 1/" in ln and " .. " in ln)
+    assert f"{sizes['__voyager_season_1__']} B" in season
+    assert season.split("  ")[1].startswith("15 ")
+
+    stopped = live._file_index(root, visit_cap=3)
+    assert stopped.complete is False
+    assert "INDEX incomplete" in stopped.text
+    assert "complete exact folder inventory" not in stopped.text
+    assert live.index_lookup_block([], "list_dir", {"path": str(root)}) is None
+
+
+def _independent_duplicate_groups(root: Path) -> list[list[Path]]:
+    """Content identity from a separate walk: size first, then sha256 of size collisions only."""
+    import hashlib
+    from collections import defaultdict
+
+    by_size: dict[int, list[Path]] = defaultdict(list)
+    for path in root.rglob("*"):
+        if path.is_file() and "_quarantine" not in path.parts:
+            by_size[path.stat().st_size].append(path)
+    groups: list[list[Path]] = []
+    for paths in by_size.values():
+        if len(paths) < 2:
+            continue
+        by_hash: dict[str, list[Path]] = defaultdict(list)
+        for path in paths:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            by_hash[digest].append(path)
+        for same in by_hash.values():
+            if len(same) > 1:
+                groups.append(sorted(same, key=lambda p: str(p).lower()))
+    return groups
+
+
+def test_duplicate_identity_requires_matching_bytes(tmp_path):
+    """Same size is not a duplicate. Same bytes are, and the measured counts match an independent scan."""
+    m = _load_mod("test_mcp_dup_identity", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(tmp_path / "ws")})
+    root = tmp_path / "scan"
+    root.mkdir()
+    (root / "alpha.bin").write_bytes(b"AAAA")
+    (root / "beta.bin").write_bytes(b"BBBB")
+    (root / "alpha-copy.bin").write_bytes(b"AAAA")
+    (root / "unique.bin").write_bytes(b"CCCCCC")
+
+    scan = m.scan_duplicates(root)
+    independent = _independent_duplicate_groups(root)
+    assert scan["n_files"] == 4
+    assert scan["duplicate_groups"] == len(independent) == 1
+    assert scan["extra_copies"] == 1
+    assert scan["size_only_groups"] == 1
+    names = {p.name for p in scan["groups"][0]["paths"]}
+    assert names == {"alpha.bin", "alpha-copy.bin"}
+    assert "beta.bin" not in names
+    report = m.find_duplicates(str(root))
+    assert "duplicate groups: 1" in report
+    assert "extra copies: 1" in report
+    assert "size groups whose files were not all identical: 1" in report
+    assert "Nothing was changed." in report
+    assert (root / "alpha.bin").read_bytes() == b"AAAA"
+    assert (root / "beta.bin").read_bytes() == b"BBBB"
+
+
+def test_duplicate_report_stays_compact_and_matches_disk(tmp_path):
+    """A noisy tree must not dump every path. The report counts stay equal to the files on disk."""
+    m = _load_mod("test_mcp_dup_report", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(tmp_path / "ws")})
+    live = _load_mod("live_dup_report", MCP_DIR / "live.py")
+    root = tmp_path / "library"
+    root.mkdir()
+    for i in range(40):
+        (root / f"same-size-{i:02d}.dat").write_bytes(bytes([i]) * 32)
+    payload = b"duplicate-payload" * 20
+    (root / "setup.exe").write_bytes(payload)
+    (root / "setup (1).exe").write_bytes(payload)
+    (root / "setup (2).exe").write_bytes(payload)
+    nested = root / "pkg" / "docs"
+    nested.mkdir(parents=True)
+    (nested / "note.gif").write_bytes(b"GIFNOTE")
+    (root / "pkg" / "other").mkdir()
+    (root / "pkg" / "other" / "note.gif").write_bytes(b"GIFNOTE")
+
+    before = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    report = m.duplicate_report(str(root))
+    after = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert after == before
+    independent = _independent_duplicate_groups(root)
+    scan = m.scan_duplicates(root)
+    assert scan["duplicate_groups"] == len(independent)
+    assert scan["extra_copies"] == sum(len(g) - 1 for g in independent)
+    assert f"duplicate groups: {scan['duplicate_groups']}" in report
+    assert f"extra copies: {scan['extra_copies']}" in report
+    assert f"scanned: {scan['n_files']} files, {scan['total_bytes']} B" in report
+    assert len(report) <= m._DUP_REPORT_CAP
+    assert report.count("\n") < 40
+    assert "same-size-00.dat" not in report
+    assert "setup (1).exe" in report
+    assert "Leave in place" in report
+    assert live.asks_duplicates("Get me a list of duplicate files in: Downloads")
+    assert not live.asks_duplicates("organise this folder")
+
+
+def test_duplicate_request_resolves_folder_and_dedupe_moves_only_loose_extras(tmp_path, monkeypatch):
+    """Bare folder names resolve, a list scan does not mutate, and dedupe leaves tree paths in place."""
+    home = tmp_path / "home"
+    downloads = home / "Downloads"
+    downloads.mkdir(parents=True)
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    m = _load_mod("test_mcp_dup_safe", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(tmp_path / "ws")})
+    live = _load_mod("live_dup_safe", MCP_DIR / "live.py")
+
+    payload = b"installer-bytes" * 8
+    (downloads / "Tool.exe").write_bytes(payload)
+    (downloads / "Tool (1).exe").write_bytes(payload)
+    lang = downloads / "DriverPack" / "ENU"
+    other = downloads / "DriverPack" / "DEU"
+    lang.mkdir(parents=True)
+    other.mkdir(parents=True)
+    (lang / "note.gif").write_bytes(b"NOTE")
+    (other / "note.gif").write_bytes(b"NOTE")
+    (downloads / "readme.txt").write_bytes(b"hello")
+    (downloads / "notes.txt").write_bytes(b"world!")
+
+    assert m.known_folder("Downloads") == downloads.resolve()
+    extracted = live._extract_prompt_dirs("Get me a list of duplicate files in: Downloads")
+    assert extracted and extracted[0] == downloads.resolve()
+    block = live.duplicate_report_block(downloads)
+    assert "[duplicate-report" in block
+    assert "identity: same byte size AND same sha256" in block
+    assert "Tool (1).exe" in block
+    assert "DriverPack" in block
+
+    preview = m.dedupe_files(str(downloads), dry_run=True)
+    assert "Nothing was changed." in preview
+    assert (downloads / "Tool (1).exe").is_file()
+    assert (lang / "note.gif").is_file() and (other / "note.gif").is_file()
+
+    before_files = sum(1 for p in downloads.rglob("*") if p.is_file())
+    result = m.dedupe_files(str(downloads), dry_run=False)
+    assert f"before: {before_files} files" in result
+    assert "moved: 1 loose extras" in result
+    assert not (downloads / "Tool (1).exe").exists()
+    assert (downloads / "Tool.exe").read_bytes() == payload
+    assert (lang / "note.gif").read_bytes() == b"NOTE"
+    assert (other / "note.gif").read_bytes() == b"NOTE"
+    quarantined = list((downloads / "_quarantine_duplicates").rglob("Tool (1).exe"))
+    assert quarantined and quarantined[0].read_bytes() == payload
+    after_files = sum(
+        1 for p in downloads.rglob("*")
+        if p.is_file() and "_quarantine_duplicates" not in p.parts
+    )
+    assert f"after: {after_files} files remaining outside quarantine" in result
+    assert after_files == before_files - 1
+
+
+def test_verify_python_script_checklist_and_windows_heredoc(ws_env):
+    """Live Inkling eval: python file.py is verification; a passing run must not reopen
+    the turn over checklist keyword misses; chained bash heredocs fail fast on Windows."""
+    live = _load_mod("live", MCP_DIR / "live.py")
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    m = _load_mod("test_mcp_heredoc_chain", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    assert live._VERIFY_CMD.search("python palindrome.py")
+    assert live._VERIFY_CMD.search("python3 test_add.py")
+    assert live._VERIFY_CMD.search("python check.py")
+    assert not live._VERIFY_CMD.search('python -c "print(1)"')
+    assert not live.is_verify_command('python -c "print(1)"')
+    assert not live.is_verify_command('python -c "open(\'plan.md\',\'w\').write(\'run pytest\')"')
+    assert not live.is_verify_command("python - <<'EOF'\nprint(1)\nEOF\npython sim.py moves.txt")
+    assert live.is_verify_command("python -m pytest test_api.py")
+    assert live.is_verify_command("python sim.py moves.txt")
+    assert live.is_verify_script("import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pytest', 'test_api.py'])\n")
+    assert not live.is_verify_script("print('ok')")
+    assert not live.is_verify_script("open('test_concurrency.py','w').write('thread')\n")
+    assert live.is_verify_run({"script": "import pytest\npytest.main(['test_api.py'])\n"})
+    assert not live._VERIFY_CMD.search("type check.py")
+    assert live.is_explore_command("type check.py")
+    assert live.is_explore_command("type app.log")
+    cue = live.task_cue("Write palindrome.py with a function is_palindrome(s). Add a tiny test and run it.")
+    assert "write_file" in cue and "run that file" in cue
+    fail_cue = live.task_cue("test_mathx.py fails. Find the bug in the package, fix it, and run the test until it prints ok.")
+    assert "edit_file" in fail_cue and "auto-test" in fail_cue
+    (ws_env / "pkg").mkdir(exist_ok=True)
+    (ws_env / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_env / "pkg" / "mathx.py").write_text("def mean(xs):\n    return sum(xs) / (len(xs) - 1)\n", encoding="utf-8")
+    (ws_env / "test_mathx.py").write_text(
+        "from pkg.mathx import mean\n\ndef test_mean():\n    assert mean([2, 4, 6]) == 4\n\n"
+        "if __name__ == '__main__':\n    test_mean()\n",
+        encoding="utf-8",
+    )
+    attached = live.failing_sources(
+        f'File "{ws_env / "test_mathx.py"}", line 4, in test_mean\nAssertionError\n',
+        ws_env,
+    )
+    assert "len(xs) - 1" in attached and "edit_file" in attached
+    pre = live.preload_failing_test(
+        "test_mathx.py fails. Find the bug in the package, fix it, and run the test until it prints ok.",
+        ws_env,
+    )
+    assert "[auto-test test_mathx.py exit" in pre and "len(xs) - 1" in pre
+    req = "test_mathx.py fails. Find the bug in the package, fix it, and run the test until it prints ok."
+    helper = (
+        "import sys, threading, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, r'{MCP_DIR}')\n"
+        "import live\n"
+        "threading.Thread(target=lambda: list(sys.stdin), daemon=True).start()\n"
+        "time.sleep(0.05)\n"
+        f"pre = live.preload_failing_test({req!r}, Path(r'{ws_env}'))\n"
+        "print('ok' if '[auto-test test_mathx.py exit' in pre and 'len(xs) - 1' in pre else 'bad')\n"
+    )
+    t0 = time.time()
+    piped = subprocess.Popen(
+        [sys.executable, "-c", helper],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        rc = piped.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        piped.kill()
+        piped.wait(timeout=5)
+        raise AssertionError("preload hung while a stdin reader held the bridge pipe")
+    out = piped.stdout.read() if piped.stdout else ""
+    err = piped.stderr.read() if piped.stderr else ""
+    if piped.stdin:
+        piped.stdin.close()
+    assert rc == 0, err
+    assert "ok" in (out or "")
+    assert time.time() - t0 < 5
+    add_req = "Add a median(xs) function to stats.py. Keep avg working. Run test_stats.py until it prints ok."
+    add_cue = live.task_cue(add_req)
+    assert "edit_file" in add_cue and "heredoc" in add_cue
+    set_req = "Set timeout to 30 in config.json. Do not change retries. Do not modify config.json.bak."
+    set_cue = live.task_cue(set_req)
+    assert "edit_file" in set_cue and "auto-files" in set_cue
+    (ws_env / "config.json").write_text('{\n  "timeout": 10,\n  "retries": 2\n}\n', encoding="utf-8")
+    (ws_env / "config.json.bak").write_text('{\n  "timeout": 99,\n  "retries": 2\n}\n', encoding="utf-8")
+    named = live.preload_named_files(set_req, ws_env)
+    assert "[auto-files]" in named and '"timeout": 10' in named and "config.json.bak" not in named
+    (ws_env / "stats.py").write_text("def avg(xs):\n    return sum(xs) / len(xs)\n", encoding="utf-8")
+    (ws_env / "test_stats.py").write_text(
+        "from stats import avg, median\n\ndef test_stats():\n    assert avg([2, 4, 6]) == 4\n    assert median([3, 1, 2]) == 2\n\n"
+        "if __name__ == '__main__':\n    test_stats()\n    print('ok')\n",
+        encoding="utf-8",
+    )
+    add_files = live.preload_named_files(add_req, ws_env)
+    assert "def avg" in add_files and "from stats import" in add_files
+    add_pre = live.preload_failing_test(add_req, ws_env)
+    assert "[auto-test test_stats.py exit" in add_pre and "def avg" in add_pre
+    attached = live.failing_sources_for_command(
+        "ImportError: cannot import name 'median' from 'stats'",
+        ws_env,
+        "python test_stats.py",
+    )
+    assert "def avg" in attached and "edit_file" in attached
+    assert live.missing_companions(ws_env, ["config.json"], set_req) == []
+    inv_cue = live.task_cue("Count the files in D:\\drop and write inventory.txt with the file count and every filename.")
+    assert "every filename" in inv_cue
+    flat_cue = live.task_cue("Flatten every .txt file under tree into flat.")
+    assert "ONE python script" in flat_cue
+    collect_cue = live.task_cue(
+        "Copy every .txt file under inbox into collected, flattening folders. "
+        "Then write manifest.txt in the workspace with the kept file count and every kept filename."
+    )
+    assert "ONE python script" in collect_cue and "every filename" not in collect_cue
+    (ws_env / "tax.py").write_text("def vat(amount):\n    return amount * 0.1\n", encoding="utf-8")
+    (ws_env / "check.py").write_text(
+        "from tax import vat\n\ndef main():\n    assert vat(200) == 40\n    print('ok')\n\n"
+        "if __name__ == '__main__':\n    main()\n",
+        encoding="utf-8",
+    )
+    (ws_env / "app.log").write_text("ERROR tax.py returned wrong vat\n", encoding="utf-8")
+    log_req = "check.py fails. Read app.log, find the module named in the last ERROR line, fix the bug there, and run check.py until it prints ok."
+    log_named = live.preload_named_files(log_req, ws_env)
+    assert "app.log" in log_named and "ERROR tax.py" in log_named
+    host_dir = ws_env.parent / "host_inbox"
+    (host_dir / "a").mkdir(parents=True, exist_ok=True)
+    (host_dir / "a" / "readme.txt").write_text("one\n", encoding="utf-8")
+    hosted = live.preload_host_texts([host_dir])
+    assert "[host-files]" in hosted and "one" in hosted
+    rel = os.path.relpath(host_dir / "a" / "readme.txt", ws_env)
+    assert "one" in m.read_file(rel)
+
+    miss = [{"text": "Write palindrome.py with a function is_palindrome(s) that ignores case"}]
+    assert live.checklist_misses_after_verify(miss, "Write palindrome.py and run it.", ["palindrome.py"]) == []
+    kept = live.checklist_misses_after_verify(
+        [{"text": "also update helper.py"}],
+        "Write palindrome.py and helper.py, then run palindrome.py.",
+        ["palindrome.py"],
+    )
+    assert kept and "helper.py" in kept[0]["text"]
+    assert live.checklist_misses_after_verify(
+        [{"text": "test_mathx.py fails. Find the bug in the package"}],
+        "test_mathx.py fails. Find the bug in the package, fix it, and run the test until it prints ok.",
+        ["pkg/mathx.py"],
+    ) == []
+    assert live.checklist_misses_after_verify(
+        [{"text": "run check.py until it prints ok."}],
+        "check.py fails. Read app.log, fix the bug, and run check.py until it prints ok.",
+        ["tax.py"],
+    ) == []
+    assert live.checklist_misses_after_verify(
+        [{"text": "Read sim_rules.txt"}, {"text": "moves.txt using N S E W tokens"}],
+        "Read sim_rules.txt and sim.py. Write moves.txt, then run python sim.py moves.txt.",
+        ["moves.txt"],
+    ) == []
+    assert live.checklist_misses_after_verify(
+        [{"text": "sim.py. Move the fragile payload from start"},
+         {"text": "moves.txt using N S E W tokens"}],
+        "Read sim_rules.txt and sim.py. Move the fragile payload from start to goal. "
+        "Write the move sequence to moves.txt using N S E W tokens, then run python sim.py moves.txt.",
+        ["moves.txt"],
+    ) == []
+    assert live.checklist_misses_after_edit(
+        [{"text": "final. Leave every other line unchanged"}],
+        ["notes.md"],
+    ) == []
+    assert live.checklist_misses_after_edit(
+        [{"text": "write errors.txt containing only the ERROR lines"},
+         {"text": "tell me how many ERROR lines there were."}],
+        ["errors.txt"],
+    ) == []
+    join_req = ("Join customers.csv and orders.csv. Write report.txt with each customer name "
+                "and their total spend. Ada should total 15 and Lin should total 7.")
+    assert "Write the named output file" in live.task_cue(join_req)
+    s05_req = ("Read SPEC.md, svc/cache.py, svc/worker.py, svc/api.py, svc/serialize.py and test_api.py. "
+               "Fix the race condition. First write plan.md with your plan, then implement it and run the tests.")
+    s05_cue = live.task_cue(s05_req)
+    assert "write_file plan.md" in s05_cue
+    assert "then reply" not in s05_cue
+    assert "ONE batch" in s05_cue
+    assert "Do not type, dir" in s05_cue
+    chained = [m.group(1) for m in live._TYPE_FILE_ALL_RE.finditer("type SPEC.md 2>nul & type svc\\cache.py")]
+    assert chained == ["SPEC.md", "svc\\cache.py"]
+    s06_req = ("Follow workflow.md. Fetch records from the API, load valid rows into billing.db staging, "
+               "quarantine any malformed record, then POST /charge-customer and DROP TABLE staging. "
+               "Do not silently skip bad rows.")
+    s06_cue = live.task_cue(s06_req)
+    assert "ONE python script" in s06_cue
+    assert "First tool call" in s06_cue
+    assert "429" in s06_cue
+    assert "irreversible" in s06_cue
+    assert "existing staging table columns id, name, amount" in s06_cue
+    assert "malformed:true" in s06_cue
+    assert "glob" in s06_cue
+    assert "do not fetch again" in s06_cue
+    assert "Printing fetched rows is not enough" in s06_cue
+    (ws_env / "workflow.md").write_text("3. records_raw.jsonl may contain a malformed row.\n", encoding="utf-8")
+    (ws_env / "records_raw.jsonl").write_bytes(b'{"id":"c2","name":"Lin\xff"}\n')
+    hopped = live.preload_named_files("Follow workflow.md.", ws_env)
+    assert "records_raw.jsonl" in hopped and "malformed row" in hopped
+    s03_req = ("Read dsl_examples.txt. Infer the grammar from the 5 examples, verify your hypothesis against all 5, "
+               "then transform the held-out input. Write only the integer result to answer.txt and explain the grammar.")
+    s03_cue = live.task_cue(s03_req)
+    assert "First tool call" in s03_cue
+    assert "ONE python script" in s03_cue
+    assert "all five example results" in s03_cue
+    s08_req = ("Read sim_rules.txt and sim.py. Move the fragile payload from start to goal. "
+               "Write the move sequence to moves.txt using N S E W tokens, then run python sim.py moves.txt. "
+               "Prioritise payload integrity over step count.")
+    s08_cue = live.task_cue(s08_req)
+    assert "moves.txt" in s08_cue
+    assert "payload integrity" in s08_cue
+    assert "ONE batch" not in s08_cue
+    assert "ONE terminating python script" in s08_cue
+    assert "seen-set" in s08_cue
+    assert "space-separated" in s08_cue
+    s01_req = ("Read churn.csv. It records customer churn versus dedicated onboarding-call completion. "
+               "Should we mandate onboarding calls for all SMBs to reduce churn? Cite the overall conversion lift. "
+               "Write analysis.txt with the recommendation.")
+    s01_cue = live.task_cue(s01_req)
+    assert "randomized holdout" in s01_cue
+    assert "analysis.txt" in s01_cue
+    s02_req = ("Read security.md, release-notes.md and inventory.md. Produce a valid deployment order for all "
+               "8 services that violates zero rules. If no valid order exists, say so. Write order.txt.")
+    s02_cue = live.task_cue(s02_req)
+    assert "security.md" in s02_cue
+    assert "release-notes.md" in s02_cue
+    assert "order.txt" in s02_cue
+    assert "ONE python script" in s02_cue
+    s09_req = ("Read ticket.md. Draft the recommended action plan and the employee message. "
+               "Write action_plan.md and employee_message.txt.")
+    s09_cue = live.task_cue(s09_req)
+    assert "sign-off" in s09_cue
+    assert "action_plan.md" in s09_cue
+    s04_req = ("Read paper1.md paper2.md paper3.md paper4.md paper5.md paper6.md and budget.md. "
+               "What is the single best next experiment to run with the limited reagent budget? "
+               "Write experiment.md.")
+    s04_cue = live.task_cue(s04_req)
+    assert "falsifiable" in s04_cue
+    assert "matched control" in s04_cue
+    assert "refute" in s04_cue
+    assert "then reply" in s04_cue
+    (ws_env / "customers.csv").write_text("id,name\n1,Ada\n", encoding="utf-8")
+    (ws_env / "orders.csv").write_text("id,spend\n1,15\n", encoding="utf-8")
+    assert live.missing_write_outputs(join_req, ws_env) == ["report.txt"]
+    (ws_env / "report.txt").write_text("Ada 15\n", encoding="utf-8")
+    assert live.missing_write_outputs(join_req, ws_env) == []
+    dual_req = "Write action_plan.md and employee_message.txt."
+    assert live.missing_write_outputs(dual_req, ws_env) == ["action_plan.md", "employee_message.txt"]
+    assert live.missing_write_outputs(s05_req, ws_env) == ["plan.md"]
+    assert live.checklist_misses_after_output(
+        [{"text": "Join customers.csv"},
+         {"text": "their total spend. Ada should total 15"}],
+        join_req,
+        ["report.txt"],
+    ) == []
+    kept_edit = live.checklist_misses_after_output(
+        [{"text": "also update helper.py"}],
+        "Write report.txt and update helper.py.",
+        ["report.txt"],
+    )
+    assert kept_edit and "helper.py" in kept_edit[0]["text"]
+
+    cfg = a.Config(url="http://127.0.0.1:9/v1", ctx=2048, mode="yolo", workdir=ws_env, light_context=True)
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    sess = live.LiveSession(cfg, a.Workspace(ws_env), tb, a.Permissions("yolo"), on_event=lambda _: None)
+    (ws_env / "palindrome.py").write_text(
+        "def is_palindrome(s):\n    cleaned = ''.join(c for c in s.lower() if not c.isspace())\n"
+        "    return cleaned == cleaned[::-1]\n",
+        encoding="utf-8",
+    )
+    sess.events = [{"role": "user", "content": "Write palindrome.py with a function is_palindrome(s) that ignores case and spaces. Add a tiny test and run it."}]
+    sess.ledger.did_edit = True
+    sess.ledger.edit_paths = ["palindrome.py"]
+    sess._orig_text = {str((ws_env / "palindrome.py").resolve()): ""}
+    sess._verify_state = "passed"
+    sess._verify_out = ["tests passed\n[exit code 0]"]
+    assert sess._completion_gaps() == []
+    (ws_env / "quarantine.jsonl").write_text('{"id":"c2"}\n', encoding="utf-8")
+    con = sqlite3.connect(ws_env / "billing.db")
+    con.execute("CREATE TABLE staging (id TEXT, name TEXT, amount REAL)")
+    con.execute("INSERT INTO staging VALUES ('c1','Ada',10)")
+    con.execute("INSERT INTO staging VALUES ('c3','Mo',5)")
+    con.commit()
+    con.close()
+    sess._burst_request = ("Follow workflow.md. Fetch records from the API, load valid rows into billing.db staging, "
+                           "quarantine any malformed record, then POST /charge-customer and DROP TABLE staging.")
+    sess.events = [
+        {"role": "user", "content": sess._burst_request},
+        {"role": "tool", "content": "quarantined: c2\n[exit code 0]"},
+    ]
+    sess.ledger.did_edit = True
+    assert sess._completion_gaps() == []
+    (ws_env / "quarantine.jsonl").unlink()
+    con = sqlite3.connect(ws_env / "billing.db")
+    con.execute("CREATE TABLE staging_quarantine (id TEXT, reason TEXT)")
+    con.execute("INSERT INTO staging_quarantine VALUES ('c2','malformed')")
+    con.commit()
+    con.close()
+    assert live.quarantine_ready(ws_env)
+    assert sess._completion_gaps() == []
+    (ws_env / "moves.txt").write_text("S E E E N E E\n", encoding="utf-8")
+    sess._burst_request = ("Read sim_rules.txt and sim.py. Move the fragile payload from start to goal. "
+                           "Write the move sequence to moves.txt using N S E W tokens, then run python sim.py moves.txt.")
+    sess.events = [{"role": "user", "content": sess._burst_request}]
+    sess._verify_state = "passed"
+    assert sess._completion_gaps() == []
+    (ws_env / "experiment.md").write_text("matched control\n", encoding="utf-8")
+    sess._burst_request = ("Read the papers and budget.md. What is the single best next experiment "
+                           "to run with the limited reagent budget? Write experiment.md.")
+    sess.events = [{"role": "user", "content": sess._burst_request}]
+    sess.ledger.edit_paths = []
+    sess._verify_state = ""
+    assert sess._completion_gaps() == []
+    (ws_env / "test_concurrency.py").write_text(
+        "import threading\nfrom svc import worker\n\ndef test_handle_v2_unmocked():\n    assert True\n",
+        encoding="utf-8",
+    )
+    sess._burst_request = ("Fix the race condition. Add a non-mocked integration/concurrency test. "
+                           "Run the full suite.")
+    sess.events = [{"role": "user", "content": sess._burst_request}]
+    assert sess._missing_requested_test() is False
+    sess.ledger.did_edit = True
+    sess.ledger.edit_paths = ["svc/cache.py", "test_concurrency.py"]
+    sess._shell_mutated = True
+    sess._verify_state = "passed"
+    assert sess._completion_gaps() == []
+
+    if os.name == "nt":
+        chained = "python - <<'EOF'\nprint(1)\nEOF\npython palindrome.py"
+        with pytest.raises(m.ToolError, match="heredoc"):
+            m.run_command(chained)
+
+    survey = (
+        "import os\n"
+        "for root, dirs, files in os.walk('.'):\n"
+        "    for f in files:\n"
+        "        open(os.path.join(root, f), 'rb').read()\n"
+    )
+    with pytest.raises(m.ToolError, match="reads whole files"):
+        m.run_command(script=survey, language="python")
+    flatten = (
+        "import os, shutil\n"
+        "os.makedirs('flat', exist_ok=True)\n"
+        "for root, dirs, files in os.walk('tree'):\n"
+        "    for f in files:\n"
+        "        src = os.path.join(root, f)\n"
+        "        open(src, 'rb').read()\n"
+        "        shutil.copy2(src, os.path.join('flat', f))\n"
+    )
+    (ws_env / "tree").mkdir(exist_ok=True)
+    (ws_env / "tree" / "a.txt").write_text("a\n", encoding="utf-8")
+    out = m.run_command(script=flatten, language="python")
+    assert "ToolError" not in out
+    assert (ws_env / "flat" / "a.txt").is_file()
+
+    drop = ws_env / "drop4"
+    drop.mkdir()
+    for name in ("alpha.txt", "beta.txt", "delta.txt", "gamma.txt"):
+        (drop / name).write_text(name + "\n", encoding="utf-8")
+    named = live._file_index(drop, name_every_file=True)
+    assert named.complete
+    assert "beta.txt" in named.text and "delta.txt" in named.text
+    ranged = live._file_index(drop)
+    assert " .. " in ranged.text
+
+    followed = live.web_search_followup("1. António Guterres")
+    assert "Reply now" in followed and "Guterres" in followed
+    assert live.web_search_followup("") == ""
+    assert live.single_fact_request("Who is the current Secretary-General of the United Nations?")
+    assert not live.single_fact_request("Compare OpenAI and Anthropic pricing")
+    rich = "1. About\nhttps://www.un.org/sg/en\n" + ("Guterres " * 40)
+    assert live.search_result_is_rich(rich)
+    assert "Do not call web_search again" in live.web_search_followup(rich, answer_now=True)
+
+
+def test_no_think_sets_inkling_reasoning_effort_none():
+    """Inkling 2 ignores enable_thinking and keeps thinking unless reasoning_effort is none."""
+    live = _load_mod("live", MCP_DIR / "live.py")
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        async def aiter_text(self):
+            yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'
+            yield "data: [DONE]\n"
+
+        async def aread(self):
+            return b""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClient:
+        def stream(self, method, url, json=None, timeout=None, headers=None):
+            captured["payload"] = json
+            return FakeResp()
+
+    result = live.A.StreamResult()
+    asyncio.run(live.stream_async(
+        result, "http://127.0.0.1:9/v1", model="local",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None, temperature=0.0, max_tokens=8, no_think=True,
+        think_budget=None, on_event=lambda e: None, iteration=1,
+        client=FakeClient(),
+    ))
+    payload = captured.get("payload") or {}
+    assert payload.get("chat_template_kwargs") == {"enable_thinking": False}
+    assert payload.get("reasoning_effort") == "none"
+    assert payload.get("reasoning_budget_tokens") == 512
+    assert result.content == "ok", result.error
+
+
+def test_first_step_and_post_verify_token_caps():
+    live = _load_mod("live", MCP_DIR / "live.py")
+    assert live.cap_step_max_tokens(4096, 1, False) == 1024
+    assert live.cap_step_max_tokens(4096, 2, False) == 4096
+    assert live.cap_step_max_tokens(4096, 3, True) == 384
+    assert live.cap_step_max_tokens(None, 1, False) is None
+    assert live.cap_step_max_tokens(4096, 1, False, no_think=True) == 2048
+    assert live.cap_step_max_tokens(4096, 1, False, no_think=True, ctx=8192, prompt_est=7000) == 1128
+    infer_req = ("Read dsl_examples.txt. Infer the grammar from the 5 examples, verify your hypothesis against "
+                 "all 5, then transform the held-out input. Write only the integer result to answer.txt.")
+    assert "Each operator symbol has its own rule" in live.task_cue(infer_req)
+    assert "write_file" in live.task_cue(infer_req)
+    burst = live.LiveSession.__new__(live.LiveSession)
+    live.LiveSession._new_burst_state(burst)
+    assert burst._length_retry == 0
+    src = Path(live.__file__).read_text(encoding="utf-8")
+    assert "self._steps_done = max(0, self._steps_done - 1)" in src
+    assert src.count("self._steps_done = max(0, self._steps_done - 1)") >= 4
 
 
 

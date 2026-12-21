@@ -10,14 +10,60 @@ function isMmproj(name) {
 
 function isDraftModel(name) {
   const n = name.toLowerCase();
-  return /(?:^|[-_.])(?:dflash2?|eagle\d*|draft)(?:[-_.]|$)/.test(n);
+  return /(?:^|[-_.])(?:dflash2?|dspark|eagle\d*|draft)(?:[-_.]|$)/.test(n);
 }
 
 function inferDraftSpecType(name) {
   const n = String(name || '').toLowerCase();
   if (n.includes('dflash2')) return 'draft-dflash2';
+  if (n.includes('dspark')) return 'draft-dspark';
   if (n.includes('dflash')) return 'draft-dflash';
   return 'draft';
+}
+
+function inferChainedSpecFromDraftFilename(name) {
+  const draftType = inferDraftSpecType(name);
+  if (draftType === 'draft') return 'draft';
+  if (draftType === 'draft-dspark' || draftType.startsWith('draft-dflash')) {
+    return `ngram-mod,${draftType}`;
+  }
+  return draftType;
+}
+
+function findPairedDraftForTarget(modelPath, modelsFolder) {
+  if (!modelPath) return null;
+  const modelName = path.basename(modelPath);
+  const modelDir = path.dirname(modelPath);
+  const folder = modelsFolder || modelDir;
+  const files = walkGguf(folder);
+  let modelFile = files.find((f) => path.resolve(f.path) === path.resolve(modelPath));
+  if (!modelFile) {
+    try {
+      const st = fs.statSync(modelPath);
+      modelFile = { path: modelPath, name: modelName, size: st.size, dir: modelDir };
+    } catch {
+      return null;
+    }
+  }
+  const drafts = files.filter((f) => !isMmproj(f.name) && isDraftModel(f.name) && !isVocabOnly(f.name, f.size));
+  const base = modelFile.name.replace(/\.gguf$/i, '').toLowerCase();
+  const familyToken = base.split(/[-_.]/).slice(0, 2).join('').slice(0, 12);
+  const matchingDrafts = drafts.filter((d) => {
+    if (d.dir !== modelFile.dir) return false;
+    const dn = d.name.toLowerCase();
+    return dn.includes(base.slice(0, 12)) || (familyToken.length >= 6 && dn.replace(/[-_.]/g, '').includes(familyToken));
+  });
+  matchingDrafts.sort((a, b) => rankDraftCandidate(b.name) - rankDraftCandidate(a.name) || a.size - b.size);
+  return matchingDrafts[0] || null;
+}
+
+function draftPairsWithTarget(modelPath, draftPath) {
+  if (!modelPath || !draftPath) return false;
+  const base = path.basename(String(modelPath)).replace(/\.gguf$/i, '').toLowerCase();
+  const dn = path.basename(String(draftPath)).toLowerCase();
+  if (base.length >= 8 && dn.includes(base.slice(0, 12))) return true;
+  const familyToken = base.split(/[-_.]/).slice(0, 2).join('').slice(0, 12);
+  return familyToken.length >= 6 && dn.replace(/[-_.]/g, '').includes(familyToken);
 }
 
 function rankDraftCandidate(name) {
@@ -25,6 +71,7 @@ function rankDraftCandidate(name) {
   let score = 0;
   // Prefer reduced-vocab d2t shortlist heads (5x-10x less draft LM-head VRAM traffic, 0% target loss).
   if (n.includes('shortlist') || n.includes('d2t')) score += 100;
+  if (n.includes('dspark')) score += 45;
   // Prefer DFlash2 over older DFlash/generic drafts.
   if (n.includes('dflash2')) score += 40;
   else if (n.includes('dflash')) score += 20;
@@ -152,4 +199,14 @@ function scan(modelsFolder, opts = {}) {
   return pairMmproj(files, opts).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-module.exports = { scan, walkGguf, isMmproj, isDraftModel, inferDraftSpecType, rankDraftCandidate };
+module.exports = {
+  scan,
+  walkGguf,
+  isMmproj,
+  isDraftModel,
+  inferDraftSpecType,
+  inferChainedSpecFromDraftFilename,
+  rankDraftCandidate,
+  draftPairsWithTarget,
+  findPairedDraftForTarget,
+};

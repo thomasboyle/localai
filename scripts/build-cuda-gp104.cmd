@@ -8,25 +8,27 @@ REM for speculative verification batches B=8..24 instead of FP32 cuBLAS fallback
 set "REPO_ROOT=%~dp0.."
 for %%I in ("%REPO_ROOT%") do set "REPO_ROOT=%%~fI"
 
+set "PF86=%ProgramFiles(x86)%"
 set "VCVARS="
-for %%P in (
-  "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-  "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-  "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
-  "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-) do (
-  if not defined VCVARS if exist %%P set "VCVARS=%%~P"
-)
-if not defined VCVARS (
-  echo [ERROR] Could not find Visual Studio 2022 vcvars64.bat
-  exit /b 1
-)
+if not defined VCVARS if exist "%PF86%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%PF86%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS echo [ERROR] Could not find Visual Studio 2022 vcvars64.bat& exit /b 1
+
+REM vcvars64.bat breaks when inherited PATH contains "Program Files (x86)" tokens inside parenthesized blocks.
+set "CUDA_PATH_SAVED=%CUDA_PATH%"
+set CUDA_PATH=
+set "PATH=%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem"
 call "%VCVARS%"
 if errorlevel 1 exit /b 1
-
-if defined CUDA_PATH (
-  set "PATH=%CUDA_PATH%\bin;%PATH%"
+REM CUDA 13.x drops Pascal (sm_61); GP104 builds require CUDA 12.9 (same as build-cuda-inkling2).
+if exist "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\nvcc.exe" (
+  set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+) else if defined CUDA_PATH_SAVED (
+  set "CUDA_PATH=%CUDA_PATH_SAVED%"
 )
+if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
 
 cd /d "%REPO_ROOT%"
 if not exist "llama.cpp\CMakeLists.txt" (

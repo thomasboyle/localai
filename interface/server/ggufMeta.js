@@ -497,8 +497,12 @@ function planLoopedMoePlacement(meta, opts = {}) {
 
   const withEmb = packCoreCount(baseBudgetWithEmb);
   const withoutEmb = (hasSeparateOutputHead && embeddingMib > 0) ? packCoreCount(baseBudgetNoEmb) : withEmb;
-  // Offload untied token_embd.weight (1-row lookup/tok, ~0.001 ms) to CPU when it fits an extra looped-core layer.
-  const offloadEmbeddingToCpu = hasSeparateOutputHead && embeddingMib > 0 && withoutEmb.count > withEmb.count;
+  // Keep token_embd on GPU. Moving it to CPU to buy one more expert layer under-counts
+  // the ubatch buffer, then --op-offload copies the whole matrix over PCIe every step
+  // and the extra layer sits in the WDDM spill zone (measured ~32 t/s prefill, ~1.8 t/s decode).
+  // Drop the embedding only when that is the difference between some core layers and none.
+  const offloadEmbeddingToCpu = hasSeparateOutputHead && embeddingMib > 0
+    && withEmb.count === 0 && withoutEmb.count > 0;
   const chosen = offloadEmbeddingToCpu ? withoutEmb : withEmb;
   if (chosen.count <= 0) return null;
 

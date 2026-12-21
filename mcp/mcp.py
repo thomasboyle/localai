@@ -282,7 +282,18 @@ def _read_target(path: str) -> Path:
         if not p.exists():
             raise ToolError(_missing_path_message(path))
         return p
-    target = _safe(raw)
+    try:
+        target = (ROOT / raw).resolve()
+    except OSError:
+        raise ToolError(_missing_path_message(raw))
+    inside = target == ROOT or ROOT in target.parents
+    if not inside:
+        if target.exists():
+            return target
+        raise ToolError(
+            f"Path '{path}' is outside the workspace and was not found. "
+            "Use the absolute host path from the request, or one run_command python script."
+        )
     if not target.exists():
         raise ToolError(_missing_path_message(raw))
     return target
@@ -510,14 +521,24 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
     return re.compile("".join(out))
 
 
+_EXTERNAL_GLOB_RE = re.compile(r"(?i)^(?:[a-z]:[\\/]|\\\\|~(?:[\\/]|$)|/)")
+
+
 @_read_tool(READ_ONLY)
 def glob(pattern: str, type: str = "both") -> str:
-    """Find workspace files/dirs by glob (e.g. '**/*.py', 'mcp/*'). type: both|file|dir. Dirs end with '/'."""
+    """Find workspace files/dirs by glob (e.g. '**/*.py', 'mcp/*'). type: both|file|dir. Dirs end with '/'. Workspace only — for D:\\... or other drives use list_dir, not glob."""
     if type not in ("both", "file", "dir"):
         raise ToolError("type must be 'both', 'file' or 'dir'.")
     want_file = type in ("both", "file")
     want_dir = type in ("both", "dir")
-    pattern = (pattern or "").strip()
+    pattern = (pattern or "").strip().strip('"').strip("'")
+    if _EXTERNAL_GLOB_RE.match(pattern):
+        return (
+            f"glob only searches the workspace ({_disp(ROOT)}). '{pattern}' is outside it. "
+            "Use list_dir(path=..., max_depth=2 or 3) for that folder. Do not retry glob. "
+            "If that listing is already in the findings ledger, organise now in one "
+            "file_ops(dry_run=false) or one run_command script (dry_run=false). Do not dry_run first."
+        )
     if len(pattern) > 1 and pattern.endswith("/") and not pattern.endswith("*/"):
         pattern = pattern.rstrip("/")
     rx = _glob_to_regex(pattern)
@@ -590,6 +611,27 @@ def _human_size(n: int) -> str:
             return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
         n /= 1024.0
     return f"{n:.1f} TB"
+
+
+# Suffixes that are real file types. Release names like Avatar.Fire.And.Ash are not.
+_KNOWN_FILE_EXTS = frozenset({
+    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm", ".flv", ".mpg", ".mpeg", ".ts",
+    ".srt", ".sub", ".ass", ".ssa", ".vtt", ".idx", ".nfo", ".txt", ".log",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".mp3", ".flac", ".aac", ".m4a", ".wav", ".ogg",
+    ".zip", ".rar", ".7z", ".iso", ".tar", ".gz",
+    ".py", ".js", ".mjs", ".cjs", ".json", ".md", ".html", ".css", ".xml", ".yml", ".yaml",
+    ".exe", ".dll", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv",
+})
+
+
+def _file_mark(name: str, size: int) -> str:
+    """Tag files so an extensionless multi-GB blob is not probed as a directory."""
+    base = name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    ext = Path(base).suffix.lower()
+    kind = "[file]" if ext in _KNOWN_FILE_EXTS else "[file no-ext]"
+    # The rounded label is for reading. The integer is identity: 2.0 GB can hide two different lengths.
+    return f"{kind} {_human_size(size)} ({size} B)  {name}"
 
 
 def _peek_subdir(dir_path: str, max_scan: int = 400) -> str:
@@ -742,27 +784,27 @@ def _list_dir_tree(base: Path, depth_limit: int, limit: int, active_skip: set[st
                             if cnode["dir_bytes"]:
                                 meta_parts.append(_human_size(cnode["dir_bytes"]))
                         suffix = f" ({', '.join(meta_parts)})" if meta_parts else " (empty)"
-                        emit(f"{rel_d}{suffix}")
+                        emit(f"[dir] {rel_d}{suffix}")
                         render(cnode)
                     else:
-                        emit(f"{rel_d}{_peek_subdir(dpath)}")
+                        emit(f"[dir] {rel_d}{_peek_subdir(dpath)}")
                 else:
                     fname, fsz = payload  # type: ignore[misc]
-                    emit(f"{_human_size(fsz)}  {fname}")
+                    emit(_file_mark(fname, fsz))
             return
 
         # Subfolder files (fairly sampled so one 100-file folder never starves siblings)
         flist = node["files"]
         if len(flist) <= per_dir_files:
             for fname, fsz in flist:
-                emit(f"{indent}{_human_size(fsz)}  {fname}")
+                emit(f"{indent}{_file_mark(fname, fsz)}")
         else:
             head_n = max(1, per_dir_files - 1)
             for fname, fsz in flist[:head_n]:
-                emit(f"{indent}{_human_size(fsz)}  {fname}")
+                emit(f"{indent}{_file_mark(fname, fsz)}")
             emit(f"{indent}... (+{len(flist) - head_n - 1} more)")
             last_name, last_sz = flist[-1]
-            emit(f"{indent}{_human_size(last_sz)}  {last_name}")
+            emit(f"{indent}{_file_mark(last_name, last_sz)}")
 
         child_map = {c["prefix"]: c for c in node["children"]}
         for dname, dpath in node["subdirs"]:
@@ -777,16 +819,303 @@ def _list_dir_tree(base: Path, depth_limit: int, limit: int, active_skip: set[st
                     if cnode["dir_bytes"]:
                         meta_parts.append(_human_size(cnode["dir_bytes"]))
                 suffix = f" ({', '.join(meta_parts)})" if meta_parts else " (empty)"
-                emit(f"{indent}{rel_d}{suffix}")
+                emit(f"{indent}[dir] {rel_d}{suffix}")
                 render(cnode)
             else:
-                emit(f"{indent}{rel_d}{_peek_subdir(dpath)}")
+                emit(f"{indent}[dir] {rel_d}{_peek_subdir(dpath)}")
 
     render(root_node)
     if len(lines) == 1:
         lines.append("(empty)")
     elif omitted:
         lines.append(f"... and {omitted} more lines (raise limit or list a specific subfolder)")
+    return "\n".join(lines)
+
+
+_KNOWN_FOLDERS = {
+    "downloads": "Downloads",
+    "documents": "Documents",
+    "desktop": "Desktop",
+    "pictures": "Pictures",
+    "videos": "Videos",
+    "music": "Music",
+}
+_COPY_STEM_RE = re.compile(
+    r"^(?P<stem>.+?)(?: \((\d+)\)|\((\d+)\)| - Copy(?: \((\d+)\))?)$",
+    re.I,
+)
+_DUP_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    "_quarantine", "_quarantine_duplicates",
+})
+_DUP_REPORT_CAP = 4500
+_DUP_LOOSE_SHOW = 16
+_DUP_TREE_SHOW = 12
+
+
+def known_folder(name: str) -> Path | None:
+    """Resolve a bare well-known folder name such as Downloads to an existing directory."""
+    key = (name or "").strip().strip('"').strip("'").lower().rstrip("\\/")
+    folder = _KNOWN_FOLDERS.get(key)
+    if not folder:
+        return None
+    path = Path.home() / folder
+    try:
+        return path.resolve() if path.is_dir() else None
+    except OSError:
+        return None
+
+
+def resolve_scan_dir(path: str) -> Path:
+    """Resolve a duplicate-scan path: well-known name, ~, absolute host path, or workspace path."""
+    raw = (path or "").strip().strip('"').strip("'")
+    known = known_folder(raw)
+    if known is not None:
+        return known
+    if not raw or raw in (".", "./"):
+        return ROOT
+    target = _read_target(raw)
+    if not target.is_dir():
+        raise ToolError(f"'{path}' is not a directory.")
+    return target
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _copy_stem(name: str) -> str | None:
+    match = _COPY_STEM_RE.match(Path(name).stem)
+    return match.group("stem") if match else None
+
+
+def _prefer_keep(paths: list[Path]) -> Path:
+    def score(path: Path) -> tuple:
+        copy = 1 if _copy_stem(path.name) else 0
+        return (copy, len(path.parts), str(path).lower())
+    return sorted(paths, key=score)[0]
+
+
+def scan_duplicates(root: Path) -> dict:
+    """Group files by size, then hash only size collisions. Same size alone is not a duplicate."""
+    by_size: dict[int, list[Path]] = {}
+    n_files = 0
+    total_bytes = 0
+    skipped = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _DUP_SKIP_DIRS and not d.startswith(".")]
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                size = path.stat().st_size
+            except OSError:
+                skipped += 1
+                continue
+            n_files += 1
+            total_bytes += size
+            by_size.setdefault(size, []).append(path)
+
+    size_collision_groups = 0
+    size_only_groups = 0
+    groups: list[dict] = []
+    for size, paths in by_size.items():
+        if len(paths) < 2:
+            continue
+        size_collision_groups += 1
+        by_hash: dict[str, list[Path]] = {}
+        for path in paths:
+            try:
+                by_hash.setdefault(_sha256_file(path), []).append(path)
+            except OSError:
+                skipped += 1
+        for digest, same in by_hash.items():
+            if len(same) < 2:
+                continue
+            ordered = sorted(same, key=lambda p: str(p).lower())
+            keep = _prefer_keep(ordered)
+            extras = [p for p in ordered if p != keep]
+            groups.append({
+                "size": size,
+                "hash": digest,
+                "paths": ordered,
+                "keep": keep,
+                "extras": extras,
+                "loose": _loose_extras(root, ordered, keep),
+            })
+        if len(by_hash) > 1:
+            size_only_groups += 1
+
+    groups.sort(key=lambda g: (-g["size"] * len(g["extras"]), str(g["keep"]).lower()))
+    extra_copies = sum(len(g["extras"]) for g in groups)
+    reclaimable = sum(g["size"] * len(g["extras"]) for g in groups)
+    loose_groups = [g for g in groups if g["loose"]]
+    tree_groups = [g for g in groups if not g["loose"]]
+    return {
+        "root": root,
+        "n_files": n_files,
+        "total_bytes": total_bytes,
+        "skipped": skipped,
+        "size_collision_groups": size_collision_groups,
+        "size_only_groups": size_only_groups,
+        "groups": groups,
+        "duplicate_groups": len(groups),
+        "extra_copies": extra_copies,
+        "reclaimable": reclaimable,
+        "loose_groups": loose_groups,
+        "tree_groups": tree_groups,
+        "loose_extras": sum(len(g["loose"]) for g in loose_groups),
+    }
+
+
+def _loose_extras(root: Path, paths: list[Path], keep: Path) -> list[Path]:
+    """Extras that are safe to set aside: copy-suffix names, or another copy in the same folder."""
+    loose: list[Path] = []
+    keep_parent = keep.parent
+    originals = {p.name.lower() for p in paths if _copy_stem(p.name) is None}
+    for path in paths:
+        if path == keep:
+            continue
+        stem = _copy_stem(path.name)
+        same_folder = path.parent == keep_parent
+        suffix_of_kept = bool(stem) and (
+            (keep.parent == path.parent and keep.stem.lower() == stem.lower())
+            or any(
+                other.parent == path.parent and other.stem.lower() == stem.lower()
+                for other in paths
+            )
+            or stem.lower() + path.suffix.lower() in originals
+        )
+        if same_folder or suffix_of_kept:
+            loose.append(path)
+    return loose
+
+
+def format_duplicate_report(scan: dict, *, limit: int = _DUP_REPORT_CAP) -> str:
+    root = scan["root"]
+    lines = [
+        f"DUPLICATE REPORT {root}",
+        f"scanned: {scan['n_files']} files, {scan['total_bytes']} B",
+        "identity: same byte size AND same sha256. Same size alone is not a duplicate.",
+        f"size groups whose files were not all identical: {scan['size_only_groups']}",
+        f"duplicate groups: {scan['duplicate_groups']}",
+        f"extra copies: {scan['extra_copies']}",
+        f"reclaimable if one copy of each group is kept: {scan['reclaimable']} B",
+        f"loose extras (copy-suffix or same folder): {scan['loose_extras']}",
+        f"same content across different paths inside trees: {len(scan['tree_groups'])} groups",
+    ]
+    if scan["skipped"]:
+        lines.append(f"skipped unreadable: {scan['skipped']}")
+    lines.append("Nothing was changed.")
+
+    loose = scan["loose_groups"]
+    if loose:
+        lines.append("Loose extras:")
+        for group in loose[:_DUP_LOOSE_SHOW]:
+            extra_names = ", ".join(p.name for p in group["loose"][:4])
+            more = "" if len(group["loose"]) <= 4 else f" (+{len(group['loose']) - 4})"
+            lines.append(
+                f"  {group['size']} B  keep {group['keep'].relative_to(root).as_posix()}  "
+                f"extras {extra_names}{more}"
+            )
+        if len(loose) > _DUP_LOOSE_SHOW:
+            lines.append(f"  ... {len(loose) - _DUP_LOOSE_SHOW} more loose groups")
+    else:
+        lines.append("Loose extras: none")
+
+    tree = scan["tree_groups"]
+    if tree:
+        by_top: dict[str, list[dict]] = {}
+        for group in tree:
+            tops = set()
+            for path in group["paths"]:
+                rel = path.relative_to(root)
+                tops.add(rel.parts[0] if len(rel.parts) > 1 else ".")
+            label = ", ".join(sorted(tops, key=str.lower))
+            by_top.setdefault(label, []).append(group)
+        lines.append("Leave in place (same content at paths a folder tree still needs):")
+        shown = 0
+        for label, items in sorted(by_top.items(), key=lambda kv: (-len(kv[1]), kv[0].lower())):
+            extras = sum(len(g["extras"]) for g in items)
+            lines.append(f"  {label}: {len(items)} groups, {extras} extra copies")
+            shown += 1
+            if shown >= _DUP_TREE_SHOW:
+                remain = len(by_top) - shown
+                if remain:
+                    lines.append(f"  ... {remain} more folders")
+                break
+    lines.append(
+        "A list request stops here. To set aside only loose extras, call dedupe_files. "
+        "Do not strip files from inside a program folder, and do not invent counts."
+    )
+    text = "\n".join(lines)
+    if len(text) > limit:
+        text = text[: limit - 40].rstrip() + "\n... [report truncated]"
+    return text
+
+
+def duplicate_report(path: str) -> str:
+    return format_duplicate_report(scan_duplicates(resolve_scan_dir(path)))
+
+
+@_read_tool(READ_ONLY)
+def find_duplicates(path: str = ".") -> str:
+    """List duplicate files. Same size is not enough: size and sha256 must match. Read-only."""
+    return duplicate_report(path)
+
+
+@_register_tool(DESTRUCTIVE)
+def dedupe_files(path: str = ".", dry_run: bool = False) -> str:
+    """Move only loose extras (copy-suffix or same-folder copies) to _quarantine_duplicates. Tree paths stay. Reports measured counts."""
+    root = resolve_scan_dir(path)
+    before = scan_duplicates(root)
+    planned: list[tuple[Path, Path]] = []
+    quar = root / "_quarantine_duplicates"
+    for group in before["loose_groups"]:
+        for src in group["loose"]:
+            rel = src.relative_to(root)
+            planned.append((src, quar / rel))
+    if dry_run:
+        lines = [
+            format_duplicate_report(before),
+            f"dry_run: would move {len(planned)} loose extras into _quarantine_duplicates/.",
+            "Nothing was changed.",
+        ]
+        return "\n".join(lines)
+    moved = 0
+    errors: list[str] = []
+    for src, dst in planned:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                dst = dst.with_name(dst.stem + f".{moved}" + dst.suffix)
+            os.replace(src, dst)
+            moved += 1
+        except OSError as exc:
+            errors.append(f"{src}: {exc}")
+    after_files = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _DUP_SKIP_DIRS and not d.startswith(".")]
+        after_files += len(filenames)
+    lines = [
+        f"DEDUPE {root}",
+        f"before: {before['n_files']} files, {before['duplicate_groups']} duplicate groups, "
+        f"{before['loose_extras']} loose extras",
+        f"moved: {moved} loose extras into _quarantine_duplicates/",
+        f"after: {after_files} files remaining outside quarantine",
+        f"left in place: {len(before['tree_groups'])} tree groups whose paths were not loose extras",
+    ]
+    if errors:
+        lines.append("errors: " + "; ".join(errors[:6]))
+    lines.append("Counts above were measured. Do not invent a previous total.")
     return "\n".join(lines)
 
 
@@ -804,8 +1133,11 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
             size = f" ({_human_size(base.stat().st_size)})"
         except OSError:
             pass
-        raise ToolError(f"'{path}' is a file{size}, not a directory, so there is nothing to list. "
-                        f"Use read_file to read it, or list_dir on its parent folder.")
+        raise ToolError(
+            f"'{path}' is a FILE{size}, not a directory. Do not list_dir it again. "
+            "Extensionless multi-GB names are files when the parent listing marks them [file no-ext]. "
+            "List the parent folder, or read_file only if it is text."
+        )
     pat_clean = (pattern or "").strip().replace("\\", "/")
     rx = None if pat_clean in ("", "*", "**", "**/*", "**/*.*", "*.*", ".") else _glob_to_regex(pat_clean)
     need_dir_mtime = order == "mtime"
@@ -902,16 +1234,16 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
                 ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
                 lines.append(f"{ts}  {name}")
             elif peek_dirs:
-                lines.append(f"{name}{_peek_subdir(full_path)}")
+                lines.append(f"[dir] {name}{_peek_subdir(full_path)}")
             else:
-                lines.append(name)
+                lines.append(f"[dir] {name}")
         else:
-            sz_s = _human_size(size)
+            mark = _file_mark(name, size)
             if show_mtime and mtime:
                 ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-                lines.append(f"{sz_s}  {ts}  {name}")
+                lines.append(f"{ts}  {mark}")
             else:
-                lines.append(f"{sz_s}  {name}")
+                lines.append(mark)
     if len(rows) > len(shown):
         lines.append(f"... and {len(rows) - len(shown)} more (raise limit or use pattern)")
     if not rows:
@@ -935,7 +1267,7 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     except Exception:
         rel = str(path or ".")
     at_root = rel in (".", "")
-    cmd = [rg, "--color", "never", "--max-columns", "240", "--max-filesize", "256K"]
+    cmd = [rg, "--color", "never", "--path-separator", "/", "--max-columns", "240", "--max-filesize", "256K"]
     if target.relative_to(ROOT).parts[:1] != (".agent",):
         cmd += ["--glob", "!.agent/**"]
     if mode == "files":
@@ -1294,23 +1626,190 @@ def _preflight_merge_collisions(src: Path, dst: Path) -> None:
             raise FileExistsError(f"Destination already exists: {target}")
 
 
-def _merge_dir_into(src: Path, dst: Path, *, _preflighted: bool = False) -> None:
-    """Move all entries from directory `src` into existing directory `dst`, then remove empty `src`."""
+def _unique_dest(path: Path) -> Path:
+    if not path.exists() and not path.is_symlink():
+        return path
+    stem, suf = path.stem, path.suffix
+    for i in range(1, 1000):
+        cand = path.with_name(f"{stem}__dup{i}{suf}")
+        if not cand.exists() and not cand.is_symlink():
+            return cand
+    return path.with_name(f"{path.name}.{uuid.uuid4().hex[:6]}")
+
+
+def _quarantine_dir(anchor: Path | None, src: Path) -> Path:
+    base = anchor if anchor is not None else src.parent
+    q = base / "_quarantine"
+    if _is_same_or_descendant(src, q) or os.path.normcase(str(q)) == os.path.normcase(str(src)):
+        q = src.parent / "_quarantine"
+    return q
+
+
+def _merge_dir_into(
+    src: Path,
+    dst: Path,
+    *,
+    quarantine: Path | None = None,
+    notes: list[str] | None = None,
+    _rel: str = "",
+) -> None:
+    """Move entries from `src` into `dst`, then remove empty `src`.
+
+    File collisions are quarantined when `quarantine` is set (existing destination is kept).
+    Without it, a collision raises FileExistsError before anything is moved.
+    """
     if _is_same_or_descendant(src, dst):
         raise ToolError(f"Cannot merge directory '{src}' into itself or its descendant '{dst}'.")
-    if not _preflighted:
-        if dst.exists() and dst.is_dir() and not dst.is_symlink():
-            _preflight_merge_collisions(src, dst)
+    if quarantine is None and dst.exists() and dst.is_dir() and not dst.is_symlink():
+        _preflight_merge_collisions(src, dst)
     dst.mkdir(parents=True, exist_ok=True)
     for child in list(src.iterdir()):
         target = dst / child.name
+        rel = f"{_rel}/{child.name}" if _rel else child.name
         if child.is_dir() and not child.is_symlink() and target.is_dir() and not target.is_symlink():
-            _merge_dir_into(child, target, _preflighted=True)
+            _merge_dir_into(child, target, quarantine=quarantine, notes=notes, _rel=rel)
         elif target.exists() or target.is_symlink():
-            raise FileExistsError(f"Destination already exists: {target}")
+            if quarantine is None:
+                raise FileExistsError(f"Destination already exists: {target}")
+            qdst = _unique_dest(quarantine / rel)
+            qdst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(child), str(qdst))
+            if notes is not None:
+                notes.append(f"quarantine {rel} (kept existing {target.name})")
         else:
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(child), str(target))
-    src.rmdir()
+    try:
+        src.rmdir()
+    except OSError:
+        pass
+
+
+def _collision_names(src: Path, dst: Path, limit: int = 6) -> tuple[int, list[str]]:
+    found: list[str] = []
+    count = 0
+
+    def walk(s: Path, d: Path, prefix: str) -> None:
+        nonlocal count
+        try:
+            kids = list(s.iterdir())
+        except OSError:
+            return
+        for child in kids:
+            rel = f"{prefix}/{child.name}" if prefix else child.name
+            target = d / child.name
+            if child.is_dir() and not child.is_symlink() and target.is_dir() and not target.is_symlink():
+                walk(child, target, rel)
+            elif target.exists() or target.is_symlink():
+                count += 1
+                if len(found) < limit:
+                    found.append(rel)
+
+    if dst.exists() and dst.is_dir() and not dst.is_symlink():
+        walk(src, dst, "")
+    return count, found
+
+
+def _file_op_kind(item: dict) -> str:
+    raw = str(item.get("op") or item.get("action") or "").strip().lower()
+    if raw in ("mkdir", "makedirs", "md"):
+        return "mkdir"
+    if raw in ("move", "mv", "rename", "ren"):
+        return "move"
+    if raw in ("copy", "cp"):
+        return "copy"
+    if raw in ("delete", "del", "remove", "rm", "rmdir"):
+        return "delete_recursive" if item.get("recursive") is True else "delete"
+    return raw
+
+
+def _delete_target(item: dict, top_base: Path | None) -> Path | None:
+    try:
+        item_base = top_base
+        raw_item_base = str(item.get("base_dir") or item.get("cwd") or "").strip()
+        if raw_item_base:
+            item_base = _resolve_fs_path(raw_item_base)
+        raw_path = str(item.get("path") or "").strip()
+        raw_src = str(item.get("src") or item.get("target") or "").strip()
+        if raw_path and raw_src:
+            if _is_absolute(raw_src):
+                return None
+            return _resolve_fs_path(raw_src, _resolve_fs_path(raw_path, item_base))
+        if not (raw_path or raw_src):
+            return None
+        return _resolve_fs_path(raw_path or raw_src, item_base)
+    except Exception:
+        return None
+
+
+def _move_src(item: dict, top_base: Path | None) -> Path | None:
+    try:
+        raw_s = str(item.get("src") or item.get("source") or item.get("from") or "").strip()
+        raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "").strip()
+        if not raw_s:
+            return None
+        raw_ib = str(item.get("base_dir") or item.get("cwd") or "").strip()
+        item_base = _resolve_fs_path(raw_ib) if raw_ib else top_base
+        raw_p = str(item.get("path") or "").strip()
+        op_base = _resolve_fs_path(raw_p, item_base) if (raw_p and (not _is_absolute(raw_s) or not _is_absolute(raw_d))) else item_base
+        return _resolve_fs_path(raw_s, op_base)
+    except Exception:
+        return None
+
+
+def _path_inside(parent: Path, child: Path) -> bool:
+    return _is_same_or_descendant(parent, child) and os.path.normcase(str(parent)) != os.path.normcase(str(child))
+
+
+def _defer_directory_deletes(operations: list, top_base: Path | None) -> list:
+    """Delete an emptied parent after its children move out.
+
+    A directory delete that is not an ancestor of a moved source stays in place.
+    Postponing it would merge into the folder the model asked to remove first.
+    """
+    sources = [
+        src for item in operations
+        if isinstance(item, dict) and _file_op_kind(item) in ("move", "copy")
+        for src in (_move_src(item, top_base),) if src is not None
+    ]
+    early: list = []
+    late: list = []
+    for item in operations:
+        if not isinstance(item, dict) or _file_op_kind(item) != "delete":
+            early.append(item)
+            continue
+        target = _delete_target(item, top_base)
+        if (
+            target is not None
+            and target.is_dir()
+            and not target.is_symlink()
+            and any(_path_inside(target, src) for src in sources)
+        ):
+            late.append(item)
+        else:
+            early.append(item)
+    return early + late
+
+
+def _fit_file_ops(operations: list) -> list:
+    """Prefix of a cut-off batch that file_ops will accept."""
+    kept: list = []
+    size = 2
+    for op in operations:
+        try:
+            piece = len(json.dumps(op, ensure_ascii=False)) + 1
+        except (TypeError, ValueError):
+            break
+        if kept and (len(kept) >= _FILE_OPS_MAX_OPS or size + piece > _FILE_OPS_MAX_CHARS):
+            break
+        kept.append(op)
+        size += piece
+    return kept
+
+
+def _mixes_recursive_delete(operations: list) -> bool:
+    kinds = [_file_op_kind(i) for i in operations if isinstance(i, dict)]
+    return "delete_recursive" in kinds and ("move" in kinds or "copy" in kinds)
 
 
 _FILE_OPS_SCHEMA = {
@@ -1338,9 +1837,22 @@ _FILE_OPS_SCHEMA = {
                 },
             },
         },
+        "dry_run": {
+            "type": "boolean",
+            "description": "Preview only. Omit it so this call performs the changes. Set true only when the user asked to preview.",
+            "default": False,
+        },
+        "truncated": {
+            "type": "boolean",
+            "description": "Harness-only. Set when a cut-off call was salvaged. Do not set this yourself.",
+            "default": False,
+        },
     },
     "required": ["operations"],
 }
+
+_FILE_OPS_MAX_OPS = 80
+_FILE_OPS_MAX_CHARS = 12000
 
 
 _META_DIR_RE = re.compile(r"(?i)^_?(?:meta|metadata|notes|info|subtitles?|subs|temp|tmp|misc)$")
@@ -1518,13 +2030,111 @@ def _compact_post_layout(folder: Path, max_chars: int = 2200, touched_top: set[s
     return "\n".join(lines)
 
 
+def _preview_file_ops(operations: list, top_base: Path | None, container_dsts: set[str]) -> str:
+    """Classify a batch (merges, nests, collisions) without touching the filesystem."""
+    lines = [f"dry_run: {len(operations)} operations. Nothing was changed."]
+    n_coll = 0
+    shown = 0
+    for idx, item in enumerate(operations, 1):
+        if shown >= 60:
+            lines.append(f"  ... (+{len(operations) - idx + 1} more)")
+            break
+        shown += 1
+        if not isinstance(item, dict):
+            lines.append(f"  #{idx}: expected object")
+            continue
+        kind = _file_op_kind(item)
+        if kind in ("delete", "delete_recursive"):
+            target = _delete_target(item, top_base)
+            label = _disp(target) if target is not None else "?"
+            flag = " recursive" if kind == "delete_recursive" else ""
+            lines.append(f"  would delete{flag} {label}")
+            continue
+        if kind == "mkdir":
+            raw_path = str(item.get("path") or item.get("dst") or item.get("target") or "").strip()
+            lines.append(f"  would mkdir {raw_path or '?'}")
+            continue
+        if kind not in ("move", "copy"):
+            lines.append(f"  #{idx}: unknown op {kind!r}")
+            continue
+        raw_s = str(item.get("src") or item.get("source") or item.get("from") or "").strip()
+        raw_d = str(item.get("dst") or item.get("dest") or item.get("destination") or item.get("to") or item.get("target") or "").strip()
+        raw_p = str(item.get("path") or "").strip()
+        raw_ib = str(item.get("base_dir") or item.get("cwd") or "").strip()
+        try:
+            item_base = _resolve_fs_path(raw_ib) if raw_ib else top_base
+            op_base = _resolve_fs_path(raw_p, item_base) if (raw_p and (not _is_absolute(raw_s) or not _is_absolute(raw_d))) else item_base
+            src = _resolve_fs_path(raw_s, op_base)
+            dst = _resolve_fs_path(raw_d, op_base)
+        except Exception as e:
+            lines.append(f"  #{idx}: {e}")
+            continue
+        if not (src.exists() or src.is_symlink()):
+            lines.append(f"  #{idx}: missing {raw_s or src.name}")
+            continue
+        src_is_dir = src.is_dir() and not src.is_symlink()
+        dst_exists_dir = dst.exists() and dst.is_dir() and not dst.is_symlink()
+        dst_is_container = os.path.normcase(str(dst)) in container_dsts
+        same_leaf = src_is_dir and dst_exists_dir and os.path.normcase(dst.name) == os.path.normcase(src.name)
+        verb = "copy" if kind == "copy" else "move"
+        if same_leaf:
+            n_c, names = _collision_names(src, dst)
+            n_coll += n_c
+            extra = f"; {n_c} collision(s) -> _quarantine/ ({', '.join(names)})" if n_c else ""
+            lines.append(f"  would merge {src.name}/ -> {dst.name}/{extra}")
+        elif src_is_dir and (dst_exists_dir or dst_is_container):
+            sub = dst / src.name
+            if sub.exists() and sub.is_dir() and not sub.is_symlink():
+                n_c, names = _collision_names(src, sub)
+                n_coll += n_c
+                extra = f"; {n_c} collision(s) -> _quarantine/" if n_c else ""
+                lines.append(f"  would merge {src.name}/ into {dst.name}/{src.name}/{extra}")
+            else:
+                lines.append(f"  would {verb} {src.name}/ -> {dst.name}/{src.name}/")
+        else:
+            lines.append(f"  would {verb} {src.name} -> {raw_d}")
+    if n_coll:
+        lines.append(f"{n_coll} file collision(s) would be quarantined. Existing files stay in place.")
+    lines.append(
+        "Nothing was changed. Apply these same operations now with dry_run=false. "
+        "Do not re-list or dry_run again. A large tree is one run_command script with dry_run=false."
+    )
+    return "\n".join(lines)
+
+
 @_register_tool(DESTRUCTIVE, schema_override=_FILE_OPS_SCHEMA)
-def file_ops(operations: list, base_dir: str = "") -> str:
-    """Run ALL batch mkdir/move/copy/delete ops in ONE call (no shell escaping). Pass base_dir='<target folder>' (or full paths in src/dst/path). Move auto-creates parent dirs and places moved dirs inside existing target dirs safely."""
+def file_ops(operations: list, base_dir: str = "", dry_run: bool = False, truncated: bool = False) -> str:
+    """Batch mkdir/move/copy/delete in this call (dry_run defaults off). Pass base_dir so relative paths resolve there. Moving a folder onto an existing folder of the same name merges into it; file collisions go to _quarantine/ (existing file kept). Do not mix recursive deletes with moves. For a large tree use one run_command script with dry_run=false instead of a long list. Set dry_run=true only when the user asked to preview."""
     if not isinstance(operations, list) or not operations:
         raise ToolError("operations must be a non-empty list of objects, e.g. [{'op': 'move', 'src': '...', 'dst': '...'}].")
-    if len(operations) > 250:
-        raise ToolError("Too many operations in one call (max 250).")
+    try:
+        payload_chars = len(json.dumps(operations, ensure_ascii=False))
+    except (TypeError, ValueError):
+        payload_chars = _FILE_OPS_MAX_CHARS + 1
+    trimmed_ops = 0
+    if len(operations) > _FILE_OPS_MAX_OPS or payload_chars > _FILE_OPS_MAX_CHARS:
+        if not truncated:
+            raise ToolError(
+                f"file_ops payload is too large ({len(operations)} ops, {payload_chars} chars; "
+                f"max {_FILE_OPS_MAX_OPS} ops or {_FILE_OPS_MAX_CHARS} chars). Nothing was changed. "
+                "Do not retry this list. For a large tree run one script now: "
+                "run_command(cwd='<folder>', language='python', script='...', dry_run=false, timeout_seconds=120). "
+                "For a short batch, send at most 40 operations in this call. Do not dry_run first."
+            )
+        fitted = _fit_file_ops(operations)
+        trimmed_ops = len(operations) - len(fitted)
+        if not fitted:
+            raise ToolError(
+                "The cut-off file_ops call had no operation that fits the size cap. Nothing was changed. "
+                "Run one run_command script with dry_run=false instead."
+            )
+        operations = fitted
+    if _mixes_recursive_delete(operations):
+        raise ToolError(
+            "Refusing to mix recursive deletes with moves or copies. Nothing was changed. "
+            "Merge same-named folders (file collisions go to _quarantine/) instead of pre-deleting, "
+            "then delete leftovers in a separate file_ops call."
+        )
 
     top_base: Path | None = _resolve_fs_path(base_dir) if (base_dir or "").strip() else None
     done: list[str] = []
@@ -1572,6 +2182,16 @@ def file_ops(operations: list, base_dir: str = "") -> str:
         if dst_counts[dk] >= 2 or raw_d.endswith(("/", "\\")):
             container_dsts.add(dk)
 
+    if dry_run:
+        plan = _preview_file_ops(operations, top_base, container_dsts)
+        if truncated:
+            plan += (
+                "\n[truncated] This plan is only the complete prefix of a cut-off call. "
+                "The incomplete tail was dropped."
+            )
+        return plan
+
+    operations = _defer_directory_deletes(operations, top_base)
     for idx, item in enumerate(operations, 1):
         if not isinstance(item, dict):
             errors.append(f"#{idx}: expected object")
@@ -1661,6 +2281,29 @@ def file_ops(operations: list, base_dir: str = "") -> str:
                 src_is_dir = src.is_dir() and not src.is_symlink()
                 dst_is_container = os.path.normcase(str(dst)) in container_dsts
                 dst_is_existing_dir = dst.exists() and dst.is_dir() and not dst.is_symlink()
+                # Same leaf name onto an existing directory merges (Reacher -> Series/Reacher).
+                # Nesting would create Series/Reacher/Reacher.
+                if (
+                    src_is_dir
+                    and dst_is_existing_dir
+                    and os.path.normcase(dst.name) == os.path.normcase(src.name)
+                ):
+                    if _is_same_or_descendant(src, dst):
+                        raise ToolError(
+                            f"Cannot move directory '{_fmt(src, op_base)}' into itself or its descendant '{_fmt(dst, op_base)}'."
+                        )
+                    qroot = _quarantine_dir(top_base or op_base or src.parent, src)
+                    notes: list[str] = []
+                    _merge_dir_into(src, dst, quarantine=qroot, notes=notes)
+                    changed_count += 1
+                    moved_pairs.append((src, dst))
+                    done.append(f"merge {src.name}/ -> {_fmt(dst, op_base)}/")
+                    done.extend(notes[:8])
+                    if len(notes) > 8:
+                        done.append(f"... (+{len(notes) - 8} more quarantined)")
+                    if not touched_bases:
+                        touched_bases.append(src.parent)
+                    continue
                 if src_is_dir:
                     if dst_is_existing_dir or dst_is_container:
                         sub_target = dst / src.name
@@ -1681,10 +2324,15 @@ def file_ops(operations: list, base_dir: str = "") -> str:
                             merged_dst = sub_target if (sub_target.exists() or sub_target.is_symlink()) else dst
                             if (merged_dst.exists() or merged_dst.is_symlink()) and not (merged_dst.is_dir() and not merged_dst.is_symlink()):
                                 raise FileExistsError(f"Destination already exists: {merged_dst}")
-                            _merge_dir_into(src, merged_dst)
+                            qroot = _quarantine_dir(top_base or op_base or src.parent, src)
+                            notes: list[str] = []
+                            _merge_dir_into(src, merged_dst, quarantine=qroot, notes=notes)
                             changed_count += 1
                             moved_pairs.append((src, merged_dst))
                             done.append(f"merge {src.name}/ -> {_fmt(merged_dst, op_base)}/")
+                            done.extend(notes[:8])
+                            if len(notes) > 8:
+                                done.append(f"... (+{len(notes) - 8} more quarantined)")
                         else:
                             shutil.move(str(src), str(sub_target))
                             changed_count += 1
@@ -1823,6 +2471,18 @@ def file_ops(operations: list, base_dir: str = "") -> str:
             lines.append(layout)
         for chk in _audit_file_ops_layout(summary_dir, dst_top_names, moved_pairs=moved_pairs):
             lines.append(chk)
+    if truncated:
+        dropped = f" {trimmed_ops} later complete ops were over the size cap and were not run." if trimmed_ops else ""
+        lines.append(
+            f"[truncated] Applied {len(done)} complete operations from a cut-off file_ops call. "
+            f"The incomplete tail was not run, and completed ops were not rolled back.{dropped}"
+        )
+        if done:
+            lines.append("Succeeded: " + "; ".join(done[:40]))
+        lines.append(
+            "Send only the remaining operations, or switch to "
+            "one run_command(cwd=..., language='python', script=..., dry_run=false). Do not resend succeeded ops."
+        )
     return "\n".join(lines)
 
 
@@ -1923,18 +2583,166 @@ def _unwrap_python_command(command: str) -> tuple[list[str], Path | None] | None
     return [interp, "-c", code], cd_dir
 
 
+def _resolve_run_cwd(cwd: str) -> Path:
+    raw = (cwd or "").strip().strip('"').strip("'")
+    if not raw:
+        return ROOT
+    cand = Path(_expand_host_path(raw))
+    if not _is_absolute(raw) and not cand.is_absolute():
+        cand = (ROOT / cand).resolve()
+    else:
+        try:
+            cand = cand.resolve()
+        except OSError:
+            cand = Path(_expand_host_path(raw))
+    if not cand.is_dir():
+        raise ToolError(f"cwd is not a directory: {raw}")
+    return cand
+
+
+_PY_DRY_PATCH = """
+import shutil
+from pathlib import Path as _DryPath
+
+def _dry_log(action, *args):
+    print("DRY_RUN", action + ":", *args)
+
+def _dry_move(src, dst, *a, **k):
+    _dry_log("move", src, "->", dst)
+    return dst
+
+shutil.move = _dry_move
+shutil.copy = lambda src, dst, *a, **k: (_dry_log("copy", src, "->", dst) or dst)
+shutil.copy2 = shutil.copy
+shutil.copytree = lambda src, dst, *a, **k: (_dry_log("copytree", src, "->", dst) or dst)
+shutil.rmtree = lambda path, *a, **k: _dry_log("rmtree", path)
+os.remove = lambda path, *a, **k: _dry_log("remove", path)
+os.unlink = os.remove
+os.rename = lambda src, dst, *a, **k: _dry_log("rename", src, "->", dst)
+os.renames = os.rename
+os.replace = lambda src, dst, *a, **k: _dry_log("rename", src, "->", dst)
+os.makedirs = lambda path, *a, **k: _dry_log("makedirs", path)
+
+def _dry_mkdir(self, *a, **k):
+    _dry_log("mkdir", self)
+
+def _dry_rename(self, target):
+    _dry_log("rename", self, "->", target)
+    return self
+
+_DryPath.mkdir = _dry_mkdir
+_DryPath.rename = _dry_rename
+_DryPath.replace = _dry_rename
+_DryPath.unlink = lambda self, *a, **k: _dry_log("unlink", self)
+_DryPath.rmdir = lambda self: _dry_log("rmdir", self)
+"""
+
+_PS_DRY_PATCH = """
+if ($DRY_RUN) {
+  function Move-Item { param($Path, $Destination, $LiteralPath) Write-Output "DRY_RUN move: $Path $LiteralPath -> $Destination" }
+  function Copy-Item { param($Path, $Destination, $LiteralPath) Write-Output "DRY_RUN copy: $Path $LiteralPath -> $Destination" }
+  function Remove-Item { param($Path, $LiteralPath, $Recurse) Write-Output "DRY_RUN remove: $Path $LiteralPath" }
+  function Rename-Item { param($Path, $NewName, $LiteralPath) Write-Output "DRY_RUN rename: $Path $LiteralPath -> $NewName" }
+  function New-Item { param($Path, $ItemType, $Name) Write-Output "DRY_RUN new: $Path $Name" }
+}
+"""
+
+
+# A walk plus any hash call is not "reads every byte": a dedupe script must walk, then sample
+# the few files that share an exact size. Only an unbounded read (.read() / read_bytes) is a full scan.
+_UNBOUNDED_READ_RE = re.compile(
+    r"(?is)\.read_bytes\s*\(|\.read\s*\(\s*(?:-1\s*)?\)"
+)
+_TREE_WALK_RE = re.compile(r"(?i)\bos\s*\.\s*walk\b|\.rglob\s*\(|os\s*\.\s*scandir\s*\(")
+
+
+_SCRIPT_WRITE_RE = re.compile(
+    r"(?i)(\bshutil\s*\.\s*(?:move|copy2?|copytree|rmtree)\b|"
+    r"\bos\s*\.\s*(?:rename|replace|remove|unlink|rmdir|removedirs|mkdir|makedirs)\b|"
+    r"\.(?:write_text|write_bytes|unlink|rename|rmdir|mkdir)\s*\(|"
+    r"\bopen\s*\([^)]*,\s*['\"][wax+]|"
+    r"\b(?:Remove-Item|Move-Item|Copy-Item|Rename-Item|New-Item)\b)"
+)
+
+
+def _rejects_byte_scan(script: str) -> bool:
+    """True only when a tree walk slurps whole files. A sized .read(n) sample is allowed.
+    A script that copies, moves, or writes may read file contents to resolve collisions."""
+    text = script or ""
+    if _SCRIPT_WRITE_RE.search(text):
+        return False
+    return bool(_TREE_WALK_RE.search(text) and _UNBOUNDED_READ_RE.search(text))
+
+
 @_register_tool(SHELL)
-def run_command(command: str, timeout_seconds: int = 30) -> str:
-    """Run a shell command in workspace (builds, tests, git, installs). For batch file moves/renames/mkdir, prefer file_ops. timeout_seconds: 1-300."""
-    timeout = max(1, min(timeout_seconds, 300))
-    warn = _unix_flag_warning(command) if os.name == "nt" else ""
+def run_command(
+    command: str = "",
+    timeout_seconds: int = 30,
+    cwd: str = "",
+    script: str = "",
+    language: str = "",
+    dry_run: bool = False,
+) -> str:
+    """Run a shell command, or a python/powershell script with cwd on any local folder (not only the workspace). For a large tree pass language='python', script=<body>, cwd='D:\\\\Videos\\\\Movies', dry_run=false, timeout_seconds=120 — that one call does the work. dry_run=true only previews (LOCALAI_DRY_RUN=1 blocks moves, copies, and deletes). Prefer one script over a giant file_ops list. timeout_seconds: 1-300."""
+    if not (command or "").strip() and not (script or "").strip():
+        raise ToolError("Pass command (a shell command) or script (a python/powershell body).")
+    if (command or "").strip() and (script or "").strip():
+        raise ToolError("Pass either command or script, not both.")
+    if dry_run and not (script or "").strip():
+        raise ToolError("dry_run applies to script= (python or powershell), not a raw shell command.")
+    timeout = max(1, min(int(timeout_seconds or 30), 300))
+    warn = _unix_flag_warning(command) if os.name == "nt" and (command or "").strip() else ""
+    if (os.name == "nt" and (command or "").strip() and "<<" in command
+            and _unwrap_python_command(command) is None):
+        raise ToolError(
+            "cmd.exe cannot run bash heredocs (<<). Put the code in a file with write_file/edit_file, "
+            "or pass run_command(language='python', script=...)."
+        )
     env = _cmd_env()
+    env["LOCALAI_DRY_RUN"] = "1" if dry_run else "0"
     tmp_script: str | None = None
     popen_cmd: object = command
-    popen_cwd: Path = ROOT
+    popen_cwd: Path = _resolve_run_cwd(cwd) if (cwd or "").strip() else ROOT
     use_shell = True
 
-    unwrapped = _unwrap_python_command(command)
+    if (script or "").strip():
+        lang = (language or "python").strip().lower()
+        if lang in ("py", "python", "python3"):
+            lang = "python"
+        elif lang in ("ps", "ps1", "powershell", "pwsh"):
+            lang = "powershell"
+        else:
+            raise ToolError("language must be 'python' or 'powershell'.")
+        if _rejects_byte_scan(script):
+            raise ToolError(
+                "This script reads whole files while walking the tree (.read() with no size, or read_bytes) "
+                "and was not started. Same size is only a candidate, not a duplicate. "
+                "Call find_duplicates(path=...) for a measured list, or hash only the files that share "
+                "an exact size, in chunks. Do not delete a file because its size matches another."
+            )
+        if lang == "python":
+            body = "import os\nDRY_RUN = os.environ.get('LOCALAI_DRY_RUN', '0') == '1'\n"
+            if dry_run:
+                body += _PY_DRY_PATCH
+            body += "\n" + script
+            fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".py")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tf:
+                tf.write(body)
+            popen_cmd = [sys.executable, tmp_script]
+        else:
+            body = "$DRY_RUN = $env:LOCALAI_DRY_RUN -eq '1'\n"
+            if dry_run:
+                body += _PS_DRY_PATCH
+            body += "\n" + script.replace("\r\n", "\n")
+            fd, tmp_script = tempfile.mkstemp(prefix="localai_", suffix=".ps1")
+            with os.fdopen(fd, "w", encoding="utf-8-sig", newline="\n") as tf:
+                tf.write(body)
+            ps = shutil.which("powershell") or shutil.which("pwsh") or "powershell.exe"
+            popen_cmd = [ps, "-NoProfile", "-NonInteractive", "-File", tmp_script]
+        use_shell = False
+        unwrapped = None
+    else:
+        unwrapped = _unwrap_python_command(command)
     if unwrapped is not None:
         argv, maybe_cwd = unwrapped
         if maybe_cwd is not None:
@@ -1945,7 +2753,7 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
                 argv = [str(cand_interp), *argv[1:]]
         popen_cmd = argv
         use_shell = False
-    elif os.name == "nt":
+    elif os.name == "nt" and not (script or "").strip():
         py3_path = shutil.which("python3", path=env.get("PATH") or env.get("Path") or "") or ""
         needs_py3_rewrite = (not py3_path) or ("windowsapps" in py3_path.lower())
         if "\n" in (command or ""):
@@ -2024,7 +2832,18 @@ def run_command(command: str, timeout_seconds: int = 30) -> str:
     out = (r.stdout + r.stderr)
     if len(out) > MAX_OUT:
         out = "[...earlier output dropped...]\n" + out[-MAX_OUT:]
-    return f"{out.strip() or '(no output)'}\n[exit code {r.returncode}]" + warn
+    note = ""
+    if dry_run and r.returncode == 0:
+        note = ("\n[harness] Nothing was changed. Apply now with the same script and dry_run=false. "
+                "Do not dry_run again.")
+    elif r.returncode != 0 and re.search(r"WinError 145|directory is not empty", out or "", re.I):
+        note = (
+            "\n[harness] rmdir failed because that folder still has files. "
+            "You moved files into it and then tried to remove it. "
+            "Remove only the inner directory that is now empty. "
+            "Finish what remains in one script; do not repeat this one."
+        )
+    return f"{out.strip() or '(no output)'}\n[exit code {r.returncode}]" + warn + note
 
 
 # Unix-only commands and flags that either fail outright or are silently accepted as literal names

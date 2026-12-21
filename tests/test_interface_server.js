@@ -364,9 +364,10 @@ describe('llama Vulkan launch environment & args', () => {
     const moeArgs = llama.buildArgs({ ...DEFAULTS, gpu_layers: 'auto' }, '/models/moe.gguf', null, { meta: moeMeta });
     assert.equal(moeArgs.includes('--no-op-offload'), true);
     assert.equal(moeArgs[moeArgs.indexOf('--load-mode') + 1], 'none');
+    assert.equal(moeArgs.includes('--moe-cache-fit'), true);
 
-    // Generic looped MoE core-first placement: pins 1x outer experts (and untied token_embd) to CPU
-    // and packs contiguous 3x looped-core layers into VRAM with -ngl 999 -fit off.
+    // Generic looped MoE core-first placement: pins 1x outer experts to CPU, keeps token_embd
+    // on GPU, and packs contiguous 3x looped-core layers into VRAM with -ngl 99 -fit off.
     const perLayer = {};
     for (let i = 0; i < 24; i++) perLayer[i] = 587.25;
     const loopedMeta = {
@@ -392,8 +393,8 @@ describe('llama Vulkan launch environment & args', () => {
       ubatchSize: 512,
     });
     assert.ok(loopPlan, 'expected looped-MoE core-first plan');
-    assert.equal(loopPlan.offloadEmbeddingToCpu, true);
-    assert.deepEqual(loopPlan.coreLayersGpu, [6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.equal(loopPlan.offloadEmbeddingToCpu, false);
+    assert.deepEqual(loopPlan.coreLayersGpu, [6, 7, 8, 9, 10, 11, 12]);
     assert.equal(loopPlan.cpuExpertLayers.includes(0), true);
     assert.equal(loopPlan.cpuExpertLayers.includes(23), true);
     assert.equal(loopPlan.cpuExpertLayers.includes(6), false);
@@ -404,12 +405,19 @@ describe('llama Vulkan launch environment & args', () => {
       null,
       { meta: loopedMeta, freeVramMib: 7204 }
     );
-    assert.equal(loopedArgs[loopedArgs.indexOf('-ngl') + 1], '999');
+    assert.equal(loopedArgs[loopedArgs.indexOf('-ngl') + 1], '99');
+    assert.equal(loopedArgs[loopedArgs.indexOf('-b') + 1], '2048');
+    assert.equal(loopedArgs[loopedArgs.indexOf('-tb') + 1], '16');
+    assert.equal(loopedArgs[loopedArgs.indexOf('-ub') + 1], '2048');
     assert.equal(loopedArgs[loopedArgs.indexOf('-fit') + 1], 'off');
-    assert.equal(loopedArgs.includes('--no-op-offload'), true);
-    assert.equal(loopedArgs.includes('^token_embd\\.weight$=CPU'), true);
-    const expsOt = loopedArgs.find((a) => String(a).includes('ffn_.*_exps'));
-    assert.ok(expsOt && expsOt.includes('(0|1|2|3|4|5|14|15|16|17|18|19|20|21|22|23)'));
+    assert.equal(loopedArgs.includes('--op-offload'), true);
+    assert.equal(loopedArgs.includes('--no-op-offload'), false);
+    assert.equal(loopedArgs.filter((a) => a === '-ot').length, 1);
+    const otVal = loopedArgs[loopedArgs.indexOf('-ot') + 1];
+    assert.equal(otVal.includes('token_embd'), false);
+    assert.ok(otVal.includes('ffn_.*_exps') && otVal.includes('(0|1|2|3|4|5|12|13|14|15|16|17|18|19|20|21|22|23)'));
+    assert.equal(loopedArgs[loopedArgs.indexOf('--poll') + 1], '100');
+    assert.equal(loopedArgs.includes('--moe-cache-fit'), false);
 
     // When VRAM easily holds the full looped model, fall back to stock -ngl auto -fit on (100% GPU).
     const fullVramArgs = llama.buildArgs(
@@ -654,6 +662,8 @@ describe('llama Vulkan launch environment & args', () => {
     );
     assert.equal(cudaEnv.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
     assert.equal(cudaEnv.GGML_CUDA_WDDM_SPIN_US, '2000');
+    assert.equal(cudaEnv.GGML_CUDA_CACHE_SAME_STREAM, '1');
+    assert.equal(cudaEnv.GGML_CUDA_CACHE_FILL_BLOCKS, '8');
     assert.equal(cudaEnv.LLAMA_SPEC_DFLASH_NGRAM_EXTEND, '1');
     assert.match(cudaEnv.Path, /^D:\\LocalAI\\llama\.cpp\\build-cuda-inkling2\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12\.8\\bin;/);
 
@@ -747,7 +757,8 @@ describe('llama Vulkan launch environment & args', () => {
           gpu_layers: 'auto',
           context_size: 8192,
           kv_cache_type: 'q8_0/q5_1',
-          spec_decode: 'none',
+          spec_decode: 'ngram-mod,draft-dflash2',
+          reasoning: 'off',
         },
         targetPath,
         null,
@@ -761,10 +772,12 @@ describe('llama Vulkan launch environment & args', () => {
       assert.equal(dfArgs[dfArgs.indexOf('-ngld') + 1], '99');
       assert.equal(dfArgs[dfArgs.indexOf('--spec-draft-n-max') + 1], '7');
       assert.equal(dfArgs[dfArgs.indexOf('-ctk') + 1], 'q8_0');
-      assert.equal(dfArgs[dfArgs.indexOf('-ctv') + 1], 'q5_1');
+      assert.equal(dfArgs[dfArgs.indexOf('-ctv') + 1], 'q8_0');
+      assert.equal(dfArgs[dfArgs.indexOf('-c') + 1], '8064');
       assert.equal(dfArgs[dfArgs.indexOf('-ctkd') + 1], 'q8_0');
       assert.equal(dfArgs[dfArgs.indexOf('-ctvd') + 1], 'q8_0');
       assert.equal(dfArgs[dfArgs.indexOf('-ngl') + 1], '999');
+      assert.equal(dfArgs.includes('--reasoning'), false);
 
       // Explicit single draft-dflash2 still honored without ngram-mod.
       const pureDfArgs = llama.buildArgs(
@@ -782,6 +795,45 @@ describe('llama Vulkan launch environment & args', () => {
       );
       assert.equal(pureDfArgs[pureDfArgs.indexOf('--spec-type') + 1], 'draft-dflash2');
       assert.equal(pureDfArgs.includes('--spec-ngram-mod-n-max'), false);
+
+      const inklingTarget = path.join(tmpDir, 'Inkling-2-Mini-UD-Q4_K_M.gguf');
+      const inklingDspark = path.join(tmpDir, 'dspark-Inkling-2-Mini-Q8_0.gguf');
+      fs.writeFileSync(inklingTarget, stub);
+      fs.writeFileSync(inklingDspark, stub);
+      const inklingArgs = llama.buildArgs(
+        {
+          ...DEFAULTS,
+          spec_decode: 'ngram-mod,draft-dflash2',
+          draft_model: draftQ4Path,
+          models_folder: tmpDir,
+        },
+        inklingTarget,
+        null
+      );
+      assert.equal(inklingArgs[inklingArgs.indexOf('-md') + 1], inklingDspark);
+      assert.equal(inklingArgs[inklingArgs.indexOf('--spec-type') + 1], 'ngram-mod,draft-dspark');
+      assert.equal(inklingArgs[inklingArgs.indexOf('--spec-ngram-mod-n-min') + 1], '8');
+
+      const inklingNoSidecarArgs = llama.buildArgs(
+        {
+          ...DEFAULTS,
+          spec_decode: 'ngram-mod,draft-dflash2',
+          draft_model: draftQ4Path,
+        },
+        '/models/Inkling-2-Mini-UD-Q4_K_M.gguf',
+        null
+      );
+      assert.equal(inklingNoSidecarArgs[inklingNoSidecarArgs.indexOf('--spec-type') + 1], 'ngram-mod');
+      assert.equal(inklingNoSidecarArgs.includes('-md'), false);
+      assert.equal(inklingNoSidecarArgs[inklingNoSidecarArgs.indexOf('--spec-ngram-mod-n-min') + 1], '3');
+
+      const inklingNgramOnlyFolderDraft = llama.buildArgs(
+        { ...DEFAULTS, spec_decode: 'ngram-mod', models_folder: tmpDir },
+        inklingTarget,
+        null
+      );
+      assert.equal(inklingNgramOnlyFolderDraft[inklingNgramOnlyFolderDraft.indexOf('--spec-type') + 1], 'ngram-mod');
+      assert.equal(inklingNgramOnlyFolderDraft.includes('-md'), false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

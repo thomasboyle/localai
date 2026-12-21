@@ -15,7 +15,8 @@ const DEFAULTS = {
   context_size: 8192,
   ubatch_size: 512, // avoids splitting prompts across CPU-offloaded MoE layers
   kv_cache_type: 'f16', // matched -ctk/-ctv ('f16', 'q8_0', 'q5_1', or split 'q8_0/q5_1' for Nanbeige Q6_K QAT)
-  spec_decode: 'none', // opt-in lossless speculative decoding ('none' | 'ngram-mod' | 'draft-dflash2' | 'ngram-mod,draft-dflash2' | 'draft')
+  spec_decode: 'none', // opt-in lossless speculative decoding ('none' | 'ngram-mod' | 'draft-dflash2' | 'draft-dspark' | 'ngram-mod,draft-dflash2' | 'ngram-mod,draft-dspark' | 'draft')
+  spec_ctx_reserve: null, // tokens reserved below context_size when draft spec is on (default 128)
   draft_model: null, // optional path to speculative draft GGUF (e.g. Nanbeige4.3-3B-Dflash2-Q4_K_M-shortlist32k.gguf)
   gpu_layers: 'auto', // auto = -ngl auto + -fit (or core-first -ot on looped MoE)
   vulkan_device: 'Vulkan0', // Vulkan device name passed via --device (empty or 'auto' lets llama-server decide)

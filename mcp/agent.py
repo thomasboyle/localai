@@ -99,9 +99,9 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".agent"}
 EDIT_TOOLS = {"edit_file", "write_file"}
 # Tools that CHANGE something outside the conversation. A turn that claims work was done must
 # have at least one of these in its transcript, or the claim is narration.
-EFFECTFUL_TOOLS = {"write_file", "edit_file", "run_command", "file_ops"}
+EFFECTFUL_TOOLS = {"write_file", "edit_file", "run_command", "file_ops", "dedupe_files"}
 MAX_PARALLEL_READS = 4
-PARALLEL_READS = frozenset({"read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "system_info"})
+PARALLEL_READS = frozenset({"read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "system_info", "find_duplicates"})
 SUBAGENT_TOOLS = ("glob", "grep", "read_file")
 # Read-only commands that never need approval. Anything with shell metacharacters is excluded.
 SAFE_CMD_PREFIXES = (
@@ -167,9 +167,9 @@ LOCAL_FS_TOOLS = frozenset({"glob", "grep", "read_file", "write_file", "edit_fil
 LOCAL_META_TOOLS = frozenset({"update_plan", "delegate"})
 LIVE_WITH_WEB = LIVE_TOOLS | WEB_ONLY_TOOLS
 # Work to perform, not facts to look up: filesystem, commands, host and web all stay reachable.
-ACT_TOOLS = LOCAL_FS_TOOLS | LOCAL_META_TOOLS | LIVE_WITH_WEB | {"list_dir"}
+ACT_TOOLS = LOCAL_FS_TOOLS | LOCAL_META_TOOLS | LIVE_WITH_WEB | {"list_dir", "find_duplicates", "dedupe_files"}
 # Interrogative about files on THIS machine: list_dir reads any local path read-only.
-HOST_FS_TOOLS = frozenset({"list_dir", "read_file", "glob", "grep", "system_info", "run_command"})
+HOST_FS_TOOLS = frozenset({"list_dir", "read_file", "glob", "grep", "system_info", "run_command", "find_duplicates"})
 
 _VENDOR_CUES = (
     "anthropic", "anthopric", "anthopic", "openai", "google", "meta", "mistral", "cohere",
@@ -520,7 +520,7 @@ def tools_for_mode(mode: str, available: set[str]) -> set[str]:
     elif mode == "live":
         want = LIVE_WITH_WEB
     elif mode == "mixed":
-        want = WEB_ONLY_TOOLS | LOCAL_FS_TOOLS | LIVE_TOOLS | {"list_dir"}
+        want = WEB_ONLY_TOOLS | LOCAL_FS_TOOLS | LIVE_TOOLS | {"list_dir", "find_duplicates"}
     elif mode == "act":
         want = ACT_TOOLS
     elif mode == "hostfs":
@@ -528,7 +528,7 @@ def tools_for_mode(mode: str, available: set[str]) -> set[str]:
     elif mode == "chat":
         want = frozenset()
     elif mode in ("workspace", "local"):
-        want = LOCAL_FS_TOOLS | LOCAL_META_TOOLS | {"list_dir"}
+        want = LOCAL_FS_TOOLS | LOCAL_META_TOOLS | {"list_dir", "find_duplicates"}
     else:
         want = frozenset()
     return {t for t in want if t in available}
@@ -1159,11 +1159,105 @@ class ToolBox:
 
 _BAD_JSON_ESCAPE_RE = re.compile(r'(?<!\\)\\(?![\\/"bfnrtu])')
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_BASE_DIR_RE = re.compile(r'"base_dir"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _end_of_json_value(s: str, start: int) -> int | None:
+    """Index just past a complete JSON object/array/string starting at start, or None if truncated."""
+    if start >= len(s) or s[start] not in '{["':
+        return None
+    if s[start] == '"':
+        i = start + 1
+        while i < len(s):
+            if s[i] == "\\":
+                i += 2
+                continue
+            if s[i] == '"':
+                return i + 1
+            i += 1
+        return None
+    stack = [s[start]]
+    i = start + 1
+    in_str = False
+    pairs = {"}": "{", "]": "["}
+    while i < len(s) and stack:
+        c = s[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "{[":
+            stack.append(c)
+        elif c in "}]":
+            if not stack or stack[-1] != pairs[c]:
+                return None
+            stack.pop()
+        i += 1
+    if stack or in_str:
+        return None
+    return i
+
+
+def _salvage_truncated_file_ops(s: str) -> str | None:
+    """Keep complete file_ops operations when the model output was cut off mid-array."""
+    if '"operations"' not in (s or ""):
+        return None
+    key = re.search(r'"operations"\s*:', s)
+    if not key:
+        return None
+    i = key.end()
+    while i < len(s) and s[i].isspace():
+        i += 1
+    if i >= len(s) or s[i] != "[":
+        return None
+    i += 1
+    ops: list[dict] = []
+    while i < len(s):
+        while i < len(s) and s[i] in " \t\r\n,":
+            i += 1
+        if i >= len(s) or s[i] == "]":
+            break
+        if s[i] != "{":
+            break
+        end = _end_of_json_value(s, i)
+        if end is None:
+            break
+        frag = s[i:end]
+        obj = None
+        try:
+            obj = json.loads(frag)
+        except json.JSONDecodeError:
+            fixed = _BAD_JSON_ESCAPE_RE.sub(r"\\\\", frag)
+            try:
+                obj = json.loads(fixed)
+            except json.JSONDecodeError:
+                obj = None
+        if not isinstance(obj, dict) or not (obj.get("op") or obj.get("action")):
+            break
+        ops.append(obj)
+        i = end
+    if not ops:
+        return None
+    out: dict[str, Any] = {"operations": ops, "truncated": True}
+    bm = _BASE_DIR_RE.search(s)
+    if bm:
+        try:
+            out["base_dir"] = json.loads(f'"{bm.group(1)}"')
+        except json.JSONDecodeError:
+            pass
+    return json.dumps(out, ensure_ascii=False)
 
 
 def repair_json_args(raw: str) -> str | None:
     """Repair minor local-model JSON argument hiccups (unescaped Windows backslashes like
     'D:\\Videos\\Movies', trailing commas, or a single missing closing brace).
+    A cut-off file_ops array keeps every complete operation instead of discarding the batch.
     Returns canonical JSON string if parseable to a dict, else None."""
     s = (raw or "").strip()
     if not s:
@@ -1183,7 +1277,8 @@ def repair_json_args(raw: str) -> str | None:
         obj = json.loads(cand)
         return json.dumps(obj, ensure_ascii=False) if isinstance(obj, dict) else None
     except (json.JSONDecodeError, TypeError):
-        return None
+        pass
+    return _salvage_truncated_file_ops(cand) or _salvage_truncated_file_ops(s)
 
 
 def param_summary(schema: dict) -> str:
@@ -1845,6 +1940,9 @@ def stream_chat_raw(
             payload["reasoning_format"] = "deepseek"
     elif no_think:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["reasoning_effort"] = "none"
+        payload["reasoning_budget_tokens"] = 512
+        payload["reasoning_format"] = "deepseek"
 
     result = StreamResult()
     splitter = ThinkSplitter()
@@ -2366,6 +2464,9 @@ class Agent:
             extra["reasoning_format"] = "deepseek"
         elif self.cfg.no_think:
             extra["chat_template_kwargs"] = {"enable_thinking": False}
+            extra["reasoning_effort"] = "none"
+            extra["reasoning_budget_tokens"] = 512
+            extra["reasoning_format"] = "deepseek"
         if extra:
             kw["extra_body"] = extra
         last: Exception | None = None

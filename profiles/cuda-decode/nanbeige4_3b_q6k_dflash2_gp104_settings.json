@@ -7,6 +7,7 @@
   "presence_penalty": 1.0,
   "max_tokens": 4096,
   "context_size": 8192,
+  "spec_ctx_reserve": 128,
   "ubatch_size": 512,
   "kv_cache_type": "q8_0/q5_1",
   "spec_decode": "ngram-mod,draft-dflash2",
@@ -20,7 +21,7 @@
   "ui_port": 3847,
   "flash_attn": true,
   "parallel_slots": 1,
-  "reasoning": "on",
+  "reasoning": "off",
   "extra_args": [
     "-fa",
     "on",
