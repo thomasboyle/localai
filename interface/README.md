@@ -73,13 +73,19 @@ to `llama.cpp\build-vulkan\bin\Release\llama-server.exe`.
 
 ### Inkling 2 Mini Q4: experimental decode residency
 
-With the UI server unloaded, run from the repository root on the Vulkan machine (Node and `nvidia-smi`
+With the UI server unloaded, run from the repository root on the CUDA machine (Node and `nvidia-smi`
 required). Use auto GPU layers, one slot, Flash Attention, F16 K/V, no draft or projector, and no
-manual placement, micro-batch or MoE cache overrides.
+manual placement, micro-batch or MoE cache overrides. Use your actual CUDA build path, or omit
+`--server` if `llama_server_path` already points to it.
 
 ```powershell
-python scripts/profile_vulkan_decode.py --inkling-residency --model models/Inkling-2-Mini-UD-Q4_K_M.gguf --tokens 512
+$server = "llama.cpp/build-cuda-gp104/bin/llama-server.exe"
+python scripts/profile_vulkan_decode.py --server $server --inkling-residency --model models/Inkling-2-Mini-UD-Q4_K_M.gguf --tokens 512
 ```
+
+Despite its historical filename, the profiler supports CUDA and Vulkan. CUDA runs omit `Vulkan0`,
+use the same Pascal graph and Windows spin settings across launches, and must log CUDA model buffers.
+The CUDA candidate budgets for the graph pool and leaves at least 400 MiB free for Windows.
 
 This compares the normal launch against `-ub 256 --no-op-offload`. The candidate keeps the untied
 input embedding on CPU for row lookups and the output head on GPU. After filling whole loop banks,
@@ -96,16 +102,17 @@ the setting off (default) if results diverge or speed gains do not repeat.
 
 #### Testing a further 2x with DSpark
 
-This optional experiment requires a matching Inkling 2 Mini DSpark GGUF and a recent Vulkan
+This optional experiment requires a matching Inkling 2 Mini DSpark GGUF and a recent CUDA
 `llama-server` with DSpark support. The target GGUF alone is enough for the residency test above,
 not this one. Substitute your filenames:
 
 ```powershell
+$server = "llama.cpp/build-cuda-gp104/bin/llama-server.exe"
 $target = "models/Inkling-2-Mini-UD-Q4_K_M.gguf"
 $draft = "models/dspark-Inkling-2-Mini-Q8_0.gguf"
 $compact = "models/dspark-Inkling-2-Mini-shortlist32k.gguf"
 python scripts/build_dflash2_shortlist.py --target $target --draft $draft --output $compact --vocab-size 32768 --quant copy
-python scripts/profile_vulkan_decode.py --inkling-residency --model $target --draft-model $compact --tokens 512
+python scripts/profile_vulkan_decode.py --server $server --inkling-residency --model $target --draft-model $compact --tokens 512
 ```
 
 The optional conversion copies matching rows from the draft output head (or the shared target head),

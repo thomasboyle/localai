@@ -305,6 +305,10 @@ function inferLlamaBackend(serverPath) {
   const p = String(serverPath || '').toLowerCase().replace(/\\/g, '/');
   if (p.includes('cuda') || p.includes('cublas')) return 'cuda';
   if (p.includes('vulkan')) return 'vulkan';
+  if (serverPath) {
+    const bin = path.dirname(serverPath);
+    if (fs.existsSync(path.join(bin, 'ggml-cuda.dll')) && !fs.existsSync(path.join(bin, 'ggml-vulkan.dll'))) return 'cuda';
+  }
   return null;
 }
 
@@ -1051,7 +1055,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         '--spec-type', '--spec-draft-n-max', '--draft-max', '--spec-draft-p-min', '--draft-p-min',
         '--spec-draft-sampling',
       ]);
-    const inklingResidency = settings.inkling_decode_residency === true && backend === 'vulkan'
+    const inklingResidency = settings.inkling_decode_residency === true && (backend === 'cuda' || backend === 'vulkan')
       && settings.flash_attn && settings.parallel_slots === 1 && !mmprojPath && (!effectiveDraftPath || blockDraft)
       && !extrasHasFlag(settings.extra_args || [], [
         '-ub', '--ubatch-size', '--op-offload', '--moe-cache-fit', '--moe-cache-mib',
@@ -1066,6 +1070,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       ctv,
       ubatchSize: effectiveUb,
       inklingResidency,
+      backend,
       fitTargetMib,
       fileSizeBytes,
     });
@@ -1096,6 +1101,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         ctv,
         ubatchSize: effectiveUb,
         inklingResidency,
+        backend,
         fitTargetMib,
         fileSizeBytes,
       });

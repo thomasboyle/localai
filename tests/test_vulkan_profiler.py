@@ -287,6 +287,12 @@ def test_nanbeige_loop_physics_cuda_logs_and_live_only_roofline(tmp_path: Path) 
         "llama_context:      CUDA0 compute buffer size =   320.00 MiB",
     ])
     rt = pvd.parse_llama_server_log(cuda_log)
+    assert rt["backend"] == "cuda"
+    assert "# LocalAI CUDA Decode Roofline Profile" in pvd.render_markdown_report({
+        "variants": [{"name": "inkling_residency", "log_runtime": rt}],
+    })
+    (tmp_path / "ggml-cuda.dll").touch()
+    assert pvd._infer_backend(str(tmp_path / "llama-server.exe")) == "cuda"
     assert rt["gpu_devices"] == 1
     assert rt["gpu_device_name"] == "NVIDIA GeForce GTX 1070 Ti"
     assert rt["gpu_model_mib"] == 4225.56

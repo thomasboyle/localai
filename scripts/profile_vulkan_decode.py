@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LocalAI Vulkan Decode Roofline & A/B Profiler (zero external dependencies).
+LocalAI CUDA/Vulkan Decode Roofline & A/B Profiler (zero external dependencies).
 
 Collects everything needed to diagnose decode bottlenecks and measure distance
 to physical hardware limits (VRAM bandwidth, DDR RAM bandwidth, PCIe/WDDM spill,
@@ -812,7 +812,7 @@ def _query_server_binary_info(server_path: str | None, env: dict[str, str] | Non
 def collect_hardware_inventory(server_path: str | None = None, env: dict[str, str] | None = None) -> dict[str, Any]:
     nv = _query_nvidia_smi_static()
     host = _query_windows_hardware() if os.name == "nt" else _query_posix_hardware()
-    vk = _query_vulkaninfo()
+    vk = {} if _infer_backend(server_path) == "cuda" else _query_vulkaninfo()
     srv = _query_server_binary_info(server_path, env=env)
 
     gpu_name = (nv or {}).get("name") or vk.get("device_name")
@@ -1034,9 +1034,10 @@ def parse_llama_server_log(log_text: str) -> dict[str, Any]:
             rt["total_layers"] = int(m.group(2))
             continue
 
-        m = re.search(r"\b(?:Vulkan|CUDA)\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
+        m = re.search(r"\b(Vulkan|CUDA)\d+\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
         if m:
-            rt["gpu_model_mib"] += float(m.group(1))
+            rt["backend"] = m.group(1).lower()
+            rt["gpu_model_mib"] += float(m.group(2))
             continue
 
         m = re.search(r"\b(?:CPU(?:_Mapped)?|Vulkan_Host|CUDA_Host)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB", s, re.I)
@@ -1590,6 +1591,10 @@ def _infer_backend(server_path: str | None) -> str:
     p = str(server_path or "").lower().replace("\\", "/")
     if "cuda" in p or "cublas" in p:
         return "cuda"
+    if server_path and "vulkan" not in p:
+        folder = Path(server_path).parent
+        if (folder / "ggml-cuda.dll").is_file() and not (folder / "ggml-vulkan.dll").exists():
+            return "cuda"
     return "vulkan"
 
 
@@ -1865,7 +1870,7 @@ def _build_child_env(server_path: str, extra_env: dict[str, str] | None = None) 
             cuda_bin = str(Path(env["CUDA_PATH"]) / "bin")
             if Path(cuda_bin).is_dir():
                 prepend.append(cuda_bin)
-        elif env.get("VULKAN_SDK"):
+        elif backend == "vulkan" and env.get("VULKAN_SDK"):
             vk_bin = str(Path(env["VULKAN_SDK"]) / "Bin")
             if Path(vk_bin).is_dir():
                 prepend.append(vk_bin)
@@ -2203,7 +2208,7 @@ def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
             if gu is not None and gu < 55 and not has_cpu_offload:
                 findings.append(
                     f"LOW GPU UTILIZATION ({gu:.0f}% median) despite 100% GPU weights: "
-                    f"indicates Vulkan dispatch/sync overhead, CPU sampling/driver stall, or MSVC build issue."
+                    f"indicates GPU dispatch/sync overhead, CPU sampling/driver stall, or MSVC build issue."
                 )
             mem_mhz = (g.get("mem_clock_mhz") or {}).get("median")
             max_mem = (hw.get("nvidia_smi") or {}).get("max_mem_clock_mhz")
@@ -2270,7 +2275,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     m = report.get("model") or {}
     lines: list[str] = []
 
-    lines.append("# LocalAI Vulkan Decode Roofline Profile")
+    backend = next(((v.get("log_runtime") or {}).get("backend") for v in report.get("variants", [])
+                    if (v.get("log_runtime") or {}).get("backend")), report.get("backend"))
+    label = "CUDA" if backend == "cuda" else "Vulkan"
+    lines.append(f"# LocalAI {label} Decode Roofline Profile")
     lines.append(f"- **Timestamp:** {report.get('timestamp')}")
     lines.append(f"- **Mode:** {report.get('mode')}")
     lines.append("")
@@ -2284,7 +2292,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"Max Clocks `gr={nv.get('max_gr_clock_mhz')} MHz, mem={nv.get('max_mem_clock_mhz')} MHz` | Power Limit `{nv.get('power_limit_w')} W`"
         )
     vk = hw.get("vulkaninfo") or {}
-    if vk:
+    if vk and backend != "cuda":
         lines.append(f"- **Vulkan:** API `{vk.get('api_version')}` | Driver `{vk.get('driver_info')}`")
     lines.append(
         f"- **CPU / RAM:** {host.get('cpu_name') or 'unknown'} "
@@ -2403,7 +2411,7 @@ def _resolve_model_path(args_model: str | None, settings: dict[str, Any]) -> str
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="LocalAI Vulkan Decode Roofline & A/B Profiler")
+    ap = argparse.ArgumentParser(description="LocalAI CUDA/Vulkan Decode Roofline & A/B Profiler")
     ap.add_argument("--server", help="Path to llama-server binary (Vulkan or CUDA; defaults to settings.json)")
     ap.add_argument("--model", help="Path to GGUF model (defaults to selected_model in settings.json)")
     ap.add_argument("--mmproj", help="Optional multimodal projector GGUF")
@@ -2428,12 +2436,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.ctx:
         settings["context_size"] = args.ctx
 
-    server_path = args.server or settings.get("llama_server_path")
+    server_path = str(Path(args.server).resolve()) if args.server else settings.get("llama_server_path")
+    backend = _infer_backend(server_path)
+    if server_path:
+        settings["llama_server_path"] = server_path
     model_path = _resolve_model_path(args.model, settings)
     out_dir = Path(args.out_dir).resolve() if args.out_dir else DATA_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print("[profiler] Collecting hardware, Vulkan, and binary inventory...", flush=True)
+    print(f"[profiler] Collecting hardware and {backend.upper()} binary inventory...", flush=True)
     child_env = _build_child_env(server_path) if server_path and Path(server_path).exists() else None
     hw = collect_hardware_inventory(server_path, env=child_env)
 
@@ -2508,7 +2519,7 @@ def main(argv: list[str] | None = None) -> int:
         free_vram_mib = (hw.get("nvidia_smi") or {}).get("vram_free_mib")
         if args.inkling_residency:
             mode = "inkling-residency"
-            settings.update(inkling_decode_residency=False, llama_server_path=server_path)
+            settings["inkling_decode_residency"] = False
             if args.draft_model:
                 settings.update(draft_model=None, spec_decode="none")
         base_args = build_base_args(settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
@@ -2516,8 +2527,14 @@ def main(argv: list[str] | None = None) -> int:
             candidate = build_base_args({**settings, "inkling_decode_residency": True}, model_path, bench_port,
                                         mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
             if "-ot" not in base_args or "-ot" not in candidate or "--no-op-offload" not in candidate or candidate == base_args:
-                ap.error("No distinct Inkling placement. Check Node, free VRAM, Vulkan, F16 KV, auto offload and overrides.")
-            variants = build_variant_matrix(base_args, model_info, only_names=["current_defaults"])
+                ap.error("No distinct Inkling placement. Check Node, free VRAM, CUDA/Vulkan server path, F16 KV, auto offload and overrides.")
+            variants = build_variant_matrix(base_args, model_info, backend=backend, only_names=["current_defaults"])
+            if backend == "cuda":
+                # Match LocalAI's Pascal defaults for all Inkling launches, not only the candidate.
+                env = variants[0]["env"]
+                env["GGML_CUDA_ALLOW_PASCAL_GRAPHS"] = os.environ.get("GGML_CUDA_ALLOW_PASCAL_GRAPHS", "1")
+                if os.name == "nt":
+                    env["GGML_CUDA_WDDM_SPIN_US"] = os.environ.get("GGML_CUDA_WDDM_SPIN_US", "2000")
             variants.append({**variants[0], "name": "inkling_residency", "args": candidate,
                              "description": "CPU embedding lookup + projection packing"})
             if args.draft_model:
@@ -2542,7 +2559,7 @@ def main(argv: list[str] | None = None) -> int:
                 mode=mode,
                 only_names=args.variants.split(",") if args.variants else None,
                 q8_base_args=q8_base_args,
-                backend=_infer_backend(server_path),
+                backend=backend,
                 draft_model=args.draft_model or settings.get("draft_model"),
             )
 
@@ -2583,6 +2600,8 @@ def main(argv: list[str] | None = None) -> int:
         sweep_variant_name: str | None = None
         if args.inkling_residency:
             residency_failures = check_inkling_residency(results[0], results[-1], results[1] if args.draft_model else None)
+            if any((r.get("log_runtime") or {}).get("backend") != backend for r in results):
+                residency_failures.append(f"Not all runs confirmed {backend.upper()} model buffers.")
         elif not args.no_depth_sweep:
             ok_results = [r for r in results if not r.get("error") and (r.get("prose_probe") or {}).get("decode_tok_s")]
             if ok_results:
@@ -2620,6 +2639,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report["findings"] = analyze_bottlenecks(report)
 
+    report["backend"] = backend
     md = render_markdown_report(report)
     json_path = out_dir / "vulkan_decode_profile.json"
     md_path = out_dir / "vulkan_decode_profile.md"

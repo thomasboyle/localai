@@ -665,12 +665,24 @@ describe('llama Vulkan launch environment & args', () => {
         assert.ok(!onCpu(argv, 'blk.12.ffn_down_exps.weight'));
       }
       for (const settings of [{ inkling_decode_residency: false }, { kv_cache_type: 'q8_0' },
-        { llama_server_path: '/build-cuda/llama-server' }, { parallel_slots: 2 }]) {
+        { llama_server_path: '/unknown/llama-server' }, { parallel_slots: 2 }]) {
         assert.ok(launch(6756, settings).includes('--op-offload'));
       }
+      const cudaServer = 'D:\\LocalAI\\llama.cpp\\build-cuda-inkling2\\bin\\llama-server.exe';
+      const cuda = launch(6756, { llama_server_path: cudaServer });
+      assert.ok(!cuda.includes('--device') && !cuda.includes('Vulkan0'));
+      assert.ok(cuda.includes('--no-op-offload') && !cuda.includes('--op-offload'));
+      assert.equal(cuda[cuda.indexOf('-ub') + 1], '256');
+      assert.ok(onCpu(cuda, 'blk.13.ffn_gate_up_exps.weight'));
+      assert.ok(!onCpu(cuda, 'blk.13.ffn_down_exps.weight'));
+      const cudaPlan = ggufMeta.planLoopedMoePlacement(inkling, { ...opts, inklingResidency: true, backend: 'cuda' });
+      assert.ok(cudaPlan.projectedGpuMib + 400 <= opts.freeVramMib);
+      fs.writeFileSync(path.join(tmp, 'ggml-cuda.dll'), '');
+      assert.deepEqual(launch(6756, { llama_server_path: path.join(tmp, 'llama-server.exe') }), cuda);
       const draft = path.join(tmp, 'dspark-Inkling-2-Mini-shortlist32k.gguf');
-      const blocks = (enabled) => llama.buildArgs(
-        { ...DEFAULTS, inkling_decode_residency: enabled, spec_decode: 'draft-dspark', draft_model: draft, spec_ctx_reserve: 0 },
+      const blocks = (enabled, server = DEFAULTS.llama_server_path) => llama.buildArgs(
+        { ...DEFAULTS, llama_server_path: server, inkling_decode_residency: enabled,
+          spec_decode: 'draft-dspark', draft_model: draft, spec_ctx_reserve: 0 },
         path.join(tmp, 'Inkling-2-Mini-UD-Q4_K_M.gguf'), null,
         { meta: inkling, freeVramMib: 6756, draftFileSizeBytes: 400 * 1024 * 1024 },
       );
@@ -682,6 +694,11 @@ describe('llama Vulkan launch environment & args', () => {
       assert.ok(dspark.includes('--no-op-offload'));
       assert.ok(!dspark.some((a) => a.includes('ngram-mod')));
       assert.ok(onCpu(dspark, 'blk.12.ffn_down_exps.weight'), 'reserve the draft before packing experts');
+      const cudaDraft = blocks(true, cudaServer);
+      assert.equal(cudaDraft[cudaDraft.indexOf('-md') + 1], draft);
+      assert.equal(cudaDraft[cudaDraft.indexOf('--spec-draft-n-max') + 1], '3');
+      assert.ok(cudaDraft.includes('--no-op-offload') && !cudaDraft.includes('--device'));
+      assert.ok(onCpu(cudaDraft, 'blk.12.ffn_gate_up_exps.weight'));
       assert.ok(!blocks(false).includes('-md'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

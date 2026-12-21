@@ -474,13 +474,18 @@ function planLoopedMoePlacement(meta, opts = {}) {
   const layout = meta.tensorLayout;
   const inklingResidency = opts.inklingResidency === true && ctk === 'f16' && ctv === 'f16'
     && supportsInklingResidency(meta);
+  const cudaResidency = inklingResidency && opts.backend === 'cuda';
   const ubatchSize = inklingResidency ? 256 : Number(opts.ubatchSize) || 512;
-  const fitTargetMib = Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 256;
+  const requestedMargin = Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 256;
+  const fitTargetMib = cudaResidency ? Math.max(400, requestedMargin) : requestedMargin;
   // Inkling Mini: 8 full + 40 windowed virtual layers, 4 KiB/cell and 15 MiB recurrent state.
   const kvMib = inklingResidency
     ? 15 + (8 * Math.ceil(ctx / 256) * 256 + 40 * (meta.slidingWindow + ubatchSize)) / 256
     : estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
-  const computeAndDriverMib = Math.round(380 + (Math.min(2048, ubatchSize) / 512) * 50);
+  // GP104 --no-op-offload estimate: CUDA runtime + scratch + Pascal graph pool, separate from WDDM headroom.
+  const computeAndDriverMib = cudaResidency
+    ? Math.round(300 + 0.11 * ubatchSize + 100)
+    : Math.round(380 + (Math.min(2048, ubatchSize) / 512) * 50);
 
   let denseNonEmbMib;
   let embeddingMib;
