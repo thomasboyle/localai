@@ -36,18 +36,72 @@ such as an error, identifier or phrase. It returns up to eight `path:line:excerp
 matches, with the excerpt centred on the hit even on a long line. Use `path`,
 `glob_filter` (e.g. `*.py`) or `ignore_case=true` to refine it, then `read_file`
 at the reported line for context. Patterns must be 3-200 characters on one line.
-Ordinary `grep` still uses regex.
+Ordinary `grep` still uses regex. Context lines are grouped with their hits and
+do not consume the match limit.
 
-The first lookup builds an in-memory SQLite FTS5 trigram index using `rg --files`
-and the workspace ignore rules. No model, embedding service or on-disk cache is
-needed. Each process reuses the index, checking the inventory after harness writes
+For workspace requests the built-in harness retrieves candidate lines **before
+inference**. Live chat, the CLI and delegated research use the same lookup without
+requiring a tool call from the model. The model can also request a new search with
+`grep(mode="ranked", pattern="warehouse retention days")`. The index scores
+paths, identifiers, declarations and nearby terms, preferring implementation
+over examples and test overrides unless requested. It also follows references to
+constants, fields, functions and named resources. For files up to 2 MiB, a
+second FTS5 index splits compound identifiers and matches related word forms
+in short passages. Named-function searches also check the rest of the request
+against passages throughout the function. For parseable Python, the index uses
+syntax-tree ranges to retain enclosing functions across nested definitions.
+For broader questions, a separate search requires matches in both the path
+or enclosing symbol and the passage text, so repeated labels cannot crowd
+all implementation candidates out of the initial search. The initial 4,200-character
+`path:line:excerpt` budget can grow to 6,400 characters with passage evidence.
+These are leads, not proof: ambiguous wording or missing vocabulary can still
+produce irrelevant or incomplete evidence.
+
+An ambiguous source classification (for example, "interface" referring to
+either hardware or code) no longer automatically blocks local evidence.
+Explicit no-tool requests skip the lookup. In the CLI, a match can enable
+follow-up workspace reads but cannot grant write or command access.
+
+The automatic lookup has a 180 ms wait budget to keep retrieval under 200 ms.
+If it times out or fails the harness reports that on stderr and continues with
+the regular tools. In live chat a default read seeks near the strongest hit when
+the file will not fit in one page. Explicit `offset` or `limit` requests are
+preserved. A preview does not count as a read for editing.
+
+Startup builds an in-memory SQLite FTS5 trigram index using `rg --files` and
+the workspace ignore rules. This initial build and model inference are outside
+the lookup budget. No embedding service or on-disk cache is needed.
+Each process reuses the index, checking the inventory after harness writes
 and on the first search after two seconds. Only changed files are reindexed.
 External edits can take up to two seconds to become searchable; cached hits are
 checked before use. Use regular `grep` for a live regex scan.
 
 Requires `rg` and Python with SQLite FTS5 trigram support. Hidden, ignored, binary
-and heavy dependency/model trees are excluded. Files over 16 MiB are skipped with
-a notice. For scopes over 64 MiB or 50,000 files, pass a narrower `path`.
+and heavy dependency/model trees are excluded. Files over 16 MiB are skipped.
+Ranked search covers up to 64 MiB and 50,000 files. In larger workspaces use
+`mode="index"` with a narrower `path`.
+
+### Optional local semantic search
+
+From the repository root, with the harness Python environment activated:
+
+```sh
+python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'tokenizers>=0.20,<0.24'
+python mcp/rerank.py --install
+```
+
+This downloads and verifies pinned Apache-2.0 ONNX weights and tokenizers for
+[MiniLM](https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2)
+and [TinyBERT](https://huggingface.co/cross-encoder/ms-marco-TinyBERT-L-2-v2)
+in the ignored `models/workspace-reranker/` directory. Restart the harness.
+Runtime inference is CPU-only and offline; neither source nor requests are
+sent to a model service for retrieval. Removing the directory disables it.
+
+Startup takes longer to encode up to 8,192 source passages in memory. The
+retriever combines semantic neighbours with word matches, reranks the combined
+passages and includes nearby lines in a budget of up to 8,192 characters.
+Larger indexes use word matches plus reranking without the vector index.
+Without these optional assets the built-in lexical search remains available.
 
 ## Vulkan Inference (`llama.cpp`)
 

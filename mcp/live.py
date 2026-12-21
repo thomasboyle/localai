@@ -162,7 +162,7 @@ _SHELL_HINT = (
 LIVE_PROMPT = f"""Fast, hands-on local agent beside the user in real time. British English; lead with the result, stay brief, summarise tool output in prose. Never emit raw JSON or fake tool markup ([tool], tool(...)).
 
 Tools:
-- Workspace: grep(mode='index') for literal IDs, errors or phrases; regular grep for regex. Prefer glob/read_file/edit_file/write_file/file_ops/run_command. glob searches ONLY the workspace. Never glob D:\\... or any path outside it; use list_dir.
+- Workspace: use [workspace-hits] line numbers instead of paging from the start. grep(mode='ranked') for related paths and lines, mode='index' for literals, regular grep for regex. Never glob outside the workspace; use list_dir.
 - Host/external folders (e.g. D:\\..., ~/Downloads): [auto-listing] is a file index. `N B  path` is one file. `dir/  N .ext  total B  first .. last` is a closed range: all N files, not a sample. When it says INDEX complete, organise in ONE mutating call: short batch = file_ops(base_dir=..., dry_run=false); large tree = one run_command(cwd='<folder>', language='python', script=..., dry_run=false, timeout_seconds=120). dry_run=true only if the user asked to preview. Same-named folders merge; collisions go to _quarantine/. Never call read_file on binary/media files, directories, or a saved copy of that index. Do not list_dir or print another walk of an INDEX complete folder. [file] and [file no-ext] are files.
 - Live host (OS/CPU/RAM/net/procs): system_info; report measured facts + unknowns, never "best possible".
 - Public/current facts: web_search (web_fetch if thin); zero filesystem calls.
@@ -340,6 +340,8 @@ _WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#.-]*")
 
 def is_low_signal(text: str) -> bool:
     """True when the message is too short to justify a workspace search."""
+    if A._SOURCE_SYMBOL_RE.search(text or ""):
+        return False
     words = _WORD_RE.findall(text or "")
     if len(words) >= 4 or not words:
         return False
@@ -2096,23 +2098,15 @@ def fuzzy_old_string(text: str, old: str, min_ratio: float = 0.88) -> tuple[str,
     return region, r, a + 1, b
 
 
+def _read_chars(cfg: A.Config) -> int:
+    return min(cfg.inline_limit * 2, max(2000, int(cfg.ctx * 0.30)))
+
+
 def apply_hit_seek(args: dict, line: int | None) -> tuple[dict, str]:
-    """When reading a grep hit, show the matching line even if the model guessed another offset."""
-    if not line:
+    """Seek default reads to the hit. Never redirect explicit paging requests."""
+    if not line or "offset" in args or "limit" in args:
         return args, ""
-    try:
-        off = int(args.get("offset") or 1)
-    except (TypeError, ValueError):
-        off = 1
-    try:
-        lim = int(args.get("limit") or 80)
-    except (TypeError, ValueError):
-        lim = 80
-    lim = max(lim, 1)
-    if off <= 1 or line < off or line >= off + lim:
-        new = {**args, "offset": max(1, line - 25), "limit": lim}
-        return new, f"[harness] grep matched line {line}; reading from there."
-    return args, ""
+    return {**args, "offset": max(1, line - 3), "limit": 80}, f"[harness] grep matched line {line}; reading from there."
 
 
 _NOISE_PATH_RE = re.compile(
@@ -2369,7 +2363,7 @@ class FindingsLedger:
             if prev["tool"] != name:
                 continue
             pp = prev["path"]
-            if name == "grep" and (args.get("mode") == "index" or prev.get("indexed")):
+            if name == "grep" and (args.get("mode") in ("index", "ranked") or prev.get("indexed")):
                 # Literal punctuation, case and filters matter. Exact repeats are gated by call signature.
                 continue
             if name == "list_dir":
@@ -2388,6 +2382,9 @@ class FindingsLedger:
             if name == "grep" and path_is_narrower(path, pp):
                 continue
             if name == "grep" and _scope(path) == _scope(pp) and pattern_is_more_specific(pattern, prev["pattern"]):
+                continue
+            if name == "grep" and _scope(path) == _scope(pp) and pattern != prev["pattern"] and Path(path).suffix:
+                # Related regexes on a single source file can target entirely different handlers.
                 continue
             ns, os_ = _scope(path), _scope(pp)
             path_hit = ns == os_ or ns.startswith(os_ + "/") or os_.startswith(ns + "/")
@@ -2441,7 +2438,7 @@ class FindingsLedger:
             if paths:
                 self.pending_read = True
                 self.hit_paths = paths
-            best: dict[str, tuple[int, int]] = {}
+            best: dict[str, tuple[int, int, int]] = {}
             for line in (text or "").splitlines():
                 m = re.match(r"^([^:]+):(\d+):(.*)$", line.replace("\\", "/"))
                 if not m:
@@ -2449,7 +2446,7 @@ class FindingsLedger:
                 path, ln, rest = m.group(1), int(m.group(2)), m.group(3)
                 code = 1 if re.search(r"(addEventListener|\bon[a-zA-Z]+\s*=|function |def |=>)", rest) else 0
                 comment = 0 if rest.lstrip().startswith(("#", "//", "*", "/*")) else 1
-                score = (comment, code, ln)
+                score = (0, 0, 0) if args.get("mode") == "ranked" else (comment, code, ln)
                 if path not in best or score > best[path]:
                     best[path] = score
                     self.hit_lines[path] = ln
@@ -2471,7 +2468,7 @@ class FindingsLedger:
             }
             if name == "list_dir":
                 entry["ld_opts"] = self._list_dir_opts(args)
-            elif name == "grep" and args.get("mode") == "index":
+            elif name == "grep" and args.get("mode") in ("index", "ranked"):
                 entry["indexed"] = True
             self.searches.append(entry)
             del self.searches[:-40]
@@ -2490,6 +2487,7 @@ class FindingsLedger:
             self.pending_read = False
             self.did_edit = True
             self.edit_path = _relp(args.get("path"))
+            self.hit_lines.pop(self.edit_path, None)
             if self.edit_path and self.edit_path not in self.edit_paths:
                 self.edit_paths.append(self.edit_path)
             self.searches = [s for s in self.searches if s.get("tool") not in ("list_dir", "grep", "glob")]
@@ -2497,11 +2495,13 @@ class FindingsLedger:
             self.search_streak = 0
             # Only invalidate cached search entries if file_ops actually changed disk (not no-op mkdirs).
             if "(0 changed)" not in (text or ""):
+                self.hit_lines.clear()
                 self.searches = [s for s in self.searches if s.get("tool") not in ("list_dir", "grep", "glob")]
         elif name == "run_command" and ran and not is_err:
             self.search_streak = 0
             # A real write may have moved files; a print-only survey must keep the listing already in hand.
             if mutation_effect(name, args):
+                self.hit_lines.clear()
                 self.searches = [s for s in self.searches if s.get("tool") not in ("list_dir", "grep", "glob")]
                 self.did_edit = True
         return digest
@@ -3487,7 +3487,7 @@ class LiveSession:
             return self._excerpt(text, args, _wcap)
         if name == "web_search" and text and len(text) > _wcap:
             return text[:_wcap] + f"\n[harness] web result trimmed ({len(text)} chars)."
-        if name not in ("glob", "grep") or not text or (name == "grep" and args.get("mode") == "index"):
+        if name not in ("glob", "grep") or not text or (name == "grep" and args.get("mode") in ("index", "ranked")):
             return text
         asked = json.dumps(args).lower()
         active_ignore = frozenset(seg.lower() for seg in self.ignore if seg.lower() not in asked)
@@ -3538,7 +3538,7 @@ class LiveSession:
                     continue
                 kept_count += 1
                 c2 = line.find(":", c1 + 1) if c1 >= 0 else -1
-                code = 0 if (c2 >= 0 and code_search(line, c2 + 1)) else 1
+                code = 0 if (args.get("context") or (c2 >= 0 and code_search(line, c2 + 1))) else 1
                 buckets[st | code].append(line)
             top: list[str] = []
             rem = RESULT_LINE_CAP
@@ -3589,7 +3589,7 @@ class LiveSession:
         if more:
             notes.append(f"{more} more results not shown; narrow the pattern or path")
         shaped = out + ("\n[" + "; ".join(notes) + "]" if notes else "")
-        if is_grep:
+        if is_grep and not args.get("context"):
             return cap_grep_output(shaped)
         return shaped
 
@@ -3698,6 +3698,16 @@ class LiveSession:
 
     def _now_stamp(self) -> str:
         return time.strftime("%A %d %B %Y %H:%M:%S")
+
+    async def _retrieve_workspace(self, request: str) -> None:
+        if not getattr(self.toolbox, "workspace_grep", None) or self._tool_withheld("grep"):
+            return
+        hits = await self.toolbox.workspace_context(request)
+        if hits:
+            for row in hits.splitlines():
+                if match := _GREP_LINE_RE.match(row):
+                    self.ledger.hit_lines.setdefault(match.group(1), int(match.group(2)))
+            self._append_user(hits)
 
     def _drain_pending(self) -> bool:
         """Fold queued inputs into the log. Returns True if anything arrived."""
@@ -4395,6 +4405,7 @@ class LiveSession:
             t = t.split("\n\n[auto-listing ", 1)[0].strip()
             t = t.split("\n\n[auto-test ", 1)[0].strip()
             t = t.split("\n\n[auto-files]", 1)[0].strip()
+            t = t.split("\n\n[workspace-hits]", 1)[0].strip()
             t = t.split("\n\n[host-files]", 1)[0].strip()
             t = t.split("\n\n[task]", 1)[0].strip()
             t = t.split("\n\n[now: ", 1)[0].strip()   # drop the datetime stamp and any preload attachment
@@ -4581,12 +4592,13 @@ class LiveSession:
         note = ""
         if name == "read_file":
             _hl = self.ledger.hit_offset(args.get("path"))
-            try:
-                _rp = _resolve_under(self.ledger.root, str(args.get("path") or ""))
-                if _hl and _rp is not None and _rp.is_file() and _rp.stat().st_size < 24000:
-                    _hl = None   # small file: read it whole, a mid-file start only hides context
-            except Exception:
-                pass
+            if _hl and _hl <= 200:
+                p = _resolve_under(self.ledger.root, str(args.get("path") or ""))
+                try:
+                    if p and p.stat().st_size + _hl * 5 <= _read_chars(self.cfg):
+                        _hl = None
+                except OSError:
+                    _hl = None  # Let read_file report the filesystem error for the original request.
             args, extra = apply_hit_seek(args, _hl)
             if extra:
                 args = A.coerce_args(tool.schema, args)
@@ -5120,7 +5132,12 @@ class LiveSession:
         self.emit({"type": "model_start", "iteration": 1, "turn_id": self._burst_id})
         try:
             while True:
+                requests = [item["text"] for item in self.pending if item["kind"] != "observed"]
                 self._drain_pending()
+                if requests and not self._stop:
+                    await self._retrieve_workspace("\n".join(requests))
+                    if self.pending:
+                        continue
                 if self._stop:
                     final_text = final_text or "Stopped."
                     break
@@ -5670,7 +5687,7 @@ class LiveSession:
 # =============================================================================== bridge
 def _harness_paths() -> list[Path]:
     here = Path(__file__).resolve().parent
-    return [here / "live.py", here / "agent.py", here / "mcp.py", here / "paad.py"]
+    return [here / name for name in ("live.py", "agent.py", "mcp.py", "paad.py", "rerank.py")]
 
 
 def _harness_stamp() -> dict[str, int]:
@@ -5776,7 +5793,7 @@ async def live_bridge_main(simulate: bool = False) -> None:
         resolved_server = builtin_mcp
     tool_env = {
         "AI_WORKSPACE": str(ws.root),
-        "AGENT_READ_CHARS": str(min(cfg.inline_limit * 2, max(2000, int(cfg.ctx * 0.30)))),
+        "AGENT_READ_CHARS": str(_read_chars(cfg)),
         "AGENT_FETCH_RAW": "40000",   # pc3ac: whole page to the excerpt, not its first 6000 chars
     }
 
@@ -5794,6 +5811,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
             live.sampling = dict(init["sampling"])
         if init.get("datetime"):
             live.datetime_block = str(init["datetime"])
+        # Initialise the HTTP client and discover the context budget before the first timed turn.
+        await live._sync_server_ctx()
         emit({"type": "ready", "tools": sorted(toolbox.tools), "mode": cfg.mode, "workdir": str(ws.root),
               "url": cfg.url, "simulate": simulate, "live": True})
         reload_task = asyncio.create_task(_watch_harness_sources(live, cmd_queue, emit), name="harness-reload")
@@ -5873,6 +5892,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
             await session.initialize()
             toolbox = A.ToolBox()
             await toolbox.load_mcp(session)
+            if resolved_server == builtin_mcp:
+                toolbox.workspace_grep = toolbox.tools.get("grep")
             await _serve_loop(toolbox)
 
 

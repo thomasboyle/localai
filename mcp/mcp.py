@@ -24,6 +24,7 @@ import ipaddress
 import io
 from itertools import islice
 import json
+import math
 import re
 import os
 import platform
@@ -55,19 +56,22 @@ sys.path[:] = [
 ]
 
 
-def _load_paad():
-    key = "_localai_paad"
+def _load_sibling(name: str):
+    key = f"_localai_{name}"
     if key in sys.modules:
         return sys.modules[key]
-    paad_path = _PathForUnshadow(_here) / "paad.py"
-    spec = importlib.util.spec_from_file_location(key, paad_path)
+    path = _PathForUnshadow(_here) / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load harness module: {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[key] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-PAAD = _load_paad()
+PAAD = _load_sibling("paad")
+RERANK = _load_sibling("rerank")
 
 
 def _schema_from_fn(fn) -> dict:
@@ -352,11 +356,7 @@ def _rank_grep_lines(out: str) -> str:
     """
     if not out:
         return out
-    b0: list[str] = []
-    b1: list[str] = []
-    b2: list[str] = []
-    b3: list[str] = []
-    buckets = (b0, b1, b2, b3)
+    buckets: list[list[str]] = [[] for _ in range(4)]
     code_search = _GREP_CODE_RE.search
     harness_cache: dict[str, int] = {}
 
@@ -378,9 +378,43 @@ def _rank_grep_lines(out: str) -> str:
         code = 0 if (c2 >= 0 and code_search(line, c2 + 1)) else 1
         buckets[h | code].append(line)
 
-    if not (b0 or b1 or b2 or b3):
-        return out
-    return "\n".join(b0 + b1 + b2 + b3)
+    return "\n".join(line for bucket in buckets for line in bucket)
+
+
+def _grep_with_context(out: str, radius: int) -> str:
+    """Rank and cap actual hits, not rg group separators or neighbouring source lines."""
+    hits = []
+    source = {}
+    for row in out.rstrip("\n").split("\n"):
+        match = _GREP_LINE_RE.match(row)
+        if match:
+            path, number = match.groups()
+            body = row[match.end():]
+            hits.append(row)
+        else:
+            parts = row.split("\x1f", 2)
+            if len(parts) != 3 or not parts[1].isdigit():
+                raise ToolError("Unexpected ripgrep context format. Retry with context=0.")
+            path, number, body = parts
+        source[path, int(number)] = body
+    selected = cap_grep_output(_rank_grep_lines("\n".join(hits))).splitlines()
+    matches = {m.groups() for row in selected if (m := _GREP_LINE_RE.match(row))}
+    result = []
+    shown = set()
+    for row in selected:
+        match = _GREP_LINE_RE.match(row)
+        if not match:
+            result.append(row)
+            continue
+        path, number = match.groups()
+        line = int(number)
+        for n in range(line - radius, line + radius + 1):
+            key = (path, n)
+            if key in source and key not in shown:
+                shown.add(key)
+                marker = ":" if (path, str(n)) in matches else "-"
+                result.append(f"{path}:{n}{marker}{source[key]}")
+    return "\n".join(result)
 
 
 def _grep_file_key(ln: str) -> str:
@@ -1266,14 +1300,117 @@ def list_dir(path: str = "~", sort: str = "name", limit: int = 80, pattern: str 
     return "\n".join(lines)
 
 
+_QUERY_STOP = frozenset("""
+    the and for from are was were with this that these those when what where why how who which
+    can could should would will have has had does did not into out about only then than there
+    you your please help need want find locate show explain tell fix look search check work working file
+    files code project workspace repo repository using use our its but all any something nothing
+    one two many much long get gets make made take takes part actually give
+    happen happens possible same other their while being been currently instead
+    must enough again able every rather than before after function method return returns
+""".split())
+
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_DECLARATION = re.compile(
+    r"^\s*(?:(?:export|public|private|async|static|default)\s+)*"
+    r"(?:def|class|function|func|fn|const|let|var|struct|enum|interface|type)\s+([\w$]+)"
+    r"|^\s*['\"]?([\w$.-]+)['\"]?\s*(?::|=(?!=))"
+)
+_EXAMPLE_PATH = re.compile(r"(?i)(?:^|[/_.-])(?:tests?|specs?|examples?|fixtures?|benchmarks?|mocks?|samples?)(?:[/_.-]|$)")
+_FUNCTION = re.compile(
+    r"^\s*(?:(?:export|public|private|async|static)\s+)*"
+    r"(?:(?:def|function|func|fn|class)\s+([\w$]+)"
+    r"|(?!if\b|for\b|switch\b|while\b|catch\b)([\w$]+)\s*\([^;{}]*\)\s*\{)"
+)
+_VALUE_LINE = re.compile(r"\b(?:return|raise|throw|if|case|true|false|null|none)\b|[=<>?!]|\d", re.I)
+_DECISION = re.compile(
+    r"\b(?:return|raise|throw|if|else|case|catch|yield)\b|[<>!=]=|&&|\|\||\?.+:|\[[^]]*:"
+    r"|(?:\.\w+|\])\s*[+*/|&-]?=(?!=|>)"
+)
+_CONSTANT = re.compile(r"(?<![\w])\d+|\b(?:true|false|null|none)\b", re.I)
+_QUANTITY = re.compile(r"\b(?:how (?:many|much|long|often|far)|number|maximum|minimum|duration|limit|interval|size|threshold)\b", re.I)
+_WORD_GROUPS = (
+    ("create", "new", "init", "construct"), ("start", "launch", "spawn", "boot"),
+    ("stop", "kill", "terminate", "shutdown"), ("cancel", "interrupt", "abort"),
+    ("write", "save", "persist", "store"), ("load", "read", "parse", "open"),
+    ("drop", "remove", "delete", "clear"), ("directory", "folder", "dir"),
+    ("limit", "maximum", "max", "cap", "bound"), ("minimum", "min", "floor"),
+    ("delay", "wait", "timeout"), ("duration", "time", "elapsed"),
+    ("config", "setting", "option", "preference"), ("default", "fallback", "initial"),
+    ("select", "active", "current"), ("show", "display", "render"),
+    ("error", "fail", "exception"), ("validate", "check", "verify"),
+    ("location", "path", "root"), ("request", "query", "prompt"),
+    ("size", "length", "bytes"), ("count", "number", "total"),
+)
+_RELATED = {word: group for group in _WORD_GROUPS for word in group}
+_RANKED_CHARS = 4200
+_PASSAGE_LINES = 12
+_CONTEXT_CHARS = 6400
+_REFERENCE = re.compile(
+    r"\b[A-Z][A-Z0-9_]{4,}\b|(?<=\.)[a-zA-Z_]\w{4,}|--[\w-]{4,}|\b\w{6,}(?=\()"
+    r"""|(?<=['"])[a-zA-Z]\w*(?:[-._]\w+)+(?=['"])"""
+)
+_NAMED_RESOURCE = re.compile(r"""\b(?:id|name|key)\s*[:=]\s*['"]([\w.-]+)['"]""")
+_SOURCE_LANGUAGE = {
+    "py": "python", "js": "javascript", "ts": "typescript", "jsx": "react", "tsx": "react",
+    "rb": "ruby", "rs": "rust", "sh": "shell", "ps1": "powershell", "cmd": "windows",
+    "bat": "windows", "swift": "swift", "kt": "kotlin", "cpp": "cpp", "cs": "csharp",
+    "md": "markdown", "css": "stylesheet", "scss": "stylesheet", "html": "markup", "xml": "markup",
+}
+
+
+def _query_terms(request: str) -> list[str]:
+    """Keep literal identifiers and phrases as well as their searchable components."""
+    phrases = re.findall(r'''[`"]([^`"\n]{3,96})[`"]''', request)
+    words = re.findall(r"\w+(?:[./:-]\w+)*", request.replace("\\", "/"))
+    terms = {}
+    for word in phrases + words:
+        parts = re.split(r"[\W_]+", _CAMEL_BOUNDARY.sub(" ", word))
+        # An isolated number inside an identifier is not evidence for that identifier.
+        for part in dict.fromkeys([word, *(p for p in parts if p.isalpha())]):
+            term = part.lower()
+            if not 3 <= len(term) <= 96 or (term in _QUERY_STOP and part not in phrases):
+                continue
+            if part not in phrases and term.isalpha() and part.islower():
+                if len(term) > 6 and term.endswith("ies"):
+                    term = term[:-3]
+                elif term.endswith("s") and not term.endswith(("ss", "us", "is")) and len(term) > 3:
+                    term = term[:-1]
+                if len(term) >= 6 and term.endswith(("ing", "ed")) and term not in _RELATED:
+                    stem = term[:-3] if term.endswith("ing") else term[:-2]
+                    if len(stem) >= 4:
+                        term = stem[:-1] if len(stem) > 4 and stem[-1] == stem[-2] else stem
+            distinctive = part in phrases or not term.isalpha() or (not part.islower() and not part.istitle())
+            terms[term] = (distinctive, len(term))
+    return sorted(terms, key=terms.__getitem__, reverse=True)[:12]
+
+
+def _python_scopes(text: str) -> dict[int, list[str]] | None:
+    """Keep enclosing symbols through multiline headers and nested definitions."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        # Incomplete source is common during editing. Use the text scanner instead.
+        return None
+    scopes: dict[int, list[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            name = _CAMEL_BOUNDARY.sub(" ", node.name)
+            for n in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                scopes.setdefault(n, []).append(name)
+    return scopes
+
+
 class _WorkspaceTextIndex:
-    """One lazy, process-local trigram index. Read tools run on multiple worker threads."""
+    """Process-local trigram index shared by automatic retrieval and explicit searches."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.db: sqlite3.Connection | None = None
+        self.semantic = None
         self.scope = ROOT
-        self.files: dict[str, tuple[tuple[int, ...], int, int]] = {}
+        self.files: dict[str, tuple[tuple[int, ...], int, int, int, int]] = {}
+        self.root_mtime = 0
         self.refresh_at = 0.0
         self.oversized = 0
 
@@ -1289,35 +1426,69 @@ class _WorkspaceTextIndex:
         return s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino
 
     @staticmethod
-    def _insert(db: sqlite3.Connection, rel: str, size: int) -> tuple[int, int]:
+    def _insert(db: sqlite3.Connection, rel: str, size: int) -> tuple[int, int, int, int]:
         p = ROOT / rel
         if p.resolve() != p:
             raise ToolError(f"Index path changed to a link: {rel}. Retry the search.")
         with p.open("rb") as stream:
             sample = stream.read(min(size, _BINARY_SAMPLE_BYTES))
             if _is_binary_sample(sample):
-                return 0, 0
+                return 0, 0, 0, 0
             data = sample + stream.read(size + 1 - len(sample))
         if len(data) != size:
             raise ToolError(f"'{rel}' changed during indexing. Retry the search.")
         text = data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         first = last = start = 0
+        first_passage = last_passage = 0
+        scope = ""
+        scope_indent = 0
+        index_passages = size <= 2 * 1024 * 1024
+        python_scopes = _python_scopes(text) if index_passages and p.suffix == ".py" else None
+        path_terms = _CAMEL_BOUNDARY.sub(" ", rel) + " " + _SOURCE_LANGUAGE.get(p.suffix[1:].lower(), "")
         line = 1
         # Split only at line boundaries: a literal can straddle the nominal block size.
         while start < len(text):
-            end = text.find("\n", start + 8192) + 1 or len(text)
+            end = text.find("\n", start + 3072) + 1 or len(text)
             block = text[start:end]
             cursor = db.execute("INSERT INTO blocks VALUES (?, ?, ?)", (rel, line, block))
             if cursor.lastrowid is None:
                 raise ToolError(f"Failed to index '{rel}'.")
             last = cursor.lastrowid
             first = first or last
+            # The second index is for source-sized files. Large data files still
+            # use the trigram index without tokenising millions of records twice.
+            if index_passages:
+                lines = block.removesuffix("\n").split("\n")
+                for offset in range(0, len(lines), _PASSAGE_LINES):
+                    window = lines[offset:offset + _PASSAGE_LINES]
+                    scopes = {}
+                    for number, source in enumerate(window, line + offset):
+                        if python_scopes is not None:
+                            scopes.update(dict.fromkeys(python_scopes.get(number, [])))
+                            continue
+                        stripped = source.lstrip()
+                        indent = len(source) - len(stripped)
+                        if stripped and indent <= scope_indent and not stripped.startswith(("#", "//")):
+                            scope = ""
+                        if match := _FUNCTION.match(source[:500]):
+                            scope = _CAMEL_BOUNDARY.sub(" ", match[1] or match[2])
+                            scope_indent = indent
+                        if scope:
+                            scopes[scope] = None
+                    tokens = _CAMEL_BOUNDARY.sub(" ", "\n".join(s[:500] for s in window))
+                    cursor = db.execute("INSERT INTO passages VALUES (?, ?, ?, ?, ?)",
+                                        (path_terms, " ".join(scopes), tokens, last, offset))
+                    if cursor.lastrowid is None:
+                        raise ToolError(f"Failed to index source passages for '{rel}'.")
+                    last_passage = cursor.lastrowid
+                    first_passage = first_passage or last_passage
             line += block.count("\n")
             start = end
-        return first, last
+        return first, last, first_passage, last_passage
 
     def _refresh(self, db: sqlite3.Connection, rg: str, scope: Path) -> None:
         # Enumerate from ROOT even for a single file: explicit rg paths override ignore rules.
+        root_mtime = ROOT.stat().st_mtime_ns
         cmd = [rg, "--no-config", "--files", "--null"]
         for name in _RG_EXCLUDE:
             cmd += ["--glob", f"!**/{name}/**"]
@@ -1343,16 +1514,442 @@ class _WorkspaceTextIndex:
 
         updated = {}
         with db:
-            for rel, (stamp, first, last) in self.files.items():
+            for rel, (stamp, first, last, p_first, p_last) in self.files.items():
                 if current.get(rel) == stamp:
-                    updated[rel] = (stamp, first, last)
+                    updated[rel] = self.files[rel]
                 elif first:
                     db.execute("DELETE FROM blocks WHERE rowid BETWEEN ? AND ?", (first, last))
+                    if p_first:
+                        db.execute("DELETE FROM passages WHERE rowid BETWEEN ? AND ?", (p_first, p_last))
             for rel in sorted(current.keys() - updated.keys()):
                 stamp = current[rel]
                 updated[rel] = (stamp, *self._insert(db, rel, stamp[0]))
+        if self.semantic and updated != self.files:
+            self.semantic.refresh(db)
         self.files, self.scope, self.oversized = updated, scope, oversized
+        self.root_mtime = root_mtime
         self.refresh_at = time.monotonic() + 2
+
+    def _database(self, rg: str, target: Path) -> sqlite3.Connection:
+        if self.db is None:
+            db = sqlite3.connect(":memory:", check_same_thread=False)
+            db.execute("CREATE VIRTUAL TABLE blocks USING fts5(path, line UNINDEXED, body, tokenize=trigram)")
+            db.execute("CREATE VIRTUAL TABLE passages USING fts5("
+                       "path, scope, tokens, block UNINDEXED, start UNINDEXED, tokenize='porter unicode61')")
+            self.db = db
+        if (time.monotonic() >= self.refresh_at or not target.is_relative_to(self.scope)
+                or ROOT.stat().st_mtime_ns != self.root_mtime):
+            # A narrow literal lookup must not evict a warm workspace before the next turn.
+            scope = self.scope if self.files and target.is_relative_to(self.scope) else target
+            self._refresh(self.db, rg, scope)
+        return self.db
+
+    def ranked(self, rg: str, request: str) -> str:
+        """Retrieve a bounded set of blocks, then score exact source lines within them."""
+        terms = _query_terms(request)
+        if not terms:
+            return "No matches for this request: no searchable terms."
+        related = {alias: t for t in terms for alias in _RELATED.get(t, ()) if alias not in terms}
+        anchors = {t for t in terms if "_" in t or "/" in t or " " in t or any(c.isdigit() for c in t)}
+        anchors.update(t.lower() for t in re.findall(r"\b\w*[a-z][A-Z]\w+\b", request) if t.lower() in terms)
+        # A number qualifying a named symbol is a ranking clue, not a record ID.
+        symbols = {t for t in anchors if not t.isdecimal()}
+        if symbols:
+            anchors = symbols
+        with self.lock:
+            for _ in range(2):
+                db = self._database(rg, ROOT)
+                rows = self._candidates(db, terms, related, anchors)
+                hits = self._rank_lines(rows, terms, related, anchors, bool(_QUANTITY.search(request)))
+                if hits and not any(t.isdecimal() for t in anchors):
+                    hits = self._resolve_references(db, hits, terms)
+                if not anchors or (symbols and hits):
+                    hits = self._include_passages(db, hits, request, terms, symbols)
+                try:
+                    if all(self._stamp(ROOT / rel) == self.files[rel][0] and (ROOT / rel).resolve() == ROOT / rel
+                           for rel in {path for path, _, _ in hits}):
+                        return "\n".join(f"{path}:{n}:{excerpt}" for path, n, excerpt in hits) or "No matches for this request."
+                except FileNotFoundError:
+                    pass  # Retry against a new inventory rather than cite a removed file.
+                self.refresh_at = 0.0
+            raise ToolError("Workspace changed during retrieval. Retry the search.")
+
+    def _include_passages(self, db: sqlite3.Connection, hits: list[tuple[str, int, str]],
+                          request: str, terms: list[str], symbols: set[str]) -> list[tuple[str, int, str]]:
+        """Find complete local decisions even if the answer line shares no literal query words."""
+        words = dict.fromkeys(t for t in re.findall(r"[^\W_]{3,}", _CAMEL_BOUNDARY.sub(" ", request).lower())
+                              if t not in _QUERY_STOP and not t.isdecimal())
+        if len(words) < 2:
+            return hits
+        # For named functions rank the *rest* of the question within the whole
+        # body. Otherwise the signature and call sites crowd out later branches.
+        named = [w for w in re.findall(r"\w+", request) if w.lower() in symbols]
+        phrases = list(dict.fromkeys(_CAMEL_BOUNDARY.sub(" ", w).replace("_", " ").strip().lower() for w in named))
+        other = words.keys() - set(" ".join(phrases).split())
+        words.update(dict.fromkeys(w.lower() for w in named if w.isalpha()))
+        query = " OR ".join(f'"{t}"' for t in list(words)[:20])
+        in_scope = False
+        if phrases and other:
+            scopes = " OR ".join(f'"{p}"' for p in phrases if p)
+            detail = " OR ".join(f'"{w}"' for w in sorted(other)[:20])
+            scoped = f"scope : ({scopes})"
+            if scopes and db.execute("SELECT 1 FROM passages WHERE passages MATCH ? LIMIT 1", (scoped,)).fetchone():
+                # A recognised declaration is still authoritative when none of the
+                # descriptive words occur literally in its body.
+                query = f"{scoped} AND tokens : ({detail})"
+                in_scope = True
+        select = (
+            "SELECT p.rowid, b.rowid, b.path, b.line, b.body, p.start, highlight(passages, 0, char(1), char(2)), "
+            "highlight(passages, 1, char(1), char(2)), highlight(passages, 2, char(1), char(2)), p.rank "
+            "FROM passages p JOIN blocks b ON b.rowid=p.block "
+            "WHERE passages MATCH ? AND p.rank MATCH 'bm25(0.6,1.2,1.0)' ORDER BY p.rank LIMIT ?"
+        )
+        rows = db.execute(select, (query, 72 if self.semantic else 30)).fetchall()
+        # Repeated prose can fill the entire BM25 shortlist. Retrieve an independent
+        # shortlist where the request matches both the enclosing symbol/path and code.
+        structural = {}
+        if not in_scope:
+            constraint = f"{{path scope}} : ({query}) AND tokens : ({query})"
+            for row in db.execute(select, (constraint, 12)):
+                structural[row[0]] = len(structural)
+                rows.append(row)
+        examples = any(_EXAMPLE_PATH.search(t) for t in terms)
+        passages = {}
+        for rowid, block_id, path, first, block, start, filename, scope, marked, rank in rows:
+            if rowid in passages:
+                continue
+            if not examples and _EXAMPLE_PATH.search(path):
+                continue
+            matched = set(re.findall("\x01([^\x02]+)\x02", marked.lower()))
+            context = set(re.findall("\x01([^\x02]+)\x02", (filename + " " + scope).lower()))
+            if len(matched | context) < 2 or (not matched and not self.semantic):
+                continue
+            score = -rank * math.sqrt(len(matched | context))
+            if _SOURCE_LANGUAGE.get(path.rsplit(".", 1)[-1].lower()) in words:
+                score *= 1.5
+            doc = f"{filename} {scope}\n{marked}".replace("\x01", "").replace("\x02", "")
+            passages[rowid] = (score, block_id, path, first, block, start, matched, doc)
+        ordered = sorted(passages, key=lambda k: passages[k][0], reverse=True)
+        if self.semantic:
+            # Retrieve independently of BM25, not just rescore the same truncated hit list.
+            prior = {k: 1 / (10 + i) for i, k in enumerate(ordered)}
+            for k, i in structural.items():
+                if k in prior:
+                    prior[k] += 1 / (10 + i)
+            if hits and not in_scope and other:
+                nearest = self.semantic.nearest(request)
+                for i, k in enumerate(nearest):
+                    if k not in passages:
+                        block_id, path, first, block, start, doc = db.execute(
+                            "SELECT b.rowid, b.path, b.line, b.body, p.start, p.path || ' ' || p.scope || ' ' || p.tokens "
+                            "FROM passages p JOIN blocks b ON b.rowid=p.block WHERE p.rowid=?", (k,)
+                        ).fetchone()
+                        if not examples and _EXAMPLE_PATH.search(path):
+                            continue
+                        passages[k] = (0, block_id, path, first, block, start, set(words), doc)
+                    prior[k] = prior.get(k, 0) + 1 / (10 + i)
+        if not passages:
+            return hits
+        if self.semantic:
+            scores = self.semantic.scorer.score(_CAMEL_BOUNDARY.sub(" ", request), [p[-1] for p in passages.values()])
+            # Fuse the two orders instead of comparing unrelated BM25 scores and model logits.
+            for rank, (_, k) in enumerate(sorted(zip(scores, passages), reverse=True)):
+                prior[k] += 1 / (8 + rank)
+            ordered = sorted(prior, key=prior.__getitem__, reverse=True)
+
+        candidates = []
+        for priority, k in enumerate(ordered):
+            score, block_id, path, first, block, start, matched, _ = passages[k]
+            window = []
+            lines = block.removesuffix("\n").split("\n")
+            # A storage boundary is not a source boundary. Keep neighbours from
+            # the same file even when they live in an otherwise unmatched block.
+            if start < _PASSAGE_LINES or start + 2 * _PASSAGE_LINES > len(lines):
+                adjacent = db.execute(
+                    "SELECT rowid, body FROM blocks WHERE rowid IN (?, ?) AND path=?",
+                    (block_id - 1, block_id + 1, path),
+                )
+                for neighbour, body in adjacent:
+                    other = body.removesuffix("\n").split("\n")
+                    if neighbour < block_id and start < _PASSAGE_LINES:
+                        prefix = other[-(_PASSAGE_LINES - start):]
+                        first -= len(prefix)
+                        start += len(prefix)
+                        lines = prefix + lines
+                    elif neighbour > block_id:
+                        lines.extend(other[:_PASSAGE_LINES])
+            begin = max(0, start - _PASSAGE_LINES)
+            for i, line in enumerate(lines[begin:start + 2 * _PASSAGE_LINES], begin):
+                excerpt = line[:180]
+                if len(excerpt.strip()) < 4 or excerpt.lstrip().startswith(("//", "# ", "/*", "*")):
+                    continue
+                decision = bool(_DECISION.search(excerpt))
+                distance = max(start - i, i - (start + _PASSAGE_LINES - 1))
+                if distance > 3 and not decision:
+                    continue
+                value = 1 + 2 * decision + bool(_CONSTANT.search(excerpt))
+                if re.search(r"(?:[+*/-]=? |(?:\w|\])\s*=\s*['\"])", excerpt):
+                    value += 1
+                low = excerpt.lower()
+                direct = sum(t in low for t in matched)
+                weight = value + min(3, direct)
+                if distance > 0:
+                    weight /= 1 + distance / _PASSAGE_LINES
+                window.append((weight, path, first + i, excerpt))
+            # Reserve some space for the strongest lines in independent passages
+            # before filling in the rest of the most likely branches.
+            for index, (weight, path, n, excerpt) in enumerate(sorted(window, reverse=True)):
+                importance = score * weight
+                if self.semantic:
+                    # Decay within each passage as well as across passages. Otherwise
+                    # the first window's incidental neighbours outrank later direct hits.
+                    importance = weight / math.sqrt((priority + 1) * (index + 1))
+                candidates.append((importance, path, n, excerpt))
+        cited = {(p, n) for p, n, _ in hits}
+        size = sum(len(p) + len(s) + 10 for p, _, s in hits)
+        budget = max(_CONTEXT_CHARS, min(8192, READ_CHARS * 3)) if self.semantic else _CONTEXT_CHARS
+        for _, path, n, excerpt in sorted(candidates, reverse=True):
+            if (path, n) in cited:
+                continue
+            cost = len(path) + len(excerpt) + 10
+            if size + cost > budget:
+                continue
+            size += cost
+            hits.append((path, n, excerpt))
+            cited.add((path, n))
+        # Keep each file's strongest lead for auto-seek, then present the supporting lines in order.
+        leads = {}
+        support = []
+        for hit in hits:
+            if hit[0] in leads:
+                support.append(hit)
+            else:
+                leads[hit[0]] = hit
+        return [*leads.values(), *sorted(support)]
+
+    @staticmethod
+    def _resolve_references(db: sqlite3.Connection, hits: list[tuple[str, int, str]],
+                            terms: list[str]) -> list[tuple[str, int, str]]:
+        """Follow one hop from likely consumers to declarations, within the same prompt budget."""
+        refs = {}
+        declared = set()
+        for path, _, text in hits:
+            if match := _DECLARATION.match(text) or _FUNCTION.match(text):
+                declared.add(match[1] or match[2])
+            for name in _REFERENCE.findall(text):
+                if name.islower() and "_" not in name and "-" not in name:
+                    continue
+                refs.setdefault(name, path)
+        for name in declared:
+            refs.pop(name, None)
+        if not refs:
+            return hits
+        names = sorted(refs, key=lambda name: sum(t in name.lower() for t in terms), reverse=True)[:24]
+        query = " OR ".join(f'"{name}"' for name in names)
+        blocks = db.execute("SELECT rowid, path, line, body FROM blocks WHERE body MATCH ? LIMIT 48", (query,))
+        definitions = {}
+        for block_id, path, first, body in blocks:
+            if len(body) > 65536:
+                continue
+            lines = body.removesuffix("\n").split("\n")
+            for i, line in enumerate(lines):
+                for resource in _NAMED_RESOURCE.findall(line[:180]):
+                    if resource in refs and (path == refs[resource] or not _EXAMPLE_PATH.search(path)):
+                        definitions.setdefault(resource, [(path, first + i, line[:180])])
+                function = _FUNCTION.match(line[:180])
+                match = function or _DECLARATION.match(line[:180])
+                if not match:
+                    continue
+                name = match[1] or match[2]
+                if name not in refs or (path != refs[name] and _EXAMPLE_PATH.search(path)):
+                    continue
+                if name not in definitions or path == refs[name]:
+                    definition = [(path, first + i, line[:180])]
+                    if function and not line.rstrip().endswith("}"):
+                        indent = len(line) - len(line.lstrip())
+                        following = lines[i + 1:i + 13]
+                        if len(following) < 12:
+                            next_block = db.execute(
+                                "SELECT body FROM blocks WHERE rowid=? AND path=?", (block_id + 1, path)
+                            ).fetchone()
+                            if next_block:
+                                following.extend(next_block[0].split("\n", 12)[:12 - len(following)])
+                        for j, branch in enumerate(following, i + 1):
+                            branch = branch[:180]
+                            if not branch.strip():
+                                continue
+                            if _FUNCTION.match(branch) or len(branch) - len(branch.lstrip()) <= indent:
+                                break
+                            # A guard or success return alone can conceal the fallback.
+                            if _DECISION.search(branch) and len(definition) < 5:
+                                definition.append((path, first + j, branch))
+                    definitions[name] = definition
+        cited = {(p, n) for p, n, _ in hits}
+        extra = []
+        for name in names:
+            for row in definitions.get(name, ()):
+                if row[:2] not in cited and len(extra) < 8:
+                    extra.append(row)
+                    cited.add(row[:2])
+        if not extra:
+            return hits
+        combined = hits[:10] + extra + hits[10:]
+        size = 0
+        for i, (path, _, text) in enumerate(combined):
+            size += len(path) + len(text) + 10
+            if size > _RANKED_CHARS:
+                return combined[:i]
+        return combined
+
+    @staticmethod
+    def _candidates(db: sqlite3.Connection, terms: list[str], related: dict[str, str],
+                    anchors: set[str]) -> list[tuple[str, int, str]]:
+        def query(words: list[str]) -> str:
+            return " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
+
+        # A rare ID or quoted phrase can locate the answer without scoring every
+        # occurrence of surrounding words in, for example, a million-row table.
+        if anchors:
+            exact = db.execute("SELECT rowid, path, line, body FROM blocks WHERE blocks MATCH ? LIMIT 65",
+                               (query(sorted(anchors)),)).fetchall()
+            if not exact and any(t.isdecimal() for t in anchors):
+                return []
+            if 0 < len(exact) <= 64:
+                rows = [row[1:] for row in exact]
+                if not any(t.isdecimal() for t in anchors):
+                    for rowid, path, _, _ in exact[:12]:
+                        rows.extend(db.execute("SELECT path,line,body FROM blocks WHERE rowid=? AND path=?",
+                                               (rowid + 1, path)))
+                return sorted(set(rows))
+        sql = ("SELECT path, line, body FROM blocks WHERE blocks MATCH ? "
+               "AND rank MATCH 'bm25(2.0, 0.0, 1.0)' ORDER BY rank LIMIT ?")
+        rows = db.execute(sql, (query(terms), 40)).fetchall()
+        if related:
+            rows.extend(db.execute(sql, (query(terms + list(related)), 16)))
+        return sorted(set(rows))
+
+    @staticmethod
+    def _rank_lines(rows: list[tuple[str, int, str]], terms: list[str],
+                    related: dict[str, str], anchors: set[str], quantity: bool) -> list[tuple[str, int, str]]:
+        """Rank small source neighbourhoods, keeping declarations ahead of incidental uses."""
+        if not rows:
+            return []
+        examples = any(_EXAMPLE_PATH.search(t) for t in terms)
+        words = terms + list(related)
+        coverage = [(path + "\n" + body).lower() for path, _, body in rows]
+        counts = {t: sum(block.count(t) for block in coverage) for t in terms}
+        weights = {t: 1 + math.log1p(len(rows) / (1 + counts[t])) for t in terms}
+        weights.update({alias: 0.35 * weights[t] for alias, t in related.items()})
+        available = {t for t in terms if counts[t]}
+        if not available or (len(terms) >= 3 and len(available) == 1 and not available & anchors):
+            return []
+        numbers = {t for t in anchors if t.isdecimal()}
+        if not numbers <= available:
+            return []
+        # Restore adjacent blocks so a declaration and its body can straddle an index boundary.
+        passages: list[tuple[str, int, list[str]]] = []
+        for path, first, block in rows:
+            if passages and path == passages[-1][0] and first == passages[-1][1] + len(passages[-1][2]):
+                passages[-1][2].extend(block.removesuffix("\n").split("\n"))
+            else:
+                passages.append((path, first, block.removesuffix("\n").split("\n")))
+        candidates = []
+        for path, first, lines in passages:
+            path_low = path.lower()
+            filename = path_low.rsplit("/", 1)[-1]
+            language = _SOURCE_LANGUAGE.get(filename.rsplit(".", 1)[-1])
+            path_score = sum(weights[t] * (2 if t in filename else 0.65) for t in words if t in path_low)
+            prior = 0.48 if not examples and _EXAMPLE_PATH.search(path) else 1.0
+            if language in terms:
+                prior *= 1.4
+            matches = [[t for t in words if t in low] for low in map(str.lower, lines)]
+            scope = 0.0
+            for i, (line, found) in enumerate(zip(lines, matches)):
+                if numbers and not numbers.intersection(found):
+                    continue
+                head = line[:500]
+                function = _FUNCTION.match(head)
+                if function:
+                    name = (function[1] or function[2]).lower()
+                    scope = 10.0 if name in anchors else sum(weights[t] for t in words if t in name)
+                constant = bool(_CONSTANT.search(head))
+                if not found and not (quantity and constant and (scope or path_score)):
+                    continue
+                low = line.lower()
+                nearby = dict.fromkeys(t for group in matches[max(0, i - 8):i + 9] for t in group)
+                support = sum(weights[t] for t in nearby)
+                tokens = set(re.split(r"[\W_]+", _CAMEL_BOUNDARY.sub(" ", head).lower()))
+                direct = sum(weights[t] * (1.8 if t in tokens else 1.3 if t in anchors or len(t) > 5 else 0.65)
+                             for t in found)
+                score = support + path_score + scope + direct
+                if len(available.intersection(found)) >= 2:
+                    score += 0.5 * direct
+                if anchors.intersection(found):
+                    score += 8
+                declaration = function or _DECLARATION.match(head)
+                if declaration:
+                    name = (declaration[1] or declaration[2]).lower()
+                    if any(t in name for t in found):
+                        score *= 1.4 if constant else 1.2
+                    if name in anchors or (name in terms and len(terms) <= 3):
+                        score += 12
+                if low.lstrip().startswith(("//", "# ", "/*", "*", '"""')):
+                    score *= 0.7
+                elif constant and quantity:
+                    score *= 1.85
+                elif _DECISION.search(head):
+                    score *= 1.35
+                elif "(" in line:
+                    score *= 1.16
+                elif _VALUE_LINE.search(line):
+                    score *= 1.12
+                pos = low.index(max(found, key=lambda t: (t in anchors, weights[t]))) if found else 0
+                key = (prior * score, len(found), not low[:pos].strip(), "(" in line, -pos, -first - i)
+                candidates.append((key, path, first, lines, i, pos, matches))
+
+        # Select independent leads, then distribute the remaining budget over nearby
+        # decisions and values. They often answer the question without repeating its words.
+        hits = []
+        evidence = []
+        size = 0
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        for key, path, first, lines, i, pos, matches in candidates:
+            if len(hits) >= 10 or key[0] < candidates[0][0][0] * 0.2:
+                break
+            if any(p == path and (abs(n - first - i) < 4 or excerpt == lines[i]) for p, n, excerpt in hits):
+                continue
+            left = max(0, pos - 60)
+            excerpt = ("..." if left else "") + lines[i][left:left + 180]
+            size += len(path) + len(excerpt) + 10
+            if size > _RANKED_CHARS:
+                break
+            hits.append((path, first + i, excerpt))
+            if numbers:
+                continue
+            for j in range(max(0, i - 12), min(len(lines), i + 33)):
+                s = lines[j][:180].strip()
+                if j == i or len(s) < 4 or s.startswith(("//", "# ", "/*", "*")):
+                    continue
+                weight = 1 + bool(_VALUE_LINE.search(s)) + bool(re.search(r"\d|['\"]", s))
+                weight += min(3, sum(weights[t] for t in matches[j]))
+                if _DECISION.search(s):
+                    weight += 2
+                if quantity and _CONSTANT.search(s):
+                    weight += 3
+                distance = abs(i - j)
+                if distance == 1:
+                    weight += 2
+                elif j < i:
+                    distance += 2
+                priority = key[0] * weight / (10 + distance)
+                evidence.append((priority, path, first + j, lines[j][:180]))
+        cited = {(p, n) for p, n, _ in hits}
+        for _, path, n, excerpt in sorted(evidence, reverse=True):
+            if (path, n) not in cited and size + len(path) + len(excerpt) + 10 <= _RANKED_CHARS:
+                hits.append((path, n, excerpt))
+                cited.add((path, n))
+                size += len(path) + len(excerpt) + 10
+        return hits
 
     def search(self, rg: str, pattern: str, target: Path, glob_filter: str, ignore_case: bool) -> str:
         if not 3 <= len(pattern) <= 200 or not pattern.strip() or any(c in pattern for c in "\r\n\0"):
@@ -1366,14 +1963,9 @@ class _WorkspaceTextIndex:
         literal = re.compile(re.escape(pattern), re.IGNORECASE if ignore_case else 0)
         phrase = '"' + pattern.replace('"', '""') + '"'
         with self.lock:
-            if self.db is None:
-                db = sqlite3.connect(":memory:", check_same_thread=False)
-                db.execute("CREATE VIRTUAL TABLE blocks USING fts5(path UNINDEXED, line UNINDEXED, body, tokenize=trigram)")
-                self.db = db
             for _ in range(2):
-                if time.monotonic() >= self.refresh_at or not target.is_relative_to(self.scope):
-                    self._refresh(self.db, rg, target)
-                hits = self._lookup(self.db, phrase, literal, target, glob_rx, "/" in glob_filter)
+                db = self._database(rg, target)
+                hits = self._lookup(db, phrase, literal, target, glob_rx, "/" in glob_filter)
                 if hits is not None:
                     if not hits:
                         hits.append(f"No matches for '{pattern}' in indexed workspace text.")
@@ -1386,7 +1978,7 @@ class _WorkspaceTextIndex:
     def _lookup(self, db: sqlite3.Connection, phrase: str, literal: re.Pattern, target: Path,
                 glob_rx: re.Pattern | None, match_path: bool) -> list[str] | None:
         hits = []
-        rows = db.execute("SELECT path, line, body FROM blocks WHERE blocks MATCH ?", (phrase,))
+        rows = db.execute("SELECT path, line, body FROM blocks WHERE body MATCH ?", (phrase,))
         for rel, first, block in rows:
             p = ROOT / rel
             if not p.is_relative_to(target) or (glob_rx and not glob_rx.match(rel if match_path else p.name)):
@@ -1413,20 +2005,41 @@ class _WorkspaceTextIndex:
 _TEXT_INDEX = _WorkspaceTextIndex()
 
 
+def warm_index() -> None:
+    """Build before accepting requests. A missing optional index must not disable other tools."""
+    rg = shutil.which("rg")
+    if not rg:
+        print("Workspace index unavailable: ripgrep not found.", file=sys.stderr)
+        return
+    try:
+        with _TEXT_INDEX.lock:
+            db = _TEXT_INDEX._database(rg, ROOT)
+            if _TEXT_INDEX.semantic is None and (scorer := RERANK.load()):
+                semantic = RERANK.PassageIndex(scorer)
+                semantic.refresh(db)
+                _TEXT_INDEX.semantic = semantic
+    except (ToolError, OSError, UnicodeError, subprocess.TimeoutExpired, sqlite3.Error) as e:
+        print(f"Workspace index unavailable: {e}", file=sys.stderr)
+
+
 @_read_tool(READ_ONLY)
 def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str = "",
          ignore_case: bool = False, context: int = 0) -> str:
-    """Workspace search. Use mode='index' for fast literal substrings (IDs, errors, phrases; 3-200 chars, no context), returning path:line:excerpt. Regex modes: content (default)|files|count. Narrow with path or glob_filter (e.g. '*.py')."""
+    """Workspace search. mode='ranked' finds relevant paths and lines for a request. mode='index' finds literal substrings (3-200 chars). Regex modes: content (default)|files|count. Narrow with path or glob_filter (e.g. '*.py')."""
     rg = shutil.which("rg")
     if not rg:
         raise ToolError("ripgrep (rg) is not installed or not on PATH. Install it from github.com/BurntSushi/ripgrep.")
-    if mode not in ("content", "files", "count", "index"):
-        raise ToolError("mode must be 'content', 'files', 'count' or 'index'.")
+    if mode not in ("content", "files", "count", "index", "ranked"):
+        raise ToolError("mode must be 'content', 'files', 'count', 'index' or 'ranked'.")
     target = _safe(path)
-    if mode == "index":
+    if mode in ("index", "ranked"):
         if context:
             raise ToolError("Use read_file at a matching line for context, or grep with mode='content'.")
         try:
+            if mode == "ranked":
+                if target != ROOT or glob_filter:
+                    raise ToolError("Ranked search covers the whole workspace. Omit path and glob_filter.")
+                return _TEXT_INDEX.ranked(rg, pattern)
             return _TEXT_INDEX.search(rg, pattern, target, glob_filter, ignore_case)
         except (OSError, UnicodeError, subprocess.TimeoutExpired, sqlite3.Error) as e:
             _TEXT_INDEX.invalidate()
@@ -1437,7 +2050,8 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     except Exception:
         rel = str(path or ".")
     at_root = rel in (".", "")
-    cmd = [rg, "--color", "never", "--path-separator", "/", "--max-columns", "240", "--max-filesize", "256K"]
+    cmd = [rg, "--color", "never", "--path-separator", "/", "--with-filename",
+           "--max-columns", "240", "--max-filesize", "256K"]
     if target.relative_to(ROOT).parts[:1] != (".agent",):
         cmd += ["--glob", "!.agent/**"]
     if mode == "files":
@@ -1449,13 +2063,13 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
     else:
         cmd += ["--line-number", "--no-heading"]
         if context > 0:
-            cmd += ["-C", str(min(context, 5))]
+            cmd += ["-C", str(min(context, 5)), "--field-context-separator", r"\x1f", "--no-context-separator"]
     if ignore_case:
         cmd.append("-i")
     if glob_filter:
         cmd += ["--glob", glob_filter]
     cmd += _rg_exclude_globs(target)
-    cmd += ["-e", pattern, "--", str(target)]
+    cmd += ["-e", pattern, "--", rel]
     try:
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20 if at_root else 30)
     except subprocess.TimeoutExpired:
@@ -1467,8 +2081,10 @@ def grep(pattern: str, path: str = ".", mode: str = "content", glob_filter: str 
         return f"No matches for '{pattern}'.{hint}"
     if r.returncode != 0:
         raise ToolError(f"ripgrep error: {r.stderr.strip()}")
-    out = r.stdout.replace(str(ROOT) + os.sep, "")
+    out = re.sub(r"(?m)^\./", "", r.stdout)
     if mode == "content":
+        if context > 0:
+            return _grep_with_context(out, min(context, 5))
         out = _rank_grep_lines(out)
     # File cap, not a mid-word character cut. Small models do not open the spilled artifact.
     return cap_grep_output(out)
@@ -3387,4 +4003,5 @@ def system_info(aspect: str = "overview") -> str:
 
 
 if __name__ == "__main__":
+    warm_index()
     mcp.run()  # stdio transport

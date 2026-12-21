@@ -268,7 +268,8 @@ def test_indexed_grep_refreshes_only_changed_files_and_removes_stale_hits(ws_env
     monkeypatch.setattr(m._TEXT_INDEX, "_insert", record_insert)
     m.edit_file("app/main.py", "greet", "hello")
     m.write_file("app/new.txt", "needle")
-    assert "app/main.py:1:" in m.grep("hello", mode="index")
+    assert "app/main.py:1:" in m.grep("hello", mode="index", path="app/main.py")
+    assert "app/new.txt:1:needle" in m.grep("needle", mode="ranked")
     assert m.grep("greet", mode="index").startswith("No matches for")
     assert inserted == ["app/main.py", "app/new.txt"]
     (ws_env / "app" / "new.txt").rename(ws_env / "moved.txt")
@@ -304,6 +305,365 @@ def test_indexed_grep_live_tool_and_followup(ws_env):
     assert ledger.hit_offset("tests/test_case.py") == 401
     assert ledger.gate("grep", {"mode": "index", "pattern": "E-102.4"}) is None
     assert ledger.gate("grep", {"pattern": "E-102.3"}) is None
+
+
+def test_single_file_grep_caps_matches_not_context_and_keeps_late_handler(ws_env):
+    m = _load_mod("grep_context", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    path = "app/controls.js"
+    (ws_env / path).write_text("/* start */\n" * 100 + "setup();\nbtn.onclick = start;\npaint();\n")
+    out = m.grep("start|onclick", path=path, context=3)
+    assert "app/controls.js:101-setup();\napp/controls.js:102:btn.onclick = start;\napp/controls.js:103-paint();" in out
+    assert " files." not in out
+    assert m.grep("onclick", path=path) == "app/controls.js:102:btn.onclick = start;"
+    assert m.grep("onclick", mode="files").splitlines() == [path]
+
+
+def test_live_workspace_hits_before_first_generation_and_scoped_read(ws_env, monkeypatch):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    path = "examples/rally-game/screen.html"
+    html = ws_env / path
+    html.parent.mkdir(parents=True)
+    html.write_text(
+        "<title>rally</title>\n" + "#start { display: flex; }\n" * 39
+        + '<button id="start">CLICK TO START</button>\n<script>\n'
+        + "// unrelated source and background rendering\n" * 184
+        + "button.addEventListener('click', startGame);\n</script>\n</html>\n"
+    )
+    (ws_env / "app" / "decoy.txt").write_text("click to start\n")
+    request = "In rally, when I press click to start, nothing happens. Please fix."
+    prompts = []
+
+    async def simulate(result, url, *, messages, **kwargs):
+        prompts.append(messages[-1]["content"])
+        result.content = "Located the click binding."
+        result.finish_reason = "stop"
+
+    monkeypatch.setattr(live, "stream_async", simulate)
+
+    async def run():
+        tb = a.ToolBox()
+        mod = tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env), "AGENT_READ_CHARS": "2457"})
+        session = live.LiveSession(a.Config(workdir=ws_env), a.Workspace(ws_env), tb, a.Permissions("ask"),
+                                   on_event=lambda e: None, simulate=True)
+        try:
+            session.feed(request)
+            await session.wait_idle()
+            assert session._last_user_text() == request
+            assert f"{path}:227:button.addEventListener" in prompts[0]
+            assert f"{path}:41:" in prompts[0]
+            assert "unrelated source" not in prompts[0]
+            assert str(html) not in mod._READ_STATE
+            result, err = await session._run_tool("read_file", json.dumps({"path": path}), "read")
+            assert not err and "227\tbutton.addEventListener" in result
+            page, err = await session._run_tool("read_file", json.dumps({"path": path, "offset": 1, "limit": 2}), "page")
+            assert not err and "1\t<title>" in page and "227\t" not in page
+        finally:
+            await session.aclose()
+
+    asyncio.run(run())
+
+
+def test_live_regex_refinements_preserve_single_file_context(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    path = "app/panel.html"
+    (ws_env / path).write_text(
+        "<title>dashboard</title>\n<button>Click to export</button>\n<script>\n"
+        + "// widget setup\n" * 180 + "function exportTable() {\n  const payload =\n"
+    )
+
+    async def run():
+        tb = a.ToolBox()
+        tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+        session = live.LiveSession(a.Config(workdir=ws_env), a.Workspace(ws_env), tb, a.Permissions("ask"),
+                                   on_event=lambda e: None)
+        session.events = [{"role": "user", "content": "Fix click to export on the dashboard."}]
+        try:
+            result, err = await session._run_tool("grep", '{"mode":"files","pattern":"dashboard"}', "find")
+            assert not err and result.strip() == path
+            args = {"path": path, "pattern": "export|click|addEventListener", "context": 3}
+            result, err = await session._run_tool("grep", json.dumps(args), "search")
+            assert not err and "app/panel.html:185-  const payload =" in result
+            assert session.ledger.hit_paths == [path]
+            assert session.ledger.gate("grep", {**args, "pattern": "onclick|addEventListener\\('click'|export"}) is None
+        finally:
+            await session.aclose()
+
+    asyncio.run(run())
+
+
+def test_workspace_retrieval_across_formats_under_200ms(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "importer.py").write_text("def load(stream):\n    skip_rows = 2\n    return read_csv(stream, skiprows=skip_rows)\n")
+    (ws_env / "warehouse.toml").write_text("[settings]\nretention_days = 18\n")
+    (ws_env / "notes").write_text("a general note\nCopper lanterns belong in the attic.\n")
+    (ws_env / "decoy.txt").write_text("notes about the importer\nwarehouse hours\nlanterns\n")
+    (ws_env / "records.csv").write_text("".join(f"Entry {i:07d} status OK\n" for i in range(500000)))
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    async def run():
+        for query, expected in [
+            ("Find entry 0486700 with status OK", "records.csv:486701:Entry 0486700 status OK"),
+            ("My importer skips rows", "app/importer.py:2:    skip_rows = 2"),
+            ("Where is warehouse retention in days configured?", "warehouse.toml:2:retention_days = 18"),
+            ('Find the "copper lanterns"', "notes:2:Copper lanterns belong in the attic."),
+        ]:
+            start = time.perf_counter()
+            result = await tb.workspace_context(query)
+            elapsed = time.perf_counter() - start
+            assert result.splitlines()[1:2] == [expected], result
+            assert elapsed < 0.200, (query, elapsed)
+        assert not await tb.workspace_context("no tools, tell me about copper lanterns")
+        assert not await tb.workspace_context("xyzzy_nonexistent_84623")
+        assert not await tb.workspace_context("Find entry 9999999 with status OK")
+        _, err = await tb.tools["edit_file"].run({"path": "warehouse.toml", "old_string": "18", "new_string": "27"})
+        assert not err
+        result = await tb.workspace_context("warehouse retention")
+        assert "warehouse.toml:2:retention_days = 27" in result and "retention_days = 18" not in result
+
+    asyncio.run(run())
+
+
+def test_cli_injects_ranked_hits_without_model_tool_call(ws_env, monkeypatch):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    agent = a.Agent(a.Config(workdir=ws_env, light_context=True), a.Workspace(ws_env), None, tb, a.Permissions("ask"))
+    prompts = []
+
+    async def capture(system, events, *args, **kwargs):
+        prompts.append(a.compile_view(events, system, 2)[-1]["content"])
+        return "Done"
+
+    monkeypatch.setattr(agent, "_loop", capture)
+    asyncio.run(agent.run_turn("Find the definition of greet in this repo"))
+    assert "app/main.py:1:def greet(name):" in prompts[0]
+    assert "[workspace-hits]" not in agent.ws.transcript_file.read_text()
+
+
+def test_workspace_evidence_for_ambiguous_source_preserves_permissions(ws_env, monkeypatch):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "interface.js").write_text("export const refreshInterval = 750;\n")
+    (ws_env / "app" / "interface.test.js").write_text("const refreshInterval = 5; // default interval override\n")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    agent = a.Agent(a.Config(workdir=ws_env, light_context=True), a.Workspace(ws_env), None, tb, a.Permissions("ask"))
+
+    async def capture(system, events, allowed, *args, **kwargs):
+        content = events[-1]["content"].split("[workspace-hits]", 1)[1]
+        assert content.splitlines()[1] == "app/interface.js:1:export const refreshInterval = 750;"
+        assert "read_file" in allowed
+        assert not allowed & {"run_command", "write_file", "edit_file"}
+        return "Done"
+
+    monkeypatch.setattr(agent, "_loop", capture)
+    asyncio.run(agent.run_turn("What is the default interface refresh interval?"))
+
+
+def test_ranked_context_includes_body_across_blocks_and_respects_source(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "rate.py").write_text(
+        "# " + "a" * 3060 + "\ndef computeThrottle():\n"
+        "    pending = backlog()\n    if pending:\n        return 750\n    return 0\n"
+    )
+    (ws_env / "app" / "notes").write_text("network interface on my laptop\nlatest graphics card price\n")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    async def run():
+        result = await tb.workspace_context("What does computeThrottle return with a backlog?")
+        assert "app/rate.py:2:def computeThrottle():" in result
+        assert "app/rate.py:5:        return 750" in result
+        assert not await tb.workspace_context("What is the network interface on my laptop?")
+        assert not await tb.workspace_context("What is the latest graphics card price?")
+        assert not await tb.workspace_context("Explain computeThrottle in this repo without using tools")
+
+    asyncio.run(run())
+
+
+def test_ranked_context_resolves_referenced_constants_without_query_overlap(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "task.py").write_text("def dispatchParcel():\n    return schedule(BATCH_WINDOW_MS)\n")
+    config = ws_env / "app" / "config.py"
+    config.write_text("BATCH_WINDOW_MS = 825\n")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    async def run():
+        query = "How long does dispatchParcel wait?"
+        result = await tb.workspace_context(query)
+        assert "app/task.py:2:    return schedule(BATCH_WINDOW_MS)" in result
+        assert "app/config.py:1:BATCH_WINDOW_MS = 825" in result
+        config.write_text("\nBATCH_WINDOW_MS = 240\n")
+        refreshed = await tb.workspace_context(query)
+        assert "app/config.py:2:BATCH_WINDOW_MS = 240" in refreshed and "825" not in refreshed
+
+    asyncio.run(run())
+
+
+def test_short_symbol_request_follows_method_to_its_decision(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    live = _load_mod("live", MCP_DIR / "live.py")
+    (ws_env / "app" / "client.js").write_text("function enqueueJob() { return pool.hasCapacity(); }\n")
+    (ws_env / "app" / "pool.js").write_text(
+        "class Pool { //" + "x" * 3050 + "\n  hasCapacity() {\n    if (this.paused) return false;\n"
+        "    this.stats['calls'] += 1;\n    return this.idle > 0;\n  }\n}\n"
+    )
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    query = "`enqueueJob`?"
+    assert not live.is_low_signal(query) and live.is_low_signal("hi there")
+    result = asyncio.run(tb.workspace_context(query))
+    assert "app/client.js:1:function enqueueJob" in result
+    assert "app/pool.js:3:    if (this.paused) return false;" in result
+    assert "app/pool.js:4:    this.stats['calls'] += 1;" in result
+    assert "app/pool.js:5:    return this.idle > 0;" in result
+
+
+def test_number_qualifying_a_symbol_does_not_hide_its_branch(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "queue.py").write_text(
+        "def choose_lane(count):\n    if count > 450:\n        return expedited()\n    return normal()\n"
+    )
+    (ws_env / "app" / "data").write_text("450 units\n" * 5000)
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    result = asyncio.run(tb.workspace_context("Which lane does choose_lane use above 450 units?"))
+    assert "app/queue.py:3:        return expedited()" in result
+    assert "app/data:" not in result
+
+
+def test_stemmed_passages_find_branch_and_refresh_after_external_edit(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    source = ws_env / "app" / "limits.js"
+    source.write_text("function allocate() {\n  if (allocatingResources && processingJobs) {\n    return 317;\n  }\n}\n")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    async def run():
+        query = "What does the function return when allocation processes use available memory?"
+        assert "app/limits.js:3:    return 317;" in await tb.workspace_context(query)
+        query = "Why does allocating resources depend on free memory?"
+        assert "app/limits.js:3:    return 317;" in await tb.workspace_context(query)
+        assert not a.workspace_lookup_allowed("How much memory is available?", "live")
+        assert not a.workspace_lookup_allowed("Free memory?", "live")
+        source.write_text("function reset() { return null; }\n")
+        assert "app/limits.js:" not in await tb.workspace_context(query)
+        assert not await tb.workspace_context("How much memory is available right now?")
+
+    asyncio.run(run())
+
+
+def test_ranked_context_follows_quoted_resource_key(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "billing.py").write_text("def issue_receipt():\n    return lookup('receipt-paper')\n")
+    (ws_env / "app" / "stock.xml").write_text('<stock>\n  <item key="receipt-paper" width="57"/>\n</stock>\n')
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    result = asyncio.run(tb.workspace_context("What width does `issue_receipt` use?"))
+    assert 'app/stock.xml:2:  <item key="receipt-paper" width="57"/>' in result
+
+
+def test_version_question_about_named_code_is_not_a_public_lookup(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "build.py").write_text("def validateReleaseTag(tag):\n    return tag or 'dev'\n")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    async def run():
+        q = "Which version does validateReleaseTag choose for a blank tag?"
+        assert "app/build.py:2:    return tag or 'dev'" in await tb.workspace_context(q)
+        assert not await tb.workspace_context("Search the web for validateReleaseTag")
+        assert not await tb.workspace_context("Which version did OpenAI release?")
+
+    asyncio.run(run())
+
+
+def test_conditional_request_with_public_cue_uses_local_evidence(ws_env):
+    a = _load_mod("agent", MCP_DIR / "agent.py")
+    (ws_env / "app" / "billing.py").write_text("def delete_invoice():\n    current_invoice = None\n")
+    (ws_env / "app" / "notes").write_text("The latest release of Python\n")
+    tb = a.ToolBox()
+    tb.load_local_mcp(MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+
+    async def run():
+        question = "What happens to the current invoice after the user deletes it?"
+        assert "app/billing.py:2:    current_invoice = None" in await tb.workspace_context(question)
+        question = "Which invoice version does billing use if the current invoice is deleted?"
+        assert "app/billing.py:2:    current_invoice = None" in await tb.workspace_context(question)
+        question = "How does billing list the current invoice version?"
+        assert "app/billing.py:2:    current_invoice = None" in await tb.workspace_context(question)
+        assert not await tb.workspace_context("When was the latest release of Python?")
+
+    asyncio.run(run())
+
+
+def test_ranked_search_follows_named_scope_beyond_initial_blocks(ws_env):
+    m = _load_mod("long_scope_mcp", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    (ws_env / "app" / "parser.py").write_text(
+        "async def parseBundle(\n    raw,\n):\n    def helper():\n        return raw\n"
+        + "    consume_next_record()\n" * 370
+        + "    if invalid_checksum():\n        return quarantine()\n"
+    )
+    result = m.grep("What happens to an invalid checksum in parseBundle?", mode="ranked")
+    assert "app/parser.py:377:        return quarantine()" in result
+
+
+def test_ranked_search_finds_implementation_behind_repeated_labels(ws_env):
+    m = _load_mod("scope_recall", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    (ws_env / "app" / "movies.py").write_text(
+        "class Rental:\n    def extend(self, days):\n        return 3 * days\n"
+    )
+    (ws_env / "app" / "forms.py").write_text(
+        'print("movies rental extend ongoing subscriptions by extra days")\n' * 2100
+    )
+    result = m.grep("How much does it cost to extend rental by extra days for movies with ongoing subscriptions?",
+                    mode="ranked")
+    assert "app/movies.py:3:        return 3 * days" in result
+
+
+def test_ranked_passage_includes_neighbours_across_storage_boundary(ws_env):
+    m = _load_mod("passage_edges", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    (ws_env / "app" / "batch.py").write_text(
+        "# " + "x" * 3068 + "\n@interval(37)\n"
+        "def refresh_inventory():\n    return sync()\n"
+    )
+    result = m.grep("Where is the inventory refresh?", mode="ranked")
+    assert "app/batch.py:2:@interval(37)" in result
+    assert "app/batch.py:3:def refresh_inventory():" in result
+    assert "app/batch.py:4:    return sync()" in result
+
+
+def test_semantic_search_adds_nonliteral_passages_and_rechecks_edits(ws_env, monkeypatch):
+    m = _load_mod("semantic_mcp", MCP_DIR / "mcp.py", env={"AI_WORKSPACE": str(ws_env)})
+    (ws_env / "app" / "note.txt").write_text("Where to send a parcel to the depot\n")
+    policy = ws_env / "app" / "route.py"
+    policy.write_text("def dispatch():\n    return carrier('northern')\n")
+
+    class SemanticIndex:
+        def refresh(self, db):
+            self.db = db
+
+        def nearest(self, request):
+            return [row[0] for row in self.db.execute(
+                "SELECT p.rowid FROM passages p JOIN blocks b ON b.rowid=p.block WHERE b.path='app/route.py'"
+            )]
+
+        @property
+        def scorer(self):
+            return self
+
+        def score(self, request, documents):
+            return [float("dispatch" in text) for text in documents]
+
+    monkeypatch.setattr(m._TEXT_INDEX, "semantic", SemanticIndex())
+    query = "Where to send a parcel to the depot?"
+    assert "app/route.py:2:    return carrier('northern')" in m.grep(query, mode="ranked")
+    policy.write_text("def dispatch():\n    return carrier('southern')\n")
+    result = m.grep(query, mode="ranked")
+    assert "app/route.py:2:    return carrier('southern')" in result and "northern" not in result
 
 
 def test_file_paging_preserves_line_boundaries_and_freshness(ws_env):
