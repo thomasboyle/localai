@@ -1019,8 +1019,6 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       extras.push('-ub', '2048');
     }
   }
-  const planUb = effectiveUb;
-
   // Generic looped-MoE core-first placement: stock -fit ignores loop_count > 1 and
   // aborts when -ot is set, so when a looped MoE model exceeds free VRAM, compute an
   // exact -ot plan that fills VRAM with contiguous looped-core experts first.
@@ -1041,13 +1039,24 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   }
   let loopPlan = null;
   let denseFullGpu = null;
-  let hybridDropSidecarDraft = false;
   if (autoNgl && !userHasOt && ggufInfo && freeVramMib != null && freeVramMib > 0) {
     let fileSizeBytes = opts && opts.fileSizeBytes != null ? Number(opts.fileSizeBytes) : null;
     if (fileSizeBytes == null && modelPath) {
       try { fileSizeBytes = fs.statSync(modelPath).size; } catch { /* ignore */ }
     }
     const sidecarDraftPlanned = Boolean(draftReserveMib > 0 && (draftModelPath || effectiveDraftPath));
+    const blockDraft = sidecarDraftPlanned && !hasExplicitDraftFlag && serverCtx === ctx
+      && rawSpecSetting === 'draft-dspark' && activeSpecTypes.includes('draft-dspark')
+      && !extrasHasFlag(settings.extra_args || [], [
+        '--spec-type', '--spec-draft-n-max', '--draft-max', '--spec-draft-p-min', '--draft-p-min',
+        '--spec-draft-sampling',
+      ]);
+    const inklingResidency = settings.inkling_decode_residency === true && backend === 'vulkan'
+      && settings.flash_attn && settings.parallel_slots === 1 && !mmprojPath && (!effectiveDraftPath || blockDraft)
+      && !extrasHasFlag(settings.extra_args || [], [
+        '-ub', '--ubatch-size', '--op-offload', '--moe-cache-fit', '--moe-cache-mib',
+        '--moe-cache-cpu-share', '--swa-full', '--parallel', '--spec-default',
+      ]);
     loopPlan = planLoopedMoePlacement(ggufInfo, {
       freeVramMib: sidecarDraftPlanned
         ? Math.max(512, freeVramMib - draftReserveMib)
@@ -1055,13 +1064,22 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       ctx,
       ctk,
       ctv,
-      ubatchSize: planUb,
+      ubatchSize: effectiveUb,
+      inklingResidency,
       fitTargetMib,
       fileSizeBytes,
     });
-    // Sidecar draft (dspark/DFlash) on partial GPU offload costs ~10x decode vs ngram-mod alone.
-    if (loopPlan && sidecarDraftPlanned && !hasExplicitDraftFlag) {
-      hybridDropSidecarDraft = true;
+    if (loopPlan?.inklingResidency && blockDraft) {
+      // Keep verification within three rollback slots; longer n-gram drafts would force checkpoints.
+      const stripped = stripExtrasFlags(extras, [
+        '--spec-type', '--spec-draft-n-max', '--spec-ngram-mod-n-match',
+        '--spec-ngram-mod-n-min', '--spec-ngram-mod-n-max',
+      ]);
+      extras.length = 0;
+      extras.push(...stripped, '--spec-type', 'draft-dspark', '--spec-draft-n-max', '3',
+        '--spec-draft-sampling', 'greedy', '--spec-draft-p-min', '0');
+    } else if (loopPlan && sidecarDraftPlanned && !hasExplicitDraftFlag) {
+      // Unbounded sidecars on partial offload can cost ~10x decode vs ngram-mod alone.
       const replanned = stripSidecarDraftFromExtras(extras);
       extras.length = 0;
       extras.push(...replanned);
@@ -1076,7 +1094,8 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         ctx,
         ctk,
         ctv,
-        ubatchSize: planUb,
+        ubatchSize: effectiveUb,
+        inklingResidency,
         fitTargetMib,
         fileSizeBytes,
       });
@@ -1108,10 +1127,13 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       extras.length = 0;
       extras.push(...strippedCache);
     }
-    // Partial MoE offload: op-offload + poll beat --no-op-offload on hybrid decode (see vulkan_decode_profile).
+    // The residency plan requires CPU embedding lookup and the same micro-batch used to size SWA.
+    if (loopPlan.inklingResidency) {
+      extras[extras.indexOf('-ub') + 1] = String(loopPlan.ubatchSize);
+    }
     const strippedOp = stripExtrasFlags(extras, ['--no-op-offload', '--op-offload']);
     extras.length = 0;
-    extras.push(...strippedOp, '--op-offload');
+    extras.push(...strippedOp, loopPlan.inklingResidency ? '--no-op-offload' : '--op-offload');
     if (!extrasHasFlag(extras, ['--poll'])) {
       extras.push('--poll', '100');
     }

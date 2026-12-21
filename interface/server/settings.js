@@ -19,6 +19,7 @@ const DEFAULTS = {
   spec_ctx_reserve: null, // tokens reserved below context_size when draft spec is on (default 128)
   draft_model: null, // optional path to speculative draft GGUF (e.g. Nanbeige4.3-3B-Dflash2-Q4_K_M-shortlist32k.gguf)
   gpu_layers: 'auto', // auto = -ngl auto + -fit (or core-first -ot on looped MoE)
+  inkling_decode_residency: false, // opt-in Vulkan placement after --inkling-residency A/B
   vulkan_device: 'Vulkan0', // Vulkan device name passed via --device (empty or 'auto' lets llama-server decide)
   threads: 8,
   llama_server_path: path.join(

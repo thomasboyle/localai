@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a reduced-vocabulary DFlash2 GGUF using llama.cpp's native `d2t` LM head.
+"""Build a reduced-vocabulary DFlash2 or Inkling DSpark GGUF using llama.cpp's native `d2t` LM head.
 
 Upstream llama.cpp (`src/models/dflash.cpp`) natively supports a reduced draft LM head
 when a DFlash2 GGUF ships two tensors:
@@ -371,7 +371,9 @@ def build_shortlist_gguf(
     vocab_size: int = 32768,
     quant: str = "copy",
 ) -> dict[str, Any]:
-    """Create a DFlash2 GGUF with native `d2t` + shortlisted `output.weight`."""
+    """Create a draft GGUF with native `d2t` and aligned output projections."""
+    if output_path.resolve() in (target_path.resolve(), draft_path.resolve()):
+        raise ValueError("Shortlist output must not replace the target or original draft")
     quant_mode = quant.strip().lower()
     if quant_mode not in ("copy", "q4_0"):
         raise ValueError(f"Unsupported --quant mode: {quant!r} (expected 'copy' or 'q4_0')")
@@ -393,6 +395,35 @@ def build_shortlist_gguf(
         raise ValueError(f"Expected 2D output.weight in {target_path}, got dims={out_tensor['dims']}")
 
     n_embd, n_vocab = int(out_tensor["dims"][0]), int(out_tensor["dims"][1])
+    head_source = tgt
+    draft_tensors = dft["tensors_by_name"]
+    markov_rows: dict[str, int] = {}
+    if "markov_w1.weight" in draft_tensors or "markov_w2.weight" in draft_tensors:
+        # W1 is indexed by the previous *target* token. Only W2 and its bias use draft IDs.
+        if "d2t" in draft_tensors:
+            raise ValueError("DSpark already has a d2t map; use the original full-vocabulary draft")
+        w1 = draft_tensors.get("markov_w1.weight")
+        w2 = draft_tensors.get("markov_w2.weight")
+        # Inkling's shared output can be padded beyond the last addressable token.
+        tokens = tgt["kv"].get("tokenizer.ggml.tokens")
+        if tokens:
+            if len(tokens) > n_vocab:
+                raise ValueError("Target output head is smaller than its vocabulary")
+            n_vocab = len(tokens)
+        if not w1 or not w2 or len(w1["dims"]) != 2 or w1["dims"] != w2["dims"] or w1["dims"][1] != n_vocab:
+            raise ValueError("DSpark requires matching full-vocabulary Markov W1 and W2 matrices")
+        markov_rows["markov_w2.weight"] = tensor_nbytes([w2["dims"][0]], w2["type"])
+        bias = draft_tensors.get("markov_w2.bias")
+        if bias:
+            if bias["dims"] != [n_vocab]:
+                raise ValueError("DSpark Markov bias does not match the target vocabulary")
+            markov_rows["markov_w2.bias"] = tensor_nbytes([1], bias["type"])
+        if "output.weight" in draft_tensors:
+            head_source = dft
+            out_tensor = draft_tensors["output.weight"]
+            if len(out_tensor["dims"]) != 2 or out_tensor["dims"][1] < n_vocab:
+                raise ValueError("DSpark output head does not match the target vocabulary")
+            n_embd = out_tensor["dims"][0]
     src_type = int(out_tensor["type"])
     src_blk_el, src_blk_b = GGML_BLOCK_INFO[src_type]
     src_row_bytes = (n_embd // src_blk_el) * src_blk_b
@@ -427,16 +458,18 @@ def build_shortlist_gguf(
     cur_off = 0
     for t in kept_tensors:
         cur_off = _align_up(cur_off, alignment)
+        row_bytes = markov_rows.get(t["name"])
+        nbytes = row_bytes * len(ids) if row_bytes else t["nbytes"]
         new_tensors.append({
             "name": t["name"],
-            "dims": t["dims"],
+            "dims": [*t["dims"][:-1], len(ids)] if row_bytes else t["dims"],
             "type": t["type"],
             "offset": cur_off,
-            "nbytes": t["nbytes"],
-            "source": "draft",
+            "nbytes": nbytes,
+            "source": "markov" if row_bytes else "draft",
             "src_offset": dft["data_start"] + t["offset"],
         })
-        cur_off += t["nbytes"]
+        cur_off += nbytes
 
     cur_off = _align_up(cur_off, alignment)
     new_tensors.append({
@@ -457,7 +490,7 @@ def build_shortlist_gguf(
         "type": dst_type,
         "offset": cur_off,
         "nbytes": out_nbytes,
-        "source": "target_output",
+        "source": "output",
     })
     cur_off += out_nbytes
 
@@ -480,9 +513,9 @@ def build_shortlist_gguf(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
 
-    tgt_out_base = tgt["data_start"] + out_tensor["offset"]
+    head_base = head_source["data_start"] + out_tensor["offset"]
     try:
-        with open(dft["path"], "rb") as f_dft, open(tgt["path"], "rb") as f_tgt, open(tmp_path, "wb") as f_out:
+        with open(dft["path"], "rb") as f_dft, open(head_source["path"], "rb") as f_head, open(tmp_path, "wb") as f_out:
             f_out.write(header)
             written_rel = 0
 
@@ -502,13 +535,19 @@ def build_shortlist_gguf(
                         f_out.write(chunk)
                         rem -= len(chunk)
                     written_rel += t["nbytes"]
+                elif t["source"] == "markov":
+                    row_bytes = markov_rows[t["name"]]
+                    for tid in ids:
+                        f_dft.seek(t["src_offset"] + tid * row_bytes)
+                        f_out.write(_read_exact(f_dft, row_bytes))
+                    written_rel += t["nbytes"]
                 elif t["source"] == "d2t":
                     f_out.write(d2t_bytes)
                     written_rel += len(d2t_bytes)
-                elif t["source"] == "target_output":
+                elif t["source"] == "output":
                     for tid in ids:
-                        f_tgt.seek(tgt_out_base + tid * src_row_bytes)
-                        raw_row = _read_exact(f_tgt, src_row_bytes)
+                        f_head.seek(head_base + tid * src_row_bytes)
+                        raw_row = _read_exact(f_head, src_row_bytes)
                         if dst_type == src_type:
                             f_out.write(raw_row)
                         else:
@@ -540,10 +579,10 @@ def build_shortlist_gguf(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Pack a native llama.cpp `d2t` reduced-vocab LM head into a DFlash2 GGUF."
+        description="Pack a native llama.cpp `d2t` reduced-vocab LM head into a DFlash2 or DSpark GGUF."
     )
     ap.add_argument("--target", required=True, help="Path to target GGUF (e.g. Nanbeige4.3-3B-Q6_K.gguf)")
-    ap.add_argument("--draft", required=True, help="Path to DFlash2 GGUF (e.g. Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf)")
+    ap.add_argument("--draft", required=True, help="Path to full-vocabulary DFlash2 or DSpark GGUF")
     ap.add_argument("--output", help="Output GGUF path (default: <draft>-shortlist<K>k.gguf)")
     ap.add_argument("--vocab-size", type=int, default=32768, help="Shortlist vocab size K (default: 32768)")
     ap.add_argument("--quant", choices=("copy", "q4_0"), default="copy",

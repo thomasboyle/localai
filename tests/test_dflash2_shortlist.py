@@ -130,3 +130,32 @@ def test_shortlist_copy_and_q4_0_roundtrip(tmp_path: Path) -> None:
     assert summary_q4["dst_type"] == bds.GGML_TYPE_Q4_0
     parsed_q4 = bds.parse_gguf(out_q4)
     assert parsed_q4["tensors_by_name"]["output.weight"]["nbytes"] == 8 * (2 * 18)
+
+
+def test_dspark_keeps_target_w1_and_shortlists_markov_and_head_together(tmp_path: Path) -> None:
+    target, draft, out = (tmp_path / name for name in ("target.gguf", "dspark.gguf", "short.gguf"))
+    tokens = struct.pack("<IQ", bds.GGUF_TYPE_STRING, 10) + b"".join(_pack_str(f"tok{i}") for i in range(10))
+    kvs = [("tokenizer.ggml.eos_token_id", bds.GGUF_TYPE_UINT32, struct.pack("<I", 9)),
+           ("tokenizer.ggml.tokens", bds.GGUF_TYPE_ARRAY, tokens)]
+    _write_synthetic_gguf(target, kvs, [("output.weight", [2, 12], bds.GGML_TYPE_F32, bytes(96))])
+    rows = struct.pack("<20f", *range(20))
+    _write_synthetic_gguf(draft, [], [
+        ("markov_w1.weight", [2, 10], bds.GGML_TYPE_F32, rows),
+        ("markov_w2.weight", [2, 10], bds.GGML_TYPE_F32, rows),
+        ("markov_w2.bias", [10], bds.GGML_TYPE_F32, struct.pack("<10f", *range(10))),
+        ("output.weight", [2, 10], bds.GGML_TYPE_F32, rows),
+    ])
+    bds.build_shortlist_gguf(target, draft, out, vocab_size=3)
+    meta = bds.parse_gguf(out)
+    with out.open("rb") as f:
+        def read(name: str, shape: list[int]) -> bytes:
+            tensor = meta["tensors_by_name"][name]
+            assert tensor["dims"] == shape
+            f.seek(meta["data_start"] + tensor["offset"])
+            return f.read(tensor["nbytes"])
+
+        assert read("d2t", [3]) == struct.pack("<3q", 0, 1, 9)
+        assert read("markov_w1.weight", [2, 10]) == rows
+        assert read("markov_w2.bias", [3]) == struct.pack("<3f", 0, 1, 9)
+        for name in ("markov_w2.weight", "output.weight"):
+            assert read(name, [2, 3]) == rows[:16] + rows[-8:]

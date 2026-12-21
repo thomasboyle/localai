@@ -244,6 +244,8 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
         let mtpBytes = 0;
         let routedExpertsBytes = 0;
         const perLayerExpertBytes = {};
+        const downBytes = {};
+        let canSplit = arch === 'inkling2_loop';
         let parsedTensors = 0;
         for (let i = 0; i < nTensors; i++) {
           const tname = readStr();
@@ -260,6 +262,7 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
           o += 8; // tensor data offset
           const ti = GGML_TYPE_SIZES[ttype];
           const bytes = ti ? Math.ceil(nElems / ti[0]) * ti[1] : 0;
+          if (!bytes) canSplit = false;
           totalTensorBytes += bytes;
           parsedTensors++;
           const low = tname.toLowerCase();
@@ -271,6 +274,14 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
             outputHeadBytes += bytes;
           } else if (low.includes('_exps') || low.includes('.experts.')) {
             routedExpertsBytes += bytes;
+            if (canSplit) {
+              const projection = /^blk\.(\d+)\.ffn_(gate_up|gate|up|down)_exps\./.exec(tname);
+              if (!projection) canSplit = false;
+              else if (projection[2] === 'down') {
+                const layer = projection[1];
+                downBytes[layer] = (downBytes[layer] || 0) + bytes;
+              }
+            }
             const lm = /^blk\.(\d+)\./i.exec(tname);
             if (lm) {
               const li = Number(lm[1]);
@@ -294,6 +305,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
             routedExpertsMib: mib(routedExpertsBytes),
             perLayerExpertMib,
           };
+          if (canSplit) {
+            tensorLayout.perLayerDownMib = Object.fromEntries(Object.entries(downBytes).map(([i, bytes]) => [i, mib(bytes)]));
+          }
         }
       } catch {
         // Synthetic or truncated header without tensor descriptors: keep KV metadata only.
@@ -419,6 +433,21 @@ function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
   return Math.round((k + v) / (1024 * 1024));
 }
 
+function supportsInklingResidency(meta) {
+  const layout = meta.tensorLayout;
+  if (meta.architecture !== 'inkling2_loop' || meta.layers !== 24
+    || meta.loopStart !== 6 || meta.loopEnd !== 18 || meta.loopCount !== 3
+    || meta.expertCount !== 128 || meta.expertUsed !== 8 || meta.embeddingLength !== 2304
+    || meta.slidingWindow !== 1024 || meta.keyLength !== 128 || meta.valueLength !== 128
+    || !layout?.hasSeparateOutputHead || !layout.embeddingMib || !layout.perLayerDownMib) return false;
+  for (let i = 0; i < meta.layers; i++) {
+    const heads = Array.isArray(meta.headCountKv) ? meta.headCountKv[i] : meta.headCountKv;
+    const down = layout.perLayerDownMib[i];
+    if (heads !== 8 || !(down > 0 && down < layout.perLayerExpertMib[i])) return false;
+  }
+  return true;
+}
+
 /**
  * Plan core-first GPU expert placement for any looped MoE GGUF (loopCount > 1)
  * whose full weights exceed free VRAM. Looped core layers execute `loopCount`x
@@ -442,12 +471,17 @@ function planLoopedMoePlacement(meta, opts = {}) {
   const ctx = Number(opts.ctx) || 8192;
   const ctk = opts.ctk || 'f16';
   const ctv = opts.ctv || 'f16';
-  const ubatchSize = Number(opts.ubatchSize) || 512;
+  const layout = meta.tensorLayout;
+  const inklingResidency = opts.inklingResidency === true && ctk === 'f16' && ctv === 'f16'
+    && supportsInklingResidency(meta);
+  const ubatchSize = inklingResidency ? 256 : Number(opts.ubatchSize) || 512;
   const fitTargetMib = Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 256;
-  const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
+  // Inkling Mini: 8 full + 40 windowed virtual layers, 4 KiB/cell and 15 MiB recurrent state.
+  const kvMib = inklingResidency
+    ? 15 + (8 * Math.ceil(ctx / 256) * 256 + 40 * (meta.slidingWindow + ubatchSize)) / 256
+    : estimateKvMib(meta, ctx, ctk, ctv) || Math.round(ctx / 16);
   const computeAndDriverMib = Math.round(380 + (Math.min(2048, ubatchSize) / 512) * 50);
 
-  const layout = meta.tensorLayout;
   let denseNonEmbMib;
   let embeddingMib;
   let hasSeparateOutputHead;
@@ -497,27 +531,39 @@ function planLoopedMoePlacement(meta, opts = {}) {
 
   const withEmb = packCoreCount(baseBudgetWithEmb);
   const withoutEmb = (hasSeparateOutputHead && embeddingMib > 0) ? packCoreCount(baseBudgetNoEmb) : withEmb;
-  // Keep token_embd on GPU. Moving it to CPU to buy one more expert layer under-counts
-  // the ubatch buffer, then --op-offload copies the whole matrix over PCIe every step
-  // and the extra layer sits in the WDDM spill zone (measured ~32 t/s prefill, ~1.8 t/s decode).
-  // Drop the embedding only when that is the difference between some core layers and none.
+  // Only trade the embedding for hot weights when --no-op-offload keeps the row lookup on CPU,
+  // or as a last resort when no core layer would otherwise fit.
   const offloadEmbeddingToCpu = hasSeparateOutputHead && embeddingMib > 0
-    && withEmb.count === 0 && withoutEmb.count > 0;
+    && (inklingResidency || (withEmb.count === 0 && withoutEmb.count > 0));
   const chosen = offloadEmbeddingToCpu ? withoutEmb : withEmb;
   if (chosen.count <= 0) return null;
 
   const coreLayersGpu = [];
   for (let i = loopStart; i < loopStart + chosen.count; i++) coreLayersGpu.push(i);
   const gpuSet = new Set(coreLayersGpu);
+  const overrides = [];
+  if (offloadEmbeddingToCpu) {
+    overrides.push('^token_embd\\.weight$=CPU');
+  }
+  // Split at most one bank, between the gated activation and down projection.
+  // Keep gate/up together and place each projection's scales with its weights.
+  const edge = loopStart + chosen.count;
+  if (inklingResidency && edge < loopEnd) {
+    const remaining = baseBudgetNoEmb - chosen.used;
+    const down = layout.perLayerDownMib[edge];
+    const gateUp = perLayerMib(edge) - down;
+    const keepGateUp = gateUp <= remaining && (gateUp >= down || down > remaining);
+    if (keepGateUp || down <= remaining) {
+      gpuSet.add(edge);
+      chosen.used += keepGateUp ? gateUp : down;
+      overrides.push(`^blk\\.${edge}\\.ffn_${keepGateUp ? 'down' : '(gate_up|gate|up)'}_exps\\.=CPU`);
+    }
+  }
   const cpuExpertLayers = [];
   for (let i = 0; i < meta.layers; i++) {
     if (!gpuSet.has(i)) cpuExpertLayers.push(i);
   }
 
-  const overrides = [];
-  if (offloadEmbeddingToCpu) {
-    overrides.push('^token_embd\\.weight$=CPU');
-  }
   if (cpuExpertLayers.length > 0) {
     overrides.push(`^blk\\.(${cpuExpertLayers.join('|')})\\.ffn_.*_exps\\.=CPU`);
   }
@@ -532,6 +578,8 @@ function planLoopedMoePlacement(meta, opts = {}) {
     loopCount: meta.loopCount,
     coreLayersGpu,
     cpuExpertLayers,
+    inklingResidency,
+    ubatchSize,
     offloadEmbeddingToCpu,
     overrides,
     kvMib,

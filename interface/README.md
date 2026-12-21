@@ -52,10 +52,10 @@ to `llama.cpp\build-vulkan\bin\Release\llama-server.exe`.
 - **Auto offload**: With **GPU offload** set to `auto`, LocalAI passes `-ngl auto -fit on -fitt 256 -ub 512`
   so `llama-server` maximizes GPU weight placement without splitting prompts across CPU-offloaded MoE
   layers, and automatically adds `--load-mode none --no-op-offload` for MoE models.
-- **Looped MoE core-first placement**: For any looped MoE GGUF (`loop.count > 1`) whose weights exceed
-  free VRAM, LocalAI reads the GGUF header and tensor layout to pin 1× outer routed experts (and untied
-  `token_embd.weight` when it frees room for an extra core layer) to `CPU` via `-ot`, packing contiguous
-  looped-core (`loop.count`×) expert layers into VRAM first.
+- **Looped MoE core-first placement**: For a partially looped MoE GGUF whose weights exceed free VRAM,
+  LocalAI uses `-ot` to keep contiguous, repeatedly used expert banks on GPU first. The default hybrid
+  launch favors prefill (`-ub 2048 --op-offload`) and keeps the input embedding on GPU unless no core
+  bank would fit.
 - **KV cache type**: Defaults to matched `-ctk f16 -ctv f16` (fastest decode on Vulkan FlashAttention when
   the model fits in VRAM). Switch **Customize > KV cache type** to `Q8_0` (`-ctk q8_0 -ctv q8_0`) when a
   model is tight on VRAM and halving KV unlocks an extra GPU layer/expert; the model picker's VRAM fit
@@ -70,6 +70,58 @@ to `llama.cpp\build-vulkan\bin\Release\llama-server.exe`.
   `--quick` / `--full` / `--live-only`) to collect hardware/Vulkan capabilities, GGUF active
   bytes/token, live GPU clocks/utilization, controlled A/B launch variants, and context-depth
   scaling into `interface/data/vulkan_decode_profile.md` and `.json`.
+
+### Inkling 2 Mini Q4: experimental decode residency
+
+With the UI server unloaded, run from the repository root on the Vulkan machine (Node and `nvidia-smi`
+required). Use auto GPU layers, one slot, Flash Attention, F16 K/V, no draft or projector, and no
+manual placement, micro-batch or MoE cache overrides.
+
+```powershell
+python scripts/profile_vulkan_decode.py --inkling-residency --model models/Inkling-2-Mini-UD-Q4_K_M.gguf --tokens 512
+```
+
+This compares the normal launch against `-ub 256 --no-op-offload`. The candidate keeps the untied
+input embedding on CPU for row lookups and the output head on GPU. After filling whole loop banks,
+it fits either gate/up together or down from one additional bank, including its scales. It changes
+neither weights, routing, context length nor cache precision. Prefill can slow down, and the split
+adds an activation transfer. Different CPU/GPU rounding can change generated text.
+
+The command does not change settings. It exits nonzero unless both greedy prose and code probes
+produce matching visible text and reasoning, both decode faster, effective context matches, and GPU
+model allocation increases. If only reasoning was generated, increase `--tokens`. Repeat on an idle
+card and check representative workloads before setting `"inkling_decode_residency": true` in
+`interface/data/settings.json` and reloading. The checks cover the probes, not all prompts. Leave
+the setting off (default) if results diverge or speed gains do not repeat.
+
+#### Testing a further 2x with DSpark
+
+This optional experiment requires a matching Inkling 2 Mini DSpark GGUF and a recent Vulkan
+`llama-server` with DSpark support. The target GGUF alone is enough for the residency test above,
+not this one. Substitute your filenames:
+
+```powershell
+$target = "models/Inkling-2-Mini-UD-Q4_K_M.gguf"
+$draft = "models/dspark-Inkling-2-Mini-Q8_0.gguf"
+$compact = "models/dspark-Inkling-2-Mini-shortlist32k.gguf"
+python scripts/build_dflash2_shortlist.py --target $target --draft $draft --output $compact --vocab-size 32768 --quant copy
+python scripts/profile_vulkan_decode.py --inkling-residency --model $target --draft-model $compact --tokens 512
+```
+
+The optional conversion copies matching rows from the draft output head (or the shared target head),
+Markov W2 and its optional bias. W1 still accepts every target token. If the draft already contains
+a `d2t` map, skip conversion and pass it directly. A shortlist reduces draft work but can lower
+acceptance; a headless draft also needs space for its new head. Compare the original draft too.
+
+This runs **three** launches: normal, residency alone, and residency with up to three greedy proposals
+verified together by the full target. It reserves draft memory before packing experts. Success requires
+identical greedy output and effective context across all three, recorded draft acceptances, and at least
+**2x server-reported decode tok/s on both probes against both baselines**. This is a threshold, not a
+predicted speedup. Neither the conversion nor the profiler activates a draft in the UI. Only after
+validation, set `inkling_decode_residency` to `true`, `draft_model` to the verified absolute path,
+`spec_decode` to `"draft-dspark"`, and `spec_ctx_reserve` to `0`. Reload and check near-full context
+before relying on the zero reserve. To revert, clear `draft_model`, set `spec_decode` to `"none"`
+and restore `spec_ctx_reserve` to `null`.
 
 ## Notes
 

@@ -335,12 +335,12 @@ def test_run_decode_probe_against_mock_sse_server() -> None:
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length)
+            prompt = json.loads(self.rfile.read(length))["messages"][0]["content"]
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             chunks = [
-                {"choices": [{"delta": {"content": "hello"}}]},
+                {"choices": [{"delta": {"content": "hello", "reasoning_content": prompt}}]},
                 {"choices": [{"delta": {"content": " world"}}]},
                 {
                     "choices": [{"delta": {"content": "!"}, "finish_reason": "stop"}],
@@ -374,9 +374,35 @@ def test_run_decode_probe_against_mock_sse_server() -> None:
         assert res["stream_chunks"] == 3
         assert res["itl_ms"] is not None
         assert res["itl_ms"]["p50"] >= 0.0
+        changed = pvd.run_decode_probe(port, "same length", max_tokens=16)
+        assert res["content_chars"] == changed["content_chars"]
+        assert res["reasoning_chars"] == changed["reasoning_chars"]
+        assert res["output_sha256"] != changed["output_sha256"]
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_inkling_residency_requires_exact_outputs_and_measured_gains() -> None:
+    probe = {"output_sha256": "abc", "content_chars": 4, "finish_reason": "stop", "server_decode_tok_s": 10}
+    faster = {**probe, "server_decode_tok_s": 11}
+    base = {"prose_probe": probe, "code_probe": probe, "n_ctx_actual": 8192, "log_runtime": {"gpu_model_mib": 5000}}
+    candidate = {**base, "prose_probe": faster, "code_probe": faster, "log_runtime": {"gpu_model_mib": 5450}}
+    assert not pvd.check_inkling_residency(base, candidate)
+    for change in ({"output_sha256": "def"}, {"content_chars": 0}, {"error": "timeout"},
+                   {"finish_reason": None}, {"server_decode_tok_s": 10}):
+        assert pvd.check_inkling_residency(base, {**candidate, "code_probe": {**faster, **change}})
+    assert pvd.check_inkling_residency(base, {**candidate, "log_runtime": base["log_runtime"]})
+    assert pvd.check_inkling_residency(base, {**candidate, "n_ctx_actual": 4096})
+
+    twice = {**probe, "server_decode_tok_s": 22}
+    blocks = {**base, "prose_probe": twice, "code_probe": twice,
+              "metrics": {"llamacpp:spec_decode_num_accepted_tokens_total": 30}}
+    assert not pvd.check_inkling_residency(base, blocks, candidate)
+    for change in ({"server_decode_tok_s": 21.999}, {"output_sha256": "def"},
+                   {"server_decode_tok_s": None, "decode_tok_s": 40}):
+        assert pvd.check_inkling_residency(base, {**blocks, "prose_probe": {**twice, **change}}, candidate)
+    assert pvd.check_inkling_residency(base, {**blocks, "metrics": {}}, candidate)
 
 
 def test_cli_live_only_end_to_end(tmp_path: Path) -> None:

@@ -547,16 +547,14 @@ describe('llama Vulkan launch environment & args', () => {
     );
   });
 
-  it('reads GGUF header metadata and array-valued head_count while skipping tokenizer arrays', () => {
-    const packStr = (s) => {
-      const b = Buffer.from(s, 'utf8');
-      const len = Buffer.alloc(8);
-      len.writeBigUInt64LE(BigInt(b.length), 0);
-      return Buffer.concat([len, b]);
-    };
-    const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); return b; };
-    const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); return b; };
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); return b; };
+  const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); return b; };
+  const packStr = (s) => {
+    const b = Buffer.from(s, 'utf8');
+    return Buffer.concat([u64(b.length), b]);
+  };
 
+  it('reads GGUF header metadata and array-valued head_count while skipping tokenizer arrays', () => {
     const chunks = [
       Buffer.from('GGUF', 'utf8'),
       u32(3), u64(3), u64(3), // version=3, 3 tensors, 3 KVs
@@ -601,6 +599,90 @@ describe('llama Vulkan launch environment & args', () => {
       assert.ok(moeMeta.tensorLayout);
       assert.equal(moeMeta.tensorLayout.hasSeparateOutputHead, true);
       assert.equal(moeMeta.tensorLayout.perLayerExpertMib[1], 4.5);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('packs one extra Inkling projection only when the decode budget and launch support it', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-inkling-'));
+    try {
+      // Reconstruct Inkling Mini's mixed-quant header without allocating its 15 GiB payload.
+      const arch = 'inkling2_loop';
+      const fields = {
+        block_count: 24, embedding_length: 2304, expert_count: 128, expert_used_count: 8,
+        'attention.head_count': 24, 'attention.head_count_kv': 8, 'attention.key_length': 128,
+        'attention.value_length': 128, 'attention.sliding_window': 1024,
+        'loop.start': 6, 'loop.end': 18, 'loop.count': 3,
+      };
+      const tensor = (name, dims, type) => Buffer.concat([
+        packStr(name), u32(dims.length), ...dims.map(u64), u32(type), u64(0),
+      ]);
+      const tensors = [
+        tensor('token_embd.weight', [2304, 201024], 8),
+        tensor('output.weight', [2304, 201024], 8),
+        tensor('other.weight', [797 * 256 * 1024], 0),
+      ];
+      for (let i = 0; i < 24; i++) {
+        tensors.push(tensor(`blk.${i}.ffn_gate_up_exps.weight`, [2304, 2304, 128], i < 20 ? 40 : 13));
+        tensors.push(tensor(`blk.${i}.ffn_down_exps.weight`, [1152, 2304, 128], i < 20 ? 40 : 8));
+        tensors.push(tensor(`blk.${i}.ffn_down_exps.scale`, [128], 0));
+      }
+      const model = path.join(tmp, 'inkling.gguf');
+      fs.writeFileSync(model, Buffer.concat([
+        Buffer.from('GGUF'), u32(3), u64(tensors.length), u64(Object.keys(fields).length + 1),
+        packStr('general.architecture'), u32(8), packStr(arch),
+        ...Object.entries(fields).flatMap(([k, v]) => [packStr(`${arch}.${k}`), u32(4), u32(v)]),
+        ...tensors,
+      ]));
+      const inkling = ggufMeta.readGgufMeta(model);
+      const opts = { freeVramMib: 6756, ctx: 8192, ubatchSize: 2048 };
+      const baseline = ggufMeta.planLoopedMoePlacement(inkling, opts);
+      const plan = ggufMeta.planLoopedMoePlacement(inkling, { ...opts, inklingResidency: true });
+      assert.equal(baseline.coreLayersGpu.length, 6);
+      assert.equal(plan.coreLayersGpu.length, 7);
+      assert.equal(plan.kvMib, 471);
+      assert.ok(plan.projectedGpuMib + 256 <= opts.freeVramMib);
+      const launch = (freeVramMib, settings = {}) => llama.buildArgs(
+        { ...DEFAULTS, inkling_decode_residency: true, ...settings }, model, null, { freeVramMib },
+      );
+      const args = launch(6756);
+      assert.equal(args[args.indexOf('-ub') + 1], '256');
+      assert.equal(args[args.indexOf('-c') + 1], '8192');
+      assert.ok(args.includes('--no-op-offload') && !args.includes('--op-offload'));
+      assert.equal(args[args.indexOf('-ctk') + 1], 'f16');
+      assert.equal(args[args.indexOf('-ctv') + 1], 'f16');
+      const onCpu = (argv, name) => argv[argv.indexOf('-ot') + 1].split(',')
+        .some((rule) => new RegExp(rule.split('=')[0]).test(name));
+      assert.ok(onCpu(args, 'token_embd.weight'));
+      assert.ok(!onCpu(args, 'output.weight'));
+      for (const [free, gateCpu, downCpu] of [[6756, false, true], [6550, true, false], [6400, true, true]]) {
+        const argv = launch(free);
+        assert.equal(onCpu(argv, 'blk.13.ffn_gate_up_exps.weight'), gateCpu);
+        assert.equal(onCpu(argv, 'blk.13.ffn_down_exps.weight'), downCpu);
+        assert.equal(onCpu(argv, 'blk.13.ffn_down_exps.scale'), downCpu);
+        assert.ok(onCpu(argv, 'blk.14.ffn_gate_up_exps.weight'));
+        assert.ok(!onCpu(argv, 'blk.12.ffn_down_exps.weight'));
+      }
+      for (const settings of [{ inkling_decode_residency: false }, { kv_cache_type: 'q8_0' },
+        { llama_server_path: '/build-cuda/llama-server' }, { parallel_slots: 2 }]) {
+        assert.ok(launch(6756, settings).includes('--op-offload'));
+      }
+      const draft = path.join(tmp, 'dspark-Inkling-2-Mini-shortlist32k.gguf');
+      const blocks = (enabled) => llama.buildArgs(
+        { ...DEFAULTS, inkling_decode_residency: enabled, spec_decode: 'draft-dspark', draft_model: draft, spec_ctx_reserve: 0 },
+        path.join(tmp, 'Inkling-2-Mini-UD-Q4_K_M.gguf'), null,
+        { meta: inkling, freeVramMib: 6756, draftFileSizeBytes: 400 * 1024 * 1024 },
+      );
+      const dspark = blocks(true);
+      assert.equal(dspark[dspark.indexOf('-md') + 1], draft);
+      assert.equal(dspark[dspark.indexOf('--spec-type') + 1], 'draft-dspark');
+      assert.equal(dspark[dspark.indexOf('--spec-draft-n-max') + 1], '3');
+      assert.equal(dspark[dspark.indexOf('-c') + 1], '8192');
+      assert.ok(dspark.includes('--no-op-offload'));
+      assert.ok(!dspark.some((a) => a.includes('ngram-mod')));
+      assert.ok(onCpu(dspark, 'blk.12.ffn_down_exps.weight'), 'reserve the draft before packing experts');
+      assert.ok(!blocks(false).includes('-md'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

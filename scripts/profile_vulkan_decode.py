@@ -21,6 +21,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import math
@@ -1296,8 +1297,8 @@ def run_decode_probe(
     timings: dict[str, Any] = {}
     usage: dict[str, Any] = {}
     finish_reason: str | None = None
-    content_chars = 0
-    reasoning_chars = 0
+    content: list[str] = []
+    reasoning: list[str] = []
     error: str | None = None
 
     t_start = time.perf_counter()
@@ -1329,8 +1330,9 @@ def run_decode_probe(
                     break
                 try:
                     obj = json.loads(data)
-                except Exception:
-                    continue
+                except json.JSONDecodeError as exc:
+                    error = f"Invalid completion stream: {exc}"
+                    break
                 if obj.get("error"):
                     error = str(obj["error"])
                     break
@@ -1348,8 +1350,8 @@ def run_decode_probe(
                     r = delta.get("reasoning_content") or ""
                     if c or r:
                         token_times.append(time.perf_counter())
-                        content_chars += len(c)
-                        reasoning_chars += len(r)
+                        content.append(c)
+                        reasoning.append(r)
     except Exception as exc:
         error = str(exc)
     finally:
@@ -1374,9 +1376,13 @@ def run_decode_probe(
     burst_frac = (sum(1 for x in itls_ms if x < 2.0) / len(itls_ms)) if itls_ms else 0.0
     stall_count = sum(1 for x in itls_ms if p50 > 0 and x > max(40.0, p50 * 3.0))
 
+    # Compare both channels independently of SSE chunk boundaries, without storing prompt responses.
+    text = "".join(content)
+    thought = "".join(reasoning)
     return {
         "error": error,
         "finish_reason": finish_reason,
+        "output_sha256": hashlib.sha256(json.dumps([text, thought]).encode()).hexdigest(),
         "wall_ms": round((t_end - t_start) * 1000.0, 1),
         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
         "prompt_n": timings.get("prompt_n"),
@@ -1386,9 +1392,10 @@ def run_decode_probe(
         "predicted_n": pred_n,
         "predicted_ms": round(float(pred_ms), 1) if pred_ms is not None else None,
         "decode_tok_s": round(float(pred_tps), 2) if pred_tps is not None else None,
+        "server_decode_tok_s": timings.get("predicted_per_second"),
         "stream_chunks": len(token_times),
-        "content_chars": content_chars,
-        "reasoning_chars": reasoning_chars,
+        "content_chars": len(text),
+        "reasoning_chars": len(thought),
         "itl_ms": {
             "min": round(itls_sorted[0], 2),
             "p10": round(_percentile(itls_sorted, 0.10), 2),
@@ -2056,6 +2063,40 @@ def run_depth_sweep(
 # Bottleneck Analyzer & Markdown Report Renderer
 # ---------------------------------------------------------------------------
 
+def check_inkling_residency(
+    baseline: dict[str, Any], candidate: dict[str, Any], resident: dict[str, Any] | None = None,
+) -> list[str]:
+    failures = []
+    runs = [baseline, candidate] if resident is None else [baseline, candidate, resident]
+    if any(run.get("error") for run in runs):
+        return ["Server launch failed; no valid A/B comparison."]
+    if not baseline.get("n_ctx_actual") or len({run.get("n_ctx_actual") for run in runs}) != 1:
+        failures.append("Missing or different effective context sizes.")
+    if resident is None:
+        before = (baseline.get("log_runtime") or {}).get("gpu_model_mib")
+        after = (candidate.get("log_runtime") or {}).get("gpu_model_mib")
+        if not before or not after or after <= before:
+            failures.append("No measured increase in GPU model weights.")
+    elif not (candidate.get("metrics") or {}).get("llamacpp:spec_decode_num_accepted_tokens_total"):
+        failures.append("No verified draft acceptances reported.")
+    for key in ("prose_probe", "code_probe"):
+        probes = [run.get(key) or {} for run in runs]
+        if any(p.get("error") or not p.get("content_chars") or not p.get("output_sha256")
+               or p.get("finish_reason") not in ("stop", "length") for p in probes):
+            failures.append(f"{key}: incomplete or missing visible output; try increasing --tokens.")
+        elif len({(p["output_sha256"], p["finish_reason"]) for p in probes}) != 1:
+            failures.append(f"{key}: greedy content, reasoning or finish reason changed.")
+        # One speculative SSE event can contain several tokens. Never time chunks as tokens.
+        rates = [p.get("server_decode_tok_s") for p in probes]
+        if not all(isinstance(r, (int, float)) and math.isfinite(r) and r > 0 for r in rates):
+            failures.append(f"{key}: missing server decode timing.")
+        elif resident is not None and rates[1] < 2 * max(rates[0], rates[2]):
+            failures.append(f"{key}: {rates[1] / rates[2]:.4f}x vs residency; need 2x vs both baselines.")
+        elif rates[1] <= rates[0]:
+            failures.append(f"{key}: no measured decode gain.")
+    return failures
+
+
 def analyze_bottlenecks(report: dict[str, Any]) -> list[str]:
     """Produce concise, data-backed root-cause findings from the profile."""
     findings: list[str] = []
@@ -2344,7 +2385,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
 def _resolve_model_path(args_model: str | None, settings: dict[str, Any]) -> str | None:
     if args_model:
-        return args_model
+        # Managed servers run from the binary's directory, not the caller's working directory.
+        return str(Path(args_model).resolve())
     for key in ("selected_model", "default_model"):
         cand = settings.get(key)
         if cand and Path(cand).exists():
@@ -2374,11 +2416,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quick", action="store_true", help="Run only the 5 core A/B variants (faster)")
     ap.add_argument("--full", action="store_true", help="Run extended A/B matrix including -fa off, --load-mode none, and MTP")
     ap.add_argument("--variants", help="Comma-separated subset of variant names to run")
+    ap.add_argument("--inkling-residency", action="store_true", help="Check Inkling residency, optionally testing --draft-model DSpark for 2x decode")
     ap.add_argument("--no-depth-sweep", action="store_true", help="Skip context-depth scaling sweep")
     ap.add_argument("--out-dir", help=f"Output directory for JSON/MD reports (default: {DATA_DIR})")
     args = ap.parse_args(argv)
+    if args.inkling_residency and (args.live_only or args.variants or args.quick or args.full):
+        ap.error("--inkling-residency is a standalone A/B run")
 
     settings = load_localai_settings()
+    residency_failures: list[str] = []
     if args.ctx:
         settings["context_size"] = args.ctx
 
@@ -2460,20 +2506,45 @@ def main(argv: list[str] | None = None) -> int:
         bench_port = _find_free_port(args.bench_port)
         mode = "full" if args.full else ("quick" if args.quick else "standard")
         free_vram_mib = (hw.get("nvidia_smi") or {}).get("vram_free_mib")
+        if args.inkling_residency:
+            mode = "inkling-residency"
+            settings.update(inkling_decode_residency=False, llama_server_path=server_path)
+            if args.draft_model:
+                settings.update(draft_model=None, spec_decode="none")
         base_args = build_base_args(settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
-        q8_settings = {**settings, "kv_cache_type": "q8_0"}
-        q8_base_args = build_base_args(q8_settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
-        only = args.variants.split(",") if args.variants else None
-        backend = _infer_backend(server_path)
-        variants = build_variant_matrix(
-            base_args,
-            model_info,
-            mode=mode,
-            only_names=only,
-            q8_base_args=q8_base_args,
-            backend=backend,
-            draft_model=args.draft_model or settings.get("draft_model"),
-        )
+        if args.inkling_residency:
+            candidate = build_base_args({**settings, "inkling_decode_residency": True}, model_path, bench_port,
+                                        mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
+            if "-ot" not in base_args or "-ot" not in candidate or "--no-op-offload" not in candidate or candidate == base_args:
+                ap.error("No distinct Inkling placement. Check Node, free VRAM, Vulkan, F16 KV, auto offload and overrides.")
+            variants = build_variant_matrix(base_args, model_info, only_names=["current_defaults"])
+            variants.append({**variants[0], "name": "inkling_residency", "args": candidate,
+                             "description": "CPU embedding lookup + projection packing"})
+            if args.draft_model:
+                draft = Path(args.draft_model).resolve()
+                if not draft.is_file() or "dspark" not in draft.name.lower():
+                    ap.error("Expected an Inkling DSpark GGUF for --draft-model")
+                block_settings = {**settings, "inkling_decode_residency": True, "draft_model": str(draft),
+                                  "spec_decode": "draft-dspark", "spec_ctx_reserve": 0}
+                block = build_base_args(block_settings, model_path, bench_port, free_vram_mib=free_vram_mib)
+                if ("-md" not in block or block[block.index("-md") + 1] != str(draft)
+                        or "draft-dspark" not in block or "-ot" not in block or "--no-op-offload" not in block
+                        or "--spec-type" in candidate):
+                    ap.error("No paired DSpark residency plan; check draft name, VRAM and explicit spec overrides.")
+                variants.append({**variants[0], "name": "inkling_dspark", "args": block,
+                                 "description": "Three-token DSpark blocks with full target verification"})
+        else:
+            q8_settings = {**settings, "kv_cache_type": "q8_0"}
+            q8_base_args = build_base_args(q8_settings, model_path, bench_port, mmproj_path=args.mmproj, free_vram_mib=free_vram_mib)
+            variants = build_variant_matrix(
+                base_args,
+                model_info,
+                mode=mode,
+                only_names=args.variants.split(",") if args.variants else None,
+                q8_base_args=q8_base_args,
+                backend=_infer_backend(server_path),
+                draft_model=args.draft_model or settings.get("draft_model"),
+            )
 
         results: list[dict[str, Any]] = []
         for idx, var in enumerate(variants, 1):
@@ -2510,7 +2581,9 @@ def main(argv: list[str] | None = None) -> int:
 
         depth_sweep: list[dict[str, Any]] = []
         sweep_variant_name: str | None = None
-        if not args.no_depth_sweep:
+        if args.inkling_residency:
+            residency_failures = check_inkling_residency(results[0], results[-1], results[1] if args.draft_model else None)
+        elif not args.no_depth_sweep:
             ok_results = [r for r in results if not r.get("error") and (r.get("prose_probe") or {}).get("decode_tok_s")]
             if ok_results:
                 best_res = max(ok_results, key=lambda r: (r.get("prose_probe") or {}).get("decode_tok_s") or 0.0)
@@ -2540,7 +2613,12 @@ def main(argv: list[str] | None = None) -> int:
             "depth_sweep_variant": sweep_variant_name,
             "depth_sweep": depth_sweep,
         }
-        report["findings"] = analyze_bottlenecks(report)
+        if args.inkling_residency:
+            success = ("DSpark matched both greedy probes and reached at least 2x decode vs both baselines."
+                       if args.draft_model else "Both greedy probes matched exactly, decoded faster and used more GPU model memory.")
+            report["findings"] = ["REJECT: " + message for message in residency_failures] or [success]
+        else:
+            report["findings"] = analyze_bottlenecks(report)
 
     md = render_markdown_report(report)
     json_path = out_dir / "vulkan_decode_profile.json"
@@ -2551,7 +2629,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\n" + md, flush=True)
     print(f"[profiler] Saved JSON: {json_path}", flush=True)
     print(f"[profiler] Saved Markdown: {md_path}", flush=True)
-    return 0
+    return 1 if residency_failures else 0
 
 
 if __name__ == "__main__":
