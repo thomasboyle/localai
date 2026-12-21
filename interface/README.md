@@ -12,6 +12,16 @@ Or: `npm start` / `node server/index.js`
 
 Bookmark: **http://127.0.0.1:3847/**
 
+## Reading a chat
+
+For multi-step replies, **Activity** shows thinking, messages and tool calls in the
+order they happened. Open a thinking step to read it, or a tool to inspect its input
+and output. A result updates the original step rather than adding another call.
+
+Collapse **Activity** to focus on the reply. On small screens, saved turns with a
+reply start folded; live steps remain visible as they arrive. Use **Enter** or
+**Space** on a focused row to open or close it.
+
 ## Autostart (optional)
 
 ```powershell

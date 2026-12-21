@@ -44,7 +44,7 @@ const state = {
   },
   benchMode: null, // { synthetic: { nTokens, delayMs, token, batch } } | null
   thinkingLevel: 'medium',
-  thinkingOpen: new Set(), // thinking segment ids the user expanded
+  openDetails: new Map(), // Disclosure choices survive virtual-list remounts.
 };
 
 const $ = (id) => document.getElementById(id);
@@ -113,6 +113,7 @@ function thinkingConfig() {
 
 function formatDuration(ms) {
   if (ms == null) return '';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
   const s = ms / 1000;
   return (s < 10 ? s.toFixed(1) : String(Math.round(s))) + 's';
 }
@@ -178,6 +179,7 @@ function appendThinking(item, delta, iteration) {
   const sameIteration = !(last && last.iteration != null && iteration != null && last.iteration !== iteration);
   let seg = last && last.kind === 'thinking' && last.live && sameIteration ? last : null;
   if (!seg) {
+    endThinking(item);
     seg = {
       id: uid(),
       kind: 'thinking',
@@ -263,6 +265,15 @@ function answerText(item) {
 function upsertToolSegment(item, ev) {
   const segs = ensureSegments(item);
   let seg = segs.find((s) => s.kind === 'tool' && s.id === ev.id);
+  // The approval prompt has its own ID. Keep the call ID for the eventual result.
+  if (!seg && ev.type === 'tool_confirm') {
+    seg = segs.find((s) => s.kind === 'tool' && s.status === 'pending' && s.type !== 'tool_confirm'
+      && s.name === ev.name && JSON.stringify(s.args) === JSON.stringify(ev.args));
+    if (seg) {
+      seg.type = ev.type;
+      return touchSegment(item, seg);
+    }
+  }
   if (!seg) {
     seg = { id: ev.id, kind: 'tool' };
     segs.push(seg);
@@ -272,6 +283,7 @@ function upsertToolSegment(item, ev) {
 }
 
 function appendCompaction(item, ev) {
+  endThinking(item);
   const seg = {
     id: uid(),
     kind: 'compaction',
@@ -284,73 +296,80 @@ function appendCompaction(item, ev) {
   return seg;
 }
 
-function buildThinkingNode(seg) {
+function disclosure(className, key, initiallyOpen = false) {
   const box = document.createElement('details');
-  box.className = 'thinking';
-  const summary = document.createElement('summary');
-  const dots = document.createElement('span');
-  dots.className = 'thinking-dots';
-  dots.innerHTML = '<i></i><i></i><i></i>';
-  const label = document.createElement('span');
-  label.className = 'thinking-label';
-  const caret = document.createElement('span');
-  caret.className = 'thinking-caret';
-  summary.append(dots, label, caret);
-  const panel = document.createElement('div');
-  panel.className = 'thinking-body';
-  const meta = document.createElement('div');
-  meta.className = 'thinking-meta';
-  const textEl = document.createElement('div');
-  textEl.className = 'thinking-text';
-  panel.append(meta, textEl);
-  box.append(summary, panel);
-  box.open = state.thinkingOpen.has(seg.id);
+  box.className = className;
+  box.open = state.openDetails.get(key) ?? initiallyOpen;
   box.addEventListener('toggle', () => {
-    if (box.open) state.thinkingOpen.add(seg.id);
-    else state.thinkingOpen.delete(seg.id);
-    // Expanded height changes; let the virtual list re-measure
+    state.openDetails.set(key, box.open);
     vlist._scheduleRender();
   });
   return box;
 }
 
+function buildThinkingNode(key) {
+  const box = disclosure('thinking', key);
+  box.innerHTML = `<summary>
+    <span class="step-title">Thinking</span>
+    <span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="step-preview"></span>
+    <span class="step-time"></span>
+  </summary><div class="thinking-text"></div>`;
+  return box;
+}
+
 function updateThinkingNode(box, seg) {
-  const live = seg.live === true;
-  box.dataset.streaming = live ? 'true' : 'false';
-  const labelEl = box.querySelector('.thinking-label');
-  const label = thinkingSnippet(seg.text) || 'Thinking…';
-  if (labelEl.textContent !== label) labelEl.textContent = label;
-  const metaEl = box.querySelector('.thinking-meta');
-  const dur = formatDuration(seg.ms);
-  const meta = `${live ? 'Thinking' : 'Thought'}${dur ? ' for ' + dur : ''}`;
-  if (metaEl.textContent !== meta) metaEl.textContent = meta;
+  box.dataset.streaming = String(Boolean(seg.live));
+  const preview = box.querySelector('.step-preview');
+  const snippet = thinkingSnippet(seg.text);
+  if (preview.textContent !== snippet) preview.textContent = snippet;
+  box.querySelector('.step-time').textContent = formatDuration(seg.ms);
   Markdown.render(box.querySelector('.thinking-text'), seg.text || '');
 }
 
-function buildToolNode() {
-  const det = document.createElement('details');
-  det.className = 'tool-block';
-  const sum = document.createElement('summary');
-  const pre = document.createElement('pre');
-  const conf = document.createElement('div');
-  conf.className = 'tool-confirm';
-  det.append(sum, pre, conf);
+function buildToolNode(key) {
+  const det = disclosure('tool-block', key);
+  det.innerHTML = `<summary>
+    <span class="step-title"></span>
+    <span class="step-preview"></span>
+    <span class="tool-status"></span>
+    <span class="step-time"></span>
+  </summary><dl class="tool-details"></dl>`;
   return det;
 }
 
+const TOOL_STATUS = {
+  pending: 'Pending', running: 'Running', confirm: 'Needs approval',
+  ok: 'Done', error: 'Failed', denied: 'Denied',
+};
+
+function toolStatus(seg) {
+  if (seg.type === 'tool_confirm') return 'confirm';
+  return seg.error ? 'error' : seg.status;
+}
+
 function updateToolNode(det, seg) {
-  det.dataset.id = seg.id || '';
-  det.open = seg.status === 'pending' || seg.status === 'running' || seg.type === 'tool_confirm';
-  const sum = det.querySelector('summary');
-  const label = (seg.name || 'tool') + ' · ' + (seg.status || (seg.type === 'tool_confirm' ? 'needs confirmation' : '')) + (seg.ms != null ? ' · ' + seg.ms + 'ms' : '');
-  if (sum.textContent !== label) sum.textContent = label;
-  const pre = det.querySelector('pre');
-  const parts = [];
-  if (seg.args) parts.push(JSON.stringify(seg.args, null, 2));
-  if (seg.content) parts.push(String(seg.content));
-  if (seg.error) parts.push('ERROR: ' + seg.error);
-  const body = parts.join(' · ');
-  if (pre.textContent !== body) pre.textContent = body;
+  const status = toolStatus(seg);
+  if (status === 'confirm' && det.dataset.status !== status) det.open = true;
+  det.dataset.status = status || '';
+  det.querySelector('.step-title').textContent = seg.name || 'Tool';
+  const target = seg.args?.path || seg.args?.query || seg.args?.file;
+  det.querySelector('.step-preview').textContent = typeof target === 'string' ? target : '';
+  det.querySelector('.tool-status').textContent = TOOL_STATUS[status] || status || '';
+  det.querySelector('.step-time').textContent = formatDuration(seg.ms);
+  const body = det.querySelector('.tool-details');
+  body.replaceChildren();
+  const section = (label, value) => {
+    if (value == null || value === '') return;
+    const title = document.createElement('dt');
+    title.textContent = label;
+    const content = document.createElement('dd');
+    content.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    body.append(title, content);
+  };
+  section('Input', seg.args);
+  section(status === 'error' && !seg.error ? 'Error' : 'Output', seg.content);
+  section('Error', seg.error);
 }
 
 const COMPACTION_LABEL = {
@@ -435,10 +454,11 @@ function updateSegmentNode(node, seg) {
   return Markdown.render(node, seg.text || '');
 }
 
-function buildSegmentNode(seg) {
+function buildSegmentNode(seg, messageId) {
+  const key = `${messageId}:${seg.kind}:${seg.id}`;
   let node;
-  if (seg.kind === 'thinking') node = buildThinkingNode(seg);
-  else if (seg.kind === 'tool') node = buildToolNode();
+  if (seg.kind === 'thinking') node = buildThinkingNode(key);
+  else if (seg.kind === 'tool') node = buildToolNode(key);
   else if (seg.kind === 'compaction') node = buildCompactionNode();
   else if (seg.kind === 'status') node = buildStatusNode();
   else {
@@ -450,26 +470,83 @@ function buildSegmentNode(seg) {
   return node;
 }
 
-/** Reconciles the timeline in place; only nodes whose segment changed are rewritten. */
+function renderActivity(host, item, steps, hasReply) {
+  let activity = host.querySelector('.activity');
+  if (!activity) {
+    const showSteps = item === state.streamAsst || !hasReply || !compactLayout.matches;
+    activity = disclosure('activity', `${item.id}:activity`, showSteps);
+    activity.innerHTML = `<summary>
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <circle cx="4" cy="4" r="2"/><circle cx="4" cy="14" r="2"/><path d="M4 6v6M9 4h7M9 14h5"/>
+      </svg>
+      <span class="step-title">Activity</span>
+      <span class="activity-count"></span>
+      <span class="activity-status" role="status"></span>
+    </summary><ol role="list" aria-label="Activity steps"></ol>`;
+    host.prepend(activity);
+  }
+  const tools = steps.filter((s) => s.kind === 'tool');
+  const counts = [`${steps.length} step${steps.length === 1 ? '' : 's'}`];
+  if (tools.length) counts.push(`${tools.length} tool call${tools.length === 1 ? '' : 's'}`);
+  const count = activity.querySelector('.activity-count');
+  const label = counts.join(' · ');
+  if (count.textContent !== label) count.textContent = label;
+
+  const statuses = tools.map(toolStatus);
+  const issues = statuses.filter((s) => s === 'error' || s === 'denied').length;
+  const active = ['confirm', 'running', 'pending'].find((s) => statuses.includes(s));
+  const status = activity.querySelector('.activity-status');
+  const progress = TOOL_STATUS[active] || (steps.at(-1).live ? 'Thinking' : '');
+  const text = progress || (issues ? `${issues} issue${issues === 1 ? '' : 's'}` : '');
+  if (status.textContent !== text) status.textContent = text;
+  status.classList.toggle('has-issues', Boolean(issues && !progress));
+  return activity.querySelector('ol');
+}
+
+/** Keep the entire reply visible, even when reasoning separates two pieces of it. */
+function activityStepCount(segs, answerFrom = 0) {
+  let count = segs.length;
+  for (let i = count - 1; i >= answerFrom; i--) {
+    if (segs[i].kind === 'tool') break;
+    if (segs[i].kind === 'text') count = i;
+  }
+  return count;
+}
+
 function renderTimeline(host, item) {
   const segs = messageSegments(item);
+  const stepCount = activityStepCount(segs, item.answerFrom);
+  const grouped = item.role === 'assistant' && (stepCount > 1 || segs[0]?.kind === 'tool');
+  const list = grouped ? renderActivity(host, item, segs.slice(0, stepCount), stepCount < segs.length) : null;
+  if (!list) host.querySelector('.activity')?.remove();
+
   const nodes = host._segNodes || (host._segNodes = []);
   let i = 0;
   for (; i < segs.length; i++) {
-    if (!nodes[i] || nodes[i].dataset.seg !== segs[i].id) break;
+    if (!nodes[i] || nodes[i].dataset.seg !== segs[i].id || nodes[i].dataset.kind !== segs[i].kind) break;
   }
   if (i < nodes.length) {
-    for (let j = i; j < nodes.length; j++) nodes[j].remove();
+    for (let j = i; j < nodes.length; j++) (nodes[j].closest('li') || nodes[j]).remove();
     nodes.length = i;
-  }
-  for (; i < segs.length; i++) {
-    const node = buildSegmentNode(segs[i]);
-    nodes.push(node);
-    host.appendChild(node);
   }
   for (let j = 0; j < segs.length; j++) {
     const seg = segs[j];
-    const node = nodes[j];
+    const node = nodes[j] ??= buildSegmentNode(seg, item.id);
+    if (list && j < stepCount) {
+      if (node.parentElement?.parentElement !== list) {
+        const row = document.createElement('li');
+        if (seg.kind === 'text') {
+          const label = document.createElement('span');
+          label.className = 'step-title';
+          label.textContent = 'Message';
+          row.append(label);
+        }
+        row.append(node);
+        list.append(row);
+      }
+    } else if (node.parentElement !== host) {
+      host.append(node);
+    }
     if (seg.rev != null && node._segRev === seg.rev) continue;
     updateSegmentNode(node, seg);
     node._segRev = seg.rev;
@@ -534,22 +611,9 @@ const vlist = new VirtualList($('messages'), {
 
 function updateVisibleMessage(item) {
   if (!item || !state.messages.includes(item)) return;
+  const follow = vlist._nearBottom();
   vlist.updateItem(item);
-}
-
-const PREFILL_NOTE = 'Reading the prompt…';
-
-function dropPrefillNote(asst, remove) {
-  if (!asst || !asst._prefillNote) return;
-  asst._prefillNote = false;
-  const segs = ensureSegments(asst);
-  const last = segs[segs.length - 1];
-  if (!(last && last.kind === 'thinking' && last.text === PREFILL_NOTE)) return;
-  if (remove) segs.pop();
-  else {
-    last.text = '';
-    touchSegment(asst, last);
-  }
+  if (follow) vlist.scrollToBottom();
 }
 
 function setMetrics(m) {
@@ -724,7 +788,6 @@ async function streamFromResponse(res, asst, tSend) {
     }
     pending = [];
     updateVisibleMessage(asst);
-    if (state.messages.includes(asst) && vlist._nearBottom()) vlist.scrollToBottom();
     const writeMs = performance.now() - tWrite0;
     // Measure chunk→paint without an extra double-rAF (that was ~2 frames of bench overhead).
     // Prefer post-paint callback of THIS frame; else record immediately after DOM write in the flush rAF.
@@ -1479,7 +1542,7 @@ async function newChat() {
 
 /** Strips render-only bookkeeping so stored chats only carry durable fields. */
 function persistableMessage(msg) {
-  const { _segRev, answerFrom, _prefillNote, ...rest } = msg;
+  const { _segRev, answerFrom, ...rest } = msg;
   if (!Array.isArray(rest.segments)) return rest;
   return {
     ...rest,
@@ -1682,7 +1745,6 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
     }
     pending = [];
     updateVisibleMessage(asst);
-    if (state.messages.includes(asst) && vlist._nearBottom()) vlist.scrollToBottom();
     const ws = flushWaiters.splice(0);
     ws.forEach((fn) => fn());
   };
@@ -1704,6 +1766,9 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
       if (!trimmed.startsWith('data:')) continue;
       let ev;
       try { ev = JSON.parse(trimmed.slice(5).trim()); } catch { continue; }
+      if (lastSegment(asst)?.kind === 'status' && ev.type !== 'heartbeat' && ev.type !== 'timings') {
+        dropModelWaitNote(asst);
+      }
       if (ev.type === 'tool_call' || ev.type === 'tool_result' || ev.type === 'tool_confirm') {
         flushDom();
         endThinking(asst);
@@ -1732,14 +1797,12 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
         firstAnswerAt = null;
         updateVisibleMessage(asst);
       } else if (ev.type === 'heartbeat') {
-        if (firstTokenAt == null && ev.state === 'thinking' && !asst._prefillNote) {
-          appendThinking(asst, PREFILL_NOTE, 0);
-          asst._prefillNote = true;
+        if (firstTokenAt == null && ev.state === 'thinking' && !lastSegment(asst)) {
+          setModelWaitNote(asst, 'Reading the prompt…');
           setMetrics({ phase: 'prefill' });
           updateVisibleMessage(asst);
         }
       } else if (ev.type === 'delta') {
-        dropPrefillNote(asst, true);
         if (firstTokenAt == null) {
           // TTFT: first model token of any kind (answer text counts when there is no thinking)
           firstTokenAt = performance.now();
@@ -1749,7 +1812,6 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
         pending.push({ kind: 'text', text: ev.content || '' });
         scheduleFlush();
       } else if (ev.type === 'reasoning_delta') {
-        dropPrefillNote(asst, false);
         if (firstTokenAt == null) {
           // TTFT is the first token of any kind; thinking counts as a token
           firstTokenAt = performance.now();
@@ -1788,10 +1850,12 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
         flushDom();
         endThinking(asst);
         const idx = answerTextIndex(asst);
-        if (ev.content && idx >= 0 && ev.content !== asst.segments[idx].text) {
-          asst.segments[idx].text = ev.content;
+        if (ev.content && idx >= 0 && ev.content !== asst.content) {
+          const tail = asst.segments[idx];
+          const prefix = asst.content.slice(0, asst.content.length - tail.text.length);
+          tail.text = ev.content.startsWith(prefix) ? ev.content.slice(prefix.length) : ev.content;
           asst.content = answerText(asst);
-          touchSegment(asst, asst.segments[idx]);
+          touchSegment(asst, tail);
         }
         if (ev.content && idx < 0) appendText(asst, ev.content);
         if (firstTokenAt == null && (ev.content || (ev.timings && ev.timings.predicted_n))) {
@@ -1822,12 +1886,12 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
       } else if (ev.type === 'done') {
         flushDom();
         if (ev.content && !answerText(asst).trim()) {
-          dropPrefillNote(asst, true);
           appendText(asst, ev.content);
         }
         endThinking(asst);
         updateVisibleMessage(asst);
       } else if (ev.type === 'error') {
+        flushDom();
         appendText(asst, `\n\n[agent error] ${typeof ev.error === 'string' ? ev.error : JSON.stringify(ev.error)}`);
         updateVisibleMessage(asst);
       }
@@ -1845,9 +1909,6 @@ async function streamAgent(apiMessages, asst, tSend, signal, thinkingLevel = sta
 }
 
 function showToolConfirm(ev) {
-  // Inject a confirm strip into the live tool block via DOM query
-  const host = document.querySelector(`.tool-block[data-id="${ev.id}"] .tool-confirm`);
-  // Will be created on next render; also expose global pending
   state.pendingConfirm = ev;
   // Non-blocking poll: create overlay buttons near composer
   let bar = document.getElementById('tool-confirm-bar');
