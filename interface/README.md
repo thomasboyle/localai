@@ -134,8 +134,9 @@ to `llama.cpp\build-vulkan\bin\Release\llama-server.exe`.
   (configurable via **Customize > Vulkan device**; set to `auto` to let `llama-server` choose,
   or `Vulkan1`, `none`, etc.). Run `llama-server --list-devices` to inspect available Vulkan GPUs.
 - **Auto offload**: With **GPU offload** set to `auto`, LocalAI passes `-ngl auto -fit on -fitt 256 -ub 512`
-  so `llama-server` maximizes GPU weight placement without splitting prompts across CPU-offloaded MoE
-  layers, and automatically adds `--load-mode none --no-op-offload` for MoE models.
+  (or `-ngl 999 -fit off` directly whenever the model fits in free VRAM, skipping `-fit` probing), defaults to
+  fast memory-mapped loading (`--load-mode mmap` + `--no-warmup`, configurable via `load_mode` / `skip_warmup`),
+  and adds `--no-op-offload` for partially-offloaded MoE models.
 - **Looped MoE core-first placement**: For a partially looped MoE GGUF whose weights exceed free VRAM,
   LocalAI uses `-ot` to keep contiguous, repeatedly used expert banks on GPU first. The default hybrid
   launch favors prefill (`-ub 2048 --op-offload`) and keeps the input embedding on GPU unless no core

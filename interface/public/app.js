@@ -2634,9 +2634,9 @@ async function saveSettings() {
   $('settings').close();
 }
 
-async function loadModels() {
+async function loadModels(preloadedData = null) {
   const folder = state.settings?.models_folder;
-  const data = await api('/api/models' + (folder ? `?folder=${encodeURIComponent(folder)}` : ''));
+  const data = preloadedData || await api('/api/models' + (folder ? `?folder=${encodeURIComponent(folder)}` : ''));
   state.models = data.models || [];
   const sel = $('model-select');
   sel.replaceChildren();
@@ -2904,17 +2904,10 @@ async function selectModelAuto(modelPath, { reason } = {}) {
   setLoadUi({ phase: 'queued', percent: 0, message: reason || 'Selecting…', error: '' });
   $('model-status').textContent = 'Loading model…';
 
-  // Cancel prior client stream + tell server to bump gen
+  // Cancel prior client stream; /api/llama/select atomically bumps loadGen on the server.
   try { state.loadAbort?.abort(); } catch { /* */ }
   const ac = new AbortController();
   state.loadAbort = ac;
-
-  try {
-    await fetch('/api/llama/cancel', { method: 'POST', signal: ac.signal });
-  } catch (e) {
-    if (e.name === 'AbortError' || myToken !== modelGate.loadToken) return;
-  }
-  if (myToken !== modelGate.loadToken) return;
 
   try {
     const res = await fetch('/api/llama/select', {
@@ -2960,8 +2953,10 @@ async function selectModelAuto(modelPath, { reason } = {}) {
         });
         syncModelGateState();
         if (ev.phase === 'ready') {
+          const mods = ev.props?.modalities || ev.props?.default_generation_settings?.modalities;
+          state.vision = Boolean(mod?.mmproj || (mods && (mods.vision || mods.image)));
           const name = (ev.modelPath || modelPath || '').split(/[/\\]/).pop();
-          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}`;
+          $('model-status').textContent = `Model: ${name} · :${ev.port || ''}${ev.adopted ? ' (adopted)' : ''}${state.vision ? ' · vision' : ''}`;
           updateModelQuantTag(ev.modelPath || modelPath);
           const warnText = ev.runtime?.warning || '';
           if (warnText) {
@@ -2997,7 +2992,9 @@ async function selectModelAuto(modelPath, { reason } = {}) {
         $('model-select').value = '';
         updateModelQuantTag('');
       }
-      await refreshLlamaStatus();
+      if (modelGate.phase !== 'ready') {
+        await refreshLlamaStatus();
+      }
     }
   }
 }
@@ -3257,9 +3254,10 @@ window.addEventListener('pageshow', (e) => {
 async function boot() {
   wire();
   startPresence();
-  state.settings = await api('/api/settings');
+  const [settingsData, modelsData] = await Promise.all([api('/api/settings'), api('/api/models')]);
+  state.settings = settingsData;
   initThinkingLevel();
-  await loadModels();
+  await loadModels(modelsData);
   syncSendEnabled();
   setLoadUi({ phase: 'idle', percent: 0, message: '', error: '' });
   const sessionPick = getSessionModelPick();

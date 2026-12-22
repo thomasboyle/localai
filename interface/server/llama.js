@@ -4,7 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { DATA } = require('./paths');
-const { readGgufMeta, planLoopedMoePlacement, planDenseFullGpuLaunch } = require('./ggufMeta');
+const { readGgufMeta, planLoopedMoePlacement, planFullGpuLaunch, planDenseFullGpuLaunch } = require('./ggufMeta');
 const {
   draftPairsWithTarget,
   findPairedDraftForTarget,
@@ -65,6 +65,31 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+let activeLoadWake = null;
+
+function wakeActiveLoad() {
+  const fn = activeLoadWake;
+  if (fn) {
+    activeLoadWake = null;
+    try { fn(); } catch { /* */ }
+  }
+}
+
+function sleepInterruptible(ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (activeLoadWake === finish) activeLoadWake = null;
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    activeLoadWake = finish;
+  });
+}
+
 function httpGetJson(url, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     const req = http.get(url, { timeout: timeoutMs }, (res) => {
@@ -86,15 +111,17 @@ function httpGetJson(url, timeoutMs = 3000) {
   });
 }
 
-async function probe(port) {
+async function probe(port, { includeProps = true, timeoutMs = 3000 } = {}) {
   try {
-    const health = await httpGetJson(`http://127.0.0.1:${port}/health`);
+    const health = await httpGetJson(`http://127.0.0.1:${port}/health`, timeoutMs);
     let props = null;
-    try {
-      const p = await httpGetJson(`http://127.0.0.1:${port}/props`);
-      props = p.body;
-    } catch {
-      /* optional */
+    if (includeProps && health.status === 200) {
+      try {
+        const p = await httpGetJson(`http://127.0.0.1:${port}/props`, timeoutMs);
+        props = p.body;
+      } catch {
+        /* optional */
+      }
     }
     return { ok: health.status === 200, status: health.status, health: health.body, props };
   } catch {
@@ -144,29 +171,53 @@ function parsePosixPsOutput(stdout) {
   return out;
 }
 
+function parseWinTasklistOutput(stdout) {
+  const pids = [];
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('"')) continue;
+    const m = line.match(/^"([^"]+)","(\d+)"/);
+    if (!m) continue;
+    if (!/^llama-server(?:\.exe)?$/i.test(m[1])) continue;
+    const pid = Number(m[2]);
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) pids.push(pid);
+  }
+  return pids;
+}
+
 function findRunningServers() {
   return new Promise((resolve) => {
     if (process.platform === 'win32') {
-      const ps = `
+      // Fast pre-check via tasklist (~35ms) avoids spawning PowerShell (~2-3s) when no llama-server is running.
+      execFile(
+        'tasklist.exe',
+        ['/FI', 'IMAGENAME eq llama-server.exe', '/FO', 'CSV', '/NH'],
+        { timeout: 3000, windowsHide: true },
+        (tlErr, tlOut) => {
+          if (!tlErr && parseWinTasklistOutput(tlOut).length === 0) {
+            return resolve([]);
+          }
+          const ps = `
 $ProgressPreference = 'SilentlyContinue'
-Get-CimInstance Win32_Process |
-  Where-Object { $_.Name -match 'llama-server' } |
+Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" |
   Select-Object ProcessId,Name,ExecutablePath,CommandLine |
   ConvertTo-Json -Compress
 `;
-      execFile(
-        'powershell.exe',
-        ['-NoProfile', '-Command', ps],
-        { timeout: 15000, windowsHide: true },
-        (err, stdout) => {
-          if (err || !stdout.trim()) return resolve([]);
-          try {
-            const raw = JSON.parse(stdout);
-            const arr = Array.isArray(raw) ? raw : [raw];
-            resolve(arr.filter(Boolean));
-          } catch {
-            resolve([]);
-          }
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-Command', ps],
+            { timeout: 15000, windowsHide: true },
+            (err, stdout) => {
+              if (err || !stdout.trim()) return resolve([]);
+              try {
+                const raw = JSON.parse(stdout);
+                const arr = Array.isArray(raw) ? raw : [raw];
+                resolve(arr.filter(Boolean));
+              } catch {
+                resolve([]);
+              }
+            }
+          );
         }
       );
       return;
@@ -255,11 +306,32 @@ function samePath(a, b) {
 }
 
 async function adoptIfMatching(settings, modelPath) {
+  // Fast path: probe the configured localhost port (~1-2ms) before scanning OS processes.
+  const p = await probe(settings.llama_port, { includeProps: true, timeoutMs: 1500 });
+  if (p.ok) {
+    const propsPath = p.props && (p.props.model_path || p.props.model_alias);
+    const effectiveModel = modelPath || propsPath || state.modelPath;
+    if (!modelPath || (propsPath && samePath(propsPath, modelPath))) {
+      const listening = await findListeningPidsOnPort(settings.llama_port);
+      state.adopted = true;
+      state.adoptedPid = listening[0] || null;
+      state.child = null;
+      state.port = settings.llama_port;
+      state.modelPath = effectiveModel;
+      state.serverPath = settings.llama_server_path;
+      state.startedAt = Date.now();
+      state.lastError = null;
+      state.phase = 'ready';
+      state.percent = 100;
+      state.message = 'Adopted by port';
+      return { adopted: true, pid: state.adoptedPid, port: state.port, props: p.props, note: 'adopted by port health' };
+    }
+  }
   const servers = await findRunningServers();
   for (const s of servers) {
     const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
     const model = parseModelFromCmd(s.CommandLine);
-    const probeResult = await probe(port);
+    const probeResult = await probe(port, { includeProps: true, timeoutMs: 1500 });
     if (!probeResult.ok) continue;
     const sameModel = !modelPath || (model && samePath(model, modelPath));
     if (!sameModel && modelPath) continue;
@@ -278,25 +350,6 @@ async function adoptIfMatching(settings, modelPath) {
     state.percent = 100;
     state.message = 'Adopted';
     return { adopted: true, pid: s.ProcessId, port, model: state.modelPath, props: probeResult.props };
-  }
-  const p = await probe(settings.llama_port);
-  if (p.ok) {
-    const propsPath = p.props && (p.props.model_path || p.props.model_alias);
-    const effectiveModel = modelPath || propsPath || state.modelPath;
-    if (!modelPath || (propsPath && samePath(propsPath, modelPath))) {
-      const listening = await findListeningPidsOnPort(settings.llama_port);
-      state.adopted = true;
-      state.adoptedPid = listening[0] || null;
-      state.child = null;
-      state.port = settings.llama_port;
-      state.modelPath = effectiveModel;
-      state.serverPath = settings.llama_server_path;
-      state.startedAt = Date.now();
-      state.phase = 'ready';
-      state.percent = 100;
-      state.message = 'Adopted by port';
-      return { adopted: true, pid: state.adoptedPid, port: state.port, props: p.props, note: 'adopted by port health' };
-    }
   }
   return null;
 }
@@ -438,6 +491,14 @@ function appendNgramModDefaults(extras, { chainedWithDflash = false } = {}) {
   }
 }
 
+const VALID_LOAD_MODES = new Set(['auto', 'none', 'mmap', 'mlock', 'mmap+mlock', 'dio']);
+
+function normalizeLoadMode(v) {
+  if (v == null || v === '') return 'mmap';
+  const s = String(v).trim().toLowerCase();
+  return VALID_LOAD_MODES.has(s) ? s : 'mmap';
+}
+
 const BOOLEAN_EXTRA_FLAGS = new Set([
   '--no-op-offload',
   '--op-offload',
@@ -447,6 +508,11 @@ const BOOLEAN_EXTRA_FLAGS = new Set([
   '--metrics',
   '--jinja',
   '--spec-default',
+  '--no-warmup',
+  '--warmup',
+  '--no-mmap',
+  '--mmap',
+  '--mlock',
 ]);
 
 function stripSidecarDraftFromExtras(extras) {
@@ -623,6 +689,13 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (!hasEnvKey(childEnv, 'LLAMA_SPEC_DFLASH_NGRAM_EXTEND')) {
       childEnv.LLAMA_SPEC_DFLASH_NGRAM_EXTEND = '1';
+    }
+    // Prevent NVIDIA's 32 MiB default JIT cache from evicting compiled kernels and re-JITting on every launch.
+    if (!hasEnvKey(childEnv, 'CUDA_CACHE_MAXSIZE')) {
+      childEnv.CUDA_CACHE_MAXSIZE = '2147483648';
+    }
+    if (!hasEnvKey(childEnv, 'CUDA_CACHE_DISABLE')) {
+      childEnv.CUDA_CACHE_DISABLE = '0';
     }
   }
   return childEnv;
@@ -869,17 +942,14 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   if (mmprojPath) args.push('--mmproj', mmprojPath);
 
   let autoInjectedMoeCacheFit = false;
+  let autoInjectedNoOpOffload = false;
   if (autoNgl) {
     // Auto mode: let fit (or looped-core planner) pack whole MoE experts into VRAM.
     extrasRaw = stripExtrasFlags(extrasRaw, ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe'], { dropCpuExpsOt: true });
-    // Fit / partial MoE offload installs tensor overrides; mmap+overrides is slower and
-    // op-offload copies CPU-resident experts over PCIe during prefill/decode.
     if (ggufInfo && ggufInfo.isMoE) {
-      if (!extrasHasFlag(extrasRaw, ['-lm', '--load-mode'])) {
-        extrasRaw.push('--load-mode', 'none');
-      }
       if (!extrasHasFlag(extrasRaw, ['--no-op-offload', '--op-offload'])) {
         extrasRaw.push('--no-op-offload');
+        autoInjectedNoOpOffload = true;
       }
       if (!extrasHasFlag(extrasRaw, ['--moe-cache-fit', '--moe-cache-mib'])) {
         extrasRaw.push('--moe-cache-fit');
@@ -890,6 +960,15 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
 
   // Ensure jinja
   const extras = extrasRaw.includes('--jinja') ? extrasRaw.slice() : extrasRaw.concat(['--jinja']);
+
+  // Fast weight loading: default to mmap (zero-copy CPU tensors + OS page-cache reuse on warm loads)
+  // and skip llama-server's throwaway startup warmup pass unless explicitly overridden.
+  if (!extrasHasFlag(extras, ['-lm', '--load-mode', '--no-mmap', '--mmap'])) {
+    extras.push('--load-mode', normalizeLoadMode(settings.load_mode));
+  }
+  if (settings.skip_warmup !== false && !extrasHasFlag(extras, ['--no-warmup', '--warmup'])) {
+    extras.push('--no-warmup');
+  }
 
   // Maximize prompt/KV-cache reuse across turns and chat switches.
   if (!extrasHasFlag(extras, ['-cms', '--checkpoint-min-step'])) {
@@ -1107,8 +1186,8 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         fileSizeBytes,
       });
     }
-    if (!loopPlan && !ggufInfo.isMoE) {
-      denseFullGpu = planDenseFullGpuLaunch(ggufInfo, {
+    if (!loopPlan) {
+      denseFullGpu = planFullGpuLaunch(ggufInfo, {
         freeVramMib,
         ctx,
         ctk,
@@ -1166,6 +1245,16 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     const nglIdx = args.indexOf('-ngl');
     if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
     appendTensorOverrides(extras, denseFullGpu.overrides || []);
+    if (denseFullGpu.isMoE) {
+      const stripAuto = [];
+      if (autoInjectedMoeCacheFit) stripAuto.push('--moe-cache-fit');
+      if (autoInjectedNoOpOffload) stripAuto.push('--no-op-offload');
+      if (stripAuto.length) {
+        const cleaned = stripExtrasFlags(extras, stripAuto);
+        extras.length = 0;
+        extras.push(...cleaned);
+      }
+    }
     if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
       extras.push('-fit', 'off');
     } else {
@@ -1174,9 +1263,6 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
           extras[i + 1] = 'off';
         }
       }
-    }
-    if (!extrasHasFlag(extras, ['-lm', '--load-mode'])) {
-      extras.push('--load-mode', 'none');
     }
     if (!extrasHasFlag(extras, ['--poll'])) {
       extras.push('--poll', '100');
@@ -1242,8 +1328,10 @@ function parseServerLine(line, gen, runtime = null) {
     emit({ loadGen: gen, phase: 'loading_weights', percent: percent ?? state.percent, message: s.slice(0, 200) });
   } else if (/model loaded|finished.*load/i.test(s)) {
     emit({ loadGen: gen, phase: 'warming', percent: percent ?? 95, message: s.slice(0, 200) });
+    wakeActiveLoad();
   } else if (/listening on|server is listening|http:\/\//i.test(s)) {
     emit({ loadGen: gen, phase: 'warming', percent: 98, message: s.slice(0, 200) });
+    wakeActiveLoad();
   } else if (percent != null && state.phase === 'loading_weights') {
     emit({ loadGen: gen, phase: 'loading_weights', percent, message: s.slice(0, 200) });
   }
@@ -1269,14 +1357,14 @@ async function killPid(pid) {
   }
   if (!isPidAlive(pid)) return;
   try { process.kill(pid, 'SIGTERM'); } catch { return; }
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 200; i++) {
     if (!isPidAlive(pid)) return;
-    await sleep(100);
+    await sleep(15);
   }
   try { process.kill(pid, 'SIGKILL'); } catch { return; }
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 50; i++) {
     if (!isPidAlive(pid)) return;
-    await sleep(100);
+    await sleep(15);
   }
 }
 
@@ -1284,42 +1372,87 @@ async function stopOwned() {
   if (state.child && !state.adopted) {
     const c = state.child;
     const pid = c.pid;
+    state.child = null;
     try { c.kill(); } catch { /* */ }
     await killPid(pid);
-    state.child = null;
-    await sleep(800);
+    for (let i = 0; i < 20 && isPidAlive(pid); i++) {
+      await sleep(15);
+    }
   }
 }
 
-async function stopServerOnPort(port, gen) {
+async function stopServerOnPort(port, gen, { knownServers = null } = {}) {
   if (gen !== state.loadGen) return;
   emit({ loadGen: gen, phase: 'stopping_old', message: `Stopping process on port ${port}…` });
   if (gen !== state.loadGen) return;
+
+  const killedPids = new Set();
+  const prevChildPid = state.child && !state.adopted ? state.child.pid : null;
   await stopOwned();
+  if (prevChildPid) killedPids.add(prevChildPid);
   if (gen !== state.loadGen) return;
-  const servers = await findRunningServers();
-  for (const s of servers) {
+
+  if (state.adoptedPid && (!state.port || Number(state.port) === Number(port)) && !killedPids.has(state.adoptedPid)) {
+    const apid = state.adoptedPid;
+    killedPids.add(apid);
+    await killPid(apid);
     if (gen !== state.loadGen) return;
-    const p = parsePortFromCmd(s.CommandLine);
-    if (p === port || (!p && (port === 8081 || port === 8080))) {
-      // Never kill a server that already matches the *current* (newer) desired model
-      const model = parseModelFromCmd(s.CommandLine);
-      if (model && state.modelPath && samePath(model, state.modelPath) && gen !== state.loadGen) return;
+  }
+
+  // Fast check: if killing our tracked child/adopted PID already freed the port, skip process scanning.
+  let portCheck = killedPids.size > 0
+    ? await probe(port, { includeProps: false, timeoutMs: 400 })
+    : null;
+  if (gen !== state.loadGen) return;
+
+  if (!portCheck || portCheck.ok || isLlamaProbe(portCheck)) {
+    const servers = Array.isArray(knownServers) ? knownServers : await findRunningServers();
+    if (gen !== state.loadGen) return;
+    const toKill = [];
+    for (const s of servers) {
       if (gen !== state.loadGen) return;
-      await killPid(s.ProcessId);
+      const p = parsePortFromCmd(s.CommandLine);
+      if (p === port || (!p && (port === 8081 || port === 8080))) {
+        const model = parseModelFromCmd(s.CommandLine);
+        if (model && state.modelPath && samePath(model, state.modelPath) && gen !== state.loadGen) return;
+        if (s.ProcessId && !killedPids.has(s.ProcessId)) {
+          killedPids.add(s.ProcessId);
+          toKill.push(killPid(s.ProcessId));
+        }
+      }
+    }
+    if (toKill.length) await Promise.all(toKill);
+    if (gen !== state.loadGen) return;
+
+    // Fallback: if a llama server still answers on `port`, kill its listening PID directly.
+    portCheck = await probe(port, { includeProps: false, timeoutMs: 400 });
+    if (gen !== state.loadGen) return;
+    if (portCheck.ok || isLlamaProbe(portCheck)) {
+      const listening = await findListeningPidsOnPort(port);
+      if (gen !== state.loadGen) return;
+      const extraKills = [];
+      for (const pid of listening) {
+        if (pid && !killedPids.has(pid)) {
+          killedPids.add(pid);
+          extraKills.push(killPid(pid));
+        }
+      }
+      if (extraKills.length) await Promise.all(extraKills);
     }
   }
-  for (let i = 0; i < 30; i++) {
+
+  for (let i = 0; i < 60; i++) {
     if (gen !== state.loadGen) return;
-    const pr = await probe(port);
-    if (!pr.ok) break;
-    await sleep(500);
+    const pr = i === 0 && portCheck && !portCheck.ok && !isLlamaProbe(portCheck)
+      ? portCheck
+      : await probe(port, { includeProps: false, timeoutMs: 400 });
+    if (!pr.ok && !isLlamaProbe(pr)) break;
+    await sleep(i < 5 ? 20 : 50);
   }
   if (gen === state.loadGen) {
     state.adopted = false;
     state.adoptedPid = null;
   }
-  await sleep(200);
 }
 
 /**
@@ -1328,6 +1461,12 @@ async function stopServerOnPort(port, gen) {
  */
 async function selectModel(settings, modelPath, mmprojPath, opts = null) {
   const gen = ++state.loadGen;
+  wakeActiveLoad();
+  const prevChild = state.child;
+  const prevPort = state.port;
+  const prevAdopted = state.adopted;
+  const prevAdoptedPid = state.adoptedPid;
+
   state.starting = true;
   state.lastError = null;
   state.percent = 0;
@@ -1343,67 +1482,112 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
     const serverPath = settings.llama_server_path;
     state.serverPath = serverPath;
 
-    // Adopt if already serving this model
+    // Fast path: probe configured localhost port first (~1-2ms) before scanning OS processes.
     emit({ loadGen: gen, phase: 'starting', percent: 5, message: 'Checking for running llama-server…' });
     if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    const servers = await findRunningServers();
-    for (const s of servers) {
-      const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
-      const model = parseModelFromCmd(s.CommandLine);
-      if (model && samePath(model, modelPath)) {
-        const pr = await probe(port);
-        if (pr.ok) {
-          if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
-          state.child = null;
-          state.adopted = true;
-          state.adoptedPid = s.ProcessId || null;
-          state.runtime = null;
-          state.port = port;
-          state.modelPath = modelPath;
-          state.mmprojPath = mmprojPath || null;
-          state.startedAt = Date.now();
-          state.starting = false;
-          emit({
-            loadGen: gen,
-            phase: 'ready',
-            percent: 100,
-            message: `Adopted pid ${s.ProcessId} on :${port}`,
-            adopted: true,
-            ready: true,
-            props: pr.props,
-          });
-          return { adopted: true, loadGen: gen, port, pid: s.ProcessId };
-        }
-      }
-    }
+    const portProbe = await probe(settings.llama_port, { includeProps: true, timeoutMs: 1500 });
+    if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
 
-    // Also adopt via /props on configured port
-    const portProbe = await probe(settings.llama_port);
     if (portProbe.ok) {
       const propsPath = portProbe.props && (portProbe.props.model_path || portProbe.props.model_alias);
       if (propsPath && samePath(propsPath, modelPath)) {
-        if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
-        const listening = await findListeningPidsOnPort(settings.llama_port);
-        if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
-        state.adopted = true;
-        state.adoptedPid = listening[0] || null;
-        state.child = null;
+        const ownsSamePort = Boolean(prevChild && !prevAdopted && Number(prevPort) === Number(settings.llama_port) && isPidAlive(prevChild.pid));
+        let pid = ownsSamePort ? prevChild.pid : (Number(prevPort) === Number(settings.llama_port) ? prevAdoptedPid : null);
+        if (!pid) {
+          const listening = await findListeningPidsOnPort(settings.llama_port);
+          if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+          pid = listening[0] || null;
+        }
+        if (ownsSamePort) {
+          state.child = prevChild;
+          state.adopted = false;
+          state.adoptedPid = null;
+        } else {
+          state.adopted = true;
+          state.adoptedPid = pid;
+          state.child = null;
+        }
         state.port = settings.llama_port;
         state.startedAt = Date.now();
         state.starting = false;
-        emit({ loadGen: gen, phase: 'ready', percent: 100, message: `Adopted existing server on :${settings.llama_port}`, adopted: true, ready: true, props: portProbe.props });
-        return { adopted: true, loadGen: gen, port: settings.llama_port };
+        emit({
+          loadGen: gen,
+          phase: 'ready',
+          percent: 100,
+          message: `Adopted existing server on :${settings.llama_port}`,
+          adopted: true,
+          ready: true,
+          props: portProbe.props,
+        });
+        return { adopted: true, loadGen: gen, port: settings.llama_port, pid };
       }
     }
 
-    // Different model → stop whatever holds the port, then start fresh
-    if (portProbe.ok || servers.length) {
-      if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+    // Decide whether an existing server holds the target port (switch) vs cold start.
+    const portBusy = Boolean(
+      portProbe.ok
+      || isLlamaProbe(portProbe)
+      || (prevChild && Number(prevPort) === Number(settings.llama_port) && isPidAlive(prevChild.pid))
+      || (prevAdoptedPid && Number(prevPort) === Number(settings.llama_port) && isPidAlive(prevAdoptedPid))
+    );
+
+    let preLaunchVram = null;
+    if (portBusy) {
       await stopServerOnPort(settings.llama_port, gen);
       if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
-      // If a newer load already finished, stop.
       if (state.phase === 'ready' && state.loadGen !== gen) return { cancelled: true, loadGen: gen };
+      // Measure VRAM after old server exits so freed VRAM is visible to the planner.
+      preLaunchVram = await queryGpuFreeVramMib();
+      if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+    } else {
+      // Cold start: run process discovery and GPU VRAM query in parallel.
+      const [servers, vram] = await Promise.all([findRunningServers(), queryGpuFreeVramMib()]);
+      if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+      preLaunchVram = vram;
+
+      for (const s of servers) {
+        const port = parsePortFromCmd(s.CommandLine) || settings.llama_port;
+        const model = parseModelFromCmd(s.CommandLine);
+        if (model && samePath(model, modelPath)) {
+          const pr = port === settings.llama_port ? portProbe : await probe(port, { includeProps: true, timeoutMs: 1500 });
+          if (pr.ok) {
+            if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+            state.child = null;
+            state.adopted = true;
+            state.adoptedPid = s.ProcessId || null;
+            state.runtime = null;
+            state.port = port;
+            state.modelPath = modelPath;
+            state.mmprojPath = mmprojPath || null;
+            state.startedAt = Date.now();
+            state.starting = false;
+            emit({
+              loadGen: gen,
+              phase: 'ready',
+              percent: 100,
+              message: `Adopted pid ${s.ProcessId} on :${port}`,
+              adopted: true,
+              ready: true,
+              props: pr.props,
+            });
+            return { adopted: true, loadGen: gen, port, pid: s.ProcessId };
+          }
+        }
+      }
+
+      if (servers.length) {
+        const matchingPort = servers.some((s) => {
+          const p = parsePortFromCmd(s.CommandLine);
+          return p === settings.llama_port || (!p && (settings.llama_port === 8081 || settings.llama_port === 8080));
+        });
+        if (matchingPort) {
+          await stopServerOnPort(settings.llama_port, gen, { knownServers: servers });
+          if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+          preLaunchVram = await queryGpuFreeVramMib();
+          if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+        }
+      }
     }
 
     if (!fs.existsSync(serverPath)) {
@@ -1417,10 +1601,8 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
       message: `Starting ${inferLlamaBackend(serverPath) || 'GPU'} llama-server…`,
     });
     const binDir = path.dirname(serverPath);
-    fs.mkdirSync(DATA, { recursive: true });
     const logPath = state.logPath;
-    const preLaunchVram = await queryGpuFreeVramMib();
-    if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
 
     const backend = inferLlamaBackend(serverPath);
     const childEnv = buildChildEnv(process.env, binDir, { backend });
@@ -1435,9 +1617,20 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
       ? ` [freeVRAM=${preLaunchVram.freeMib}/${preLaunchVram.totalMib || '?'}MiB]`
       : '';
     const backendTag = backend || 'gpu';
-    fs.appendFileSync(logPath, `\n==== start gen=${gen} ${new Date().toISOString()} [${backendTag}]${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
+    const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    logStream.on('error', () => { /* ignore log write errors */ });
+    const writeLog = (chunk) => {
+      try { if (!logStream.destroyed && !logStream.writableEnded) logStream.write(chunk); } catch { /* */ }
+    };
+    const closeLog = () => {
+      try { if (!logStream.destroyed && !logStream.writableEnded) logStream.end(); } catch { /* */ }
+    };
+    writeLog(`\n==== start gen=${gen} ${new Date().toISOString()} [${backendTag}]${vramNote} ====\n${serverPath} ${args.join(' ')}\n`);
 
-    if (gen !== state.loadGen) return { cancelled: true, loadGen: gen };
+    if (gen !== state.loadGen) {
+      closeLog();
+      return { cancelled: true, loadGen: gen };
+    }
 
     let intentionalStop = false;
     const child = spawn(serverPath, args, {
@@ -1455,7 +1648,7 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
     let stderrBuf = '';
     const makeChunkHandler = (isErr) => (buf) => {
       const text = buf.toString('utf8');
-      try { fs.appendFileSync(logPath, text); } catch { /* */ }
+      writeLog(text);
       let merged = (isErr ? stderrBuf : stdoutBuf) + text;
       const parts = merged.split(/\r?\n/);
       const tail = parts.pop() || '';
@@ -1465,6 +1658,8 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
     };
     child.on('error', (err) => {
       if (state.child === child) state.child = null;
+      closeLog();
+      wakeActiveLoad();
       if (!intentionalStop && gen === state.loadGen && state.phase !== 'ready') {
         state.lastError = String(err.message || err);
         state.starting = false;
@@ -1476,9 +1671,11 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
 
     child.on('exit', (code, signal) => {
       try {
-        fs.appendFileSync(path.join(DATA, 'server.exit'), `${code} ${signal || ''} gen=${gen} ${new Date().toISOString()}\n`);
+        fs.appendFileSync(path.join(path.dirname(logPath), 'server.exit'), `${code} ${signal || ''} gen=${gen} ${new Date().toISOString()}\n`);
       } catch { /* */ }
       if (state.child === child) state.child = null;
+      closeLog();
+      wakeActiveLoad();
       if (!intentionalStop && gen === state.loadGen && state.phase !== 'ready') {
         state.lastError = `llama-server exited early code=${code}`;
         state.starting = false;
@@ -1496,28 +1693,40 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
 
     let healthyProbe = null;
     const deadline = Date.now() + 300000;
+    let pollAttempt = 0;
     while (Date.now() < deadline) {
       if (gen !== state.loadGen) {
         intentionalStop = true;
         try { child.kill(); } catch { /* */ }
         await killPid(child.pid);
+        closeLog();
         return { cancelled: true, loadGen: gen };
       }
       if (child.exitCode != null) {
+        closeLog();
         throw new Error(`llama-server exited early code=${child.exitCode}; see data/server.log`);
       }
-      const p = await probe(state.port);
+      const p = await probe(state.port, { includeProps: false, timeoutMs: 1000 });
       if (p.ok) {
-        healthyProbe = p;
+        let props = null;
+        try {
+          const propsRes = await httpGetJson(`http://127.0.0.1:${state.port}/props`, 2000);
+          props = propsRes.body;
+        } catch { /* optional */ }
+        healthyProbe = { ...p, props };
         break;
       }
-      emit({ loadGen: gen, phase: state.phase === 'warming' ? 'warming' : 'loading_weights', message: state.message || 'Waiting for health…' });
-      await sleep(500);
+      if (pollAttempt % 5 === 0) {
+        emit({ loadGen: gen, phase: state.phase === 'warming' ? 'warming' : 'loading_weights', message: state.message || 'Waiting for health…' });
+      }
+      pollAttempt += 1;
+      await sleepInterruptible(pollAttempt < 6 ? 40 : 100);
     }
     if (!healthyProbe) {
       intentionalStop = true;
       try { child.kill(); } catch { /* */ }
       await killPid(child.pid);
+      closeLog();
       throw new Error('llama-server health timeout');
     }
     if (gen !== state.loadGen) {
@@ -1525,6 +1734,7 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
       try { child.kill(); } catch { /* */ }
       await killPid(child.pid);
       if (state.child === child) state.child = null;
+      closeLog();
       return { cancelled: true, loadGen: gen };
     }
 
@@ -1541,7 +1751,7 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
 
     if (health.warning) {
       runtime.warning = health.warning;
-      try { fs.appendFileSync(logPath, `[runtime-warning] ${health.warning}\n`); } catch { /* */ }
+      writeLog(`[runtime-warning] ${health.warning}\n`);
     }
 
     state.starting = false;
@@ -1571,6 +1781,7 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
 /** Bump gen so in-flight selectModel cancels. */
 function cancelCurrentLoad() {
   state.loadGen += 1;
+  wakeActiveLoad();
   const child = state.child;
   if (child && state.phase !== 'ready') {
     try { child.kill(); } catch { /* */ }
@@ -1592,6 +1803,7 @@ async function stopServedPort(port) {
   // Cancel any in-flight selectModel before awaiting process discovery so a load
   // cannot spawn or retry after unload begins.
   const stopGen = ++state.loadGen;
+  wakeActiveLoad();
   state.starting = false;
 
   const ownedChild = state.child;
@@ -1620,7 +1832,10 @@ async function stopServedPort(port) {
   // missed (e.g. LLAMA_ARG_PORT, missing --port, or restricted command line).
   if (matched.length === 0) {
     const knownLlamaPids = new Set(before.map((s) => s.ProcessId).filter(Boolean));
-    const [listeningPids, pr] = await Promise.all([findListeningPidsOnPort(target), probe(target)]);
+    const [listeningPids, pr] = await Promise.all([
+      findListeningPidsOnPort(target),
+      probe(target, { includeProps: false, timeoutMs: 1000 }),
+    ]);
     if (state.loadGen !== stopGen) {
       return { port: target, killed: [], cancelled: true };
     }
@@ -1634,6 +1849,7 @@ async function stopServedPort(port) {
 
   const killed = [];
   const seen = new Set();
+  const killTasks = [];
   for (const s of matched) {
     const pid = s.ProcessId;
     if (!pid || seen.has(pid)) continue;
@@ -1641,9 +1857,10 @@ async function stopServedPort(port) {
     if (ownedChild && ownedChild.pid === pid) {
       try { ownedChild.kill(); } catch { /* */ }
     }
-    await killPid(pid);
     killed.push(pid);
+    killTasks.push(killPid(pid));
   }
+  if (killTasks.length) await Promise.all(killTasks);
 
   if (state.loadGen !== stopGen) {
     return { port: target, killed, cancelled: true };
@@ -1663,11 +1880,11 @@ async function stopServedPort(port) {
   // Wait until probe fails; if a llama-server is still answering on `target`,
   // do one final listener lookup (e.g. child wrapper spawned another PID).
   let stillUp = false;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 60; i++) {
     if (state.loadGen !== stopGen) {
       return { port: target, killed, cancelled: true };
     }
-    const pr = await probe(target);
+    const pr = await probe(target, { includeProps: false, timeoutMs: 400 });
     if (!pr.ok && !isLlamaProbe(pr)) {
       stillUp = false;
       break;
@@ -1675,14 +1892,16 @@ async function stopServedPort(port) {
     stillUp = true;
     if (i === 4 && isLlamaProbe(pr)) {
       const extraPids = await findListeningPidsOnPort(target);
+      const extraKills = [];
       for (const pid of extraPids) {
         if (!pid || seen.has(pid)) continue;
         seen.add(pid);
-        await killPid(pid);
         killed.push(pid);
+        extraKills.push(killPid(pid));
       }
+      if (extraKills.length) await Promise.all(extraKills);
     }
-    await sleep(250);
+    await sleep(i < 5 ? 25 : 75);
   }
 
   if (state.loadGen === stopGen) {
@@ -1732,6 +1951,8 @@ module.exports = {
   findListeningPidsOnPort,
   parsePortFromCmd,
   parsePosixPsOutput,
+  parseWinTasklistOutput,
+  normalizeLoadMode,
   discoverVulkanBinDirs,
   buildChildEnv,
   resolveKvCacheTypes,

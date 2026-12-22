@@ -356,15 +356,37 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(customSpecArgs.filter((a) => a === '--spec-type').length, 1);
     assert.equal(customSpecArgs[customSpecArgs.indexOf('--spec-type') + 1], 'draft-mtp');
 
-    // MoE models in auto mode enable --load-mode none and --no-op-offload by default.
+    // MoE models in auto mode default to fast --load-mode mmap, --no-warmup, and --no-op-offload.
     const moeMeta = {
       layers: 24, embeddingLength: 2304, headCount: 24, headCountKv: 8, keyLength: 128, valueLength: 128,
       slidingWindow: 1024, isMoE: true, expertCount: 128, expertUsed: 8,
     };
     const moeArgs = llama.buildArgs({ ...DEFAULTS, gpu_layers: 'auto' }, '/models/moe.gguf', null, { meta: moeMeta });
     assert.equal(moeArgs.includes('--no-op-offload'), true);
-    assert.equal(moeArgs[moeArgs.indexOf('--load-mode') + 1], 'none');
+    assert.equal(moeArgs[moeArgs.indexOf('--load-mode') + 1], 'mmap');
+    assert.equal(moeArgs.includes('--no-warmup'), true);
     assert.equal(moeArgs.includes('--moe-cache-fit'), true);
+
+    // Explicit load_mode / skip_warmup settings and extra_args overrides are honored.
+    const dioArgs = llama.buildArgs(
+      { ...DEFAULTS, load_mode: 'dio', skip_warmup: false },
+      '/models/moe.gguf',
+      null,
+      { meta: moeMeta }
+    );
+    assert.equal(dioArgs[dioArgs.indexOf('--load-mode') + 1], 'dio');
+    assert.equal(dioArgs.includes('--no-warmup'), false);
+
+    const overrideLmArgs = llama.buildArgs(
+      { ...DEFAULTS, extra_args: ['--jinja', '-lm', 'none', '--warmup'] },
+      '/models/moe.gguf',
+      null,
+      { meta: moeMeta }
+    );
+    assert.equal(overrideLmArgs.includes('--load-mode'), false);
+    assert.equal(overrideLmArgs[overrideLmArgs.indexOf('-lm') + 1], 'none');
+    assert.equal(overrideLmArgs.includes('--no-warmup'), false);
+    assert.equal(overrideLmArgs.includes('--warmup'), true);
 
     // Generic looped MoE core-first placement: pins 1x outer experts to CPU, keeps token_embd
     // on GPU, and packs contiguous 3x looped-core layers into VRAM with -ngl 99 -fit off.
@@ -419,18 +441,20 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(loopedArgs[loopedArgs.indexOf('--poll') + 1], '100');
     assert.equal(loopedArgs.includes('--moe-cache-fit'), false);
 
-    // When VRAM easily holds the full looped model, fall back to stock -ngl auto -fit on (100% GPU).
+    // When VRAM easily holds the full looped MoE model, launch directly with -ngl 999 -fit off (skips ~5s -fit probing).
     const fullVramArgs = llama.buildArgs(
       { ...DEFAULTS, gpu_layers: 'auto', context_size: 8192 },
       '/models/any-looped-moe.gguf',
       null,
       { meta: loopedMeta, freeVramMib: 24000 }
     );
-    assert.equal(fullVramArgs[fullVramArgs.indexOf('-ngl') + 1], 'auto');
-    assert.equal(fullVramArgs[fullVramArgs.indexOf('-fit') + 1], 'on');
+    assert.equal(fullVramArgs[fullVramArgs.indexOf('-ngl') + 1], '999');
+    assert.equal(fullVramArgs[fullVramArgs.indexOf('-fit') + 1], 'off');
     assert.equal(fullVramArgs.includes('-ot'), false);
+    assert.equal(fullVramArgs.includes('--moe-cache-fit'), false);
+    assert.equal(fullVramArgs.includes('--no-op-offload'), false);
 
-    // Dense models that fit in free VRAM use -ngl 999 -fit off + Vulkan throughput flags.
+    // Dense models that fit in free VRAM use -ngl 999 -fit off + fast mmap load & throughput flags.
     const nanbeigeMeta = {
       layers: 22,
       embeddingLength: 3072,
@@ -454,7 +478,8 @@ describe('llama Vulkan launch environment & args', () => {
     );
     assert.equal(denseFullArgs[denseFullArgs.indexOf('-ngl') + 1], '999');
     assert.equal(denseFullArgs[denseFullArgs.indexOf('-fit') + 1], 'off');
-    assert.equal(denseFullArgs[denseFullArgs.indexOf('--load-mode') + 1], 'none');
+    assert.equal(denseFullArgs[denseFullArgs.indexOf('--load-mode') + 1], 'mmap');
+    assert.equal(denseFullArgs.includes('--no-warmup'), true);
     assert.equal(denseFullArgs[denseFullArgs.indexOf('--poll') + 1], '100');
     assert.equal(denseFullArgs[denseFullArgs.indexOf('-b') + 1], '2048');
 
@@ -782,6 +807,8 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(cudaEnv.GGML_CUDA_CACHE_SAME_STREAM, '1');
     assert.equal(cudaEnv.GGML_CUDA_CACHE_FILL_BLOCKS, '8');
     assert.equal(cudaEnv.LLAMA_SPEC_DFLASH_NGRAM_EXTEND, '1');
+    assert.equal(cudaEnv.CUDA_CACHE_MAXSIZE, '2147483648');
+    assert.equal(cudaEnv.CUDA_CACHE_DISABLE, '0');
     assert.match(cudaEnv.Path, /^D:\\LocalAI\\llama\.cpp\\build-cuda-inkling2\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12\.8\\bin;/);
 
     const cudaRt = llama.createRuntimeState({ freeMib: 6219, totalMib: 8192, name: 'GTX 1070 Ti' }, 'cuda');
@@ -975,6 +1002,140 @@ describe('llama Vulkan launch environment & args', () => {
     assert.equal(parsed[0].ProcessId, 101);
     assert.equal(parsed[0].ExecutablePath, '/Users/a b/Personal Development/LocalAI/llama.cpp/bin/llama-server');
     assert.equal(parsed[1].ProcessId, 102);
+
+    assert.deepEqual(
+      llama.parseWinTasklistOutput('INFO: No tasks are running which match the specified criteria.\r\n'),
+      []
+    );
+    assert.deepEqual(
+      llama.parseWinTasklistOutput([
+        '"llama-server.exe","4120","Console","1","2,000,000 K"',
+        `"llama-server.exe","${process.pid}","Console","1","100 K"`,
+        '"node.exe","9999","Console","1","50,000 K"',
+      ].join('\r\n')),
+      [4120]
+    );
+  });
+
+  it('persists GGUF header metadata to disk cache and invalidates on file change', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-gguf-cache-'));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = path.join(tmp, 'data');
+    try {
+      const f = path.join(tmp, 'cached.gguf');
+      // Include a large skipped fixed-size array (scores) and string array (tokens) across window bounds.
+      const nTok = 4096;
+      const tokChunks = [u32(8), u64(nTok)];
+      for (let i = 0; i < nTok; i++) tokChunks.push(packStr(`t_${i}_piece`));
+      const scoresChunk = Buffer.concat([u32(6), u64(nTok), Buffer.alloc(nTok * 4)]);
+      const buildFile = (layers) => Buffer.concat([
+        Buffer.from('GGUF', 'utf8'),
+        u32(3), u64(0), u64(4),
+        packStr('general.architecture'), u32(8), packStr('llama'),
+        packStr('llama.block_count'), u32(4), u32(layers),
+        packStr('tokenizer.ggml.scores'), u32(9), scoresChunk,
+        packStr('tokenizer.ggml.tokens'), u32(9), ...tokChunks,
+      ]);
+      fs.writeFileSync(f, buildFile(32));
+      ggufMeta.clearCache({ includeDisk: true });
+      const m1 = ggufMeta.readGgufMeta(f);
+      assert.equal(m1.layers, 32);
+      ggufMeta.flushCache();
+
+      // Simulate cold server restart: fresh module instance loads from disk cache.
+      delete require.cache[require.resolve('../interface/server/ggufMeta')];
+      const ggufMeta2 = require('../interface/server/ggufMeta');
+      const m2 = ggufMeta2.readGgufMeta(f);
+      assert.equal(m2.layers, 32);
+
+      // External update changes mtime/content -> cache must invalidate and re-read.
+      fs.writeFileSync(f, buildFile(40));
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(f, future, future);
+      const m3 = ggufMeta2.readGgufMeta(f);
+      assert.equal(m3.layers, 40);
+      ggufMeta2.clearCache({ includeDisk: true });
+    } finally {
+      if (prevDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDataDir;
+      delete require.cache[require.resolve('../interface/server/ggufMeta')];
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('selectModel fast-adopts owned server and switches models without stalling', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-fast-select-'));
+    const m1 = path.join(tmp, 'a.gguf');
+    const m2 = path.join(tmp, 'b.gguf');
+    fs.writeFileSync(m1, 'GGUF');
+    fs.writeFileSync(m2, 'GGUF');
+    const fakeSrv = path.join(tmp, 'fake-llama-server');
+    fs.writeFileSync(fakeSrv, `#!/usr/bin/env node
+      const http = require('http');
+      const args = process.argv.slice(2);
+      const port = Number(args[args.indexOf('--port') + 1]);
+      const model = args[args.indexOf('-m') + 1];
+      let ready = false;
+      const srv = http.createServer((req, res) => {
+        if (req.url === '/health') {
+          if (!ready) { res.writeHead(503, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'Loading model' } })); }
+          res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ status: 'ok' }));
+        }
+        if (req.url === '/props') {
+          res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ model_path: model }));
+        }
+        res.writeHead(404); res.end();
+      });
+      srv.listen(port, '127.0.0.1', () => {
+        setTimeout(() => {
+          ready = true;
+          process.stderr.write('main: server is listening on http://127.0.0.1:' + port + '\\n');
+        }, 25);
+      });
+    `, { mode: 0o755 });
+
+    const getFreePort = () => new Promise((resolve, reject) => {
+      const s = http.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+      s.on('error', reject);
+    });
+    const port = await getFreePort();
+    const prevState = { ...llama.state };
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = path.join(tmp, 'data');
+    llama.state.logPath = path.join(tmp, 'server.log');
+    const s = { ...DEFAULTS, llama_server_path: fakeSrv, llama_port: port, models_folder: tmp };
+    try {
+      const r1 = await llama.selectModel(s, m1, null);
+      assert.equal(r1.started, true);
+      assert.ok(llama.state.child, 'owned child should be tracked');
+      const pid1 = r1.pid;
+
+      // Re-selecting same model adopts quickly via port probe and retains ownership of state.child.
+      const tAdopt = Date.now();
+      const rAdopt = await llama.selectModel(s, m1, null);
+      assert.equal(rAdopt.adopted, true);
+      assert.equal(rAdopt.pid, pid1);
+      assert.ok(llama.state.child && llama.state.child.pid === pid1, 're-selecting owned model must preserve state.child');
+      assert.ok(Date.now() - tAdopt < 500, 'same-model adopt should complete without process scan');
+
+      // Switching to m2 must cleanly stop m1 and become ready quickly (not stall 15s).
+      const tSwitch = Date.now();
+      const r2 = await llama.selectModel(s, m2, null);
+      assert.equal(r2.started, true);
+      assert.notEqual(r2.pid, pid1);
+      assert.equal(r2.props.model_path, m2);
+      assert.ok(Date.now() - tSwitch < 3000, 'model switch should complete rapidly without 15s timeout');
+    } finally {
+      await llama.stopOwned();
+      Object.assign(llama.state, prevState);
+      if (prevDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDataDir;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('stopServedPort stops adopted server via listening port and cancels in-flight selectModel', async () => {

@@ -528,10 +528,7 @@ async function handleApi(req, res, url) {
       if (closed) return;
       writeEv(ev);
       if (ev.phase === 'ready' || ev.phase === 'error') {
-        // keep stream open briefly so client gets final event; end after
-        setTimeout(() => {
-          try { res.end(); } catch { /* */ }
-        }, 50);
+        try { if (!res.writableEnded) res.end(); } catch { /* */ }
       }
     });
 
@@ -540,21 +537,21 @@ async function handleApi(req, res, url) {
     llama.selectModel(s, modelPath, mmprojPath, { draftModelPath })
       .then((result) => {
         if (result && result.cancelled) {
-          if (!closed) writeEv({ phase: 'cancelled', ...result });
+          if (!closed && !res.writableEnded) writeEv({ phase: 'cancelled', ...result });
         } else if (agentBridge.status.running) {
           // Warmup fills the shared llama slot with [system + tools] (~2k+ tokens); skip until MCP agent is active.
           scheduleAgentWarmup(s, { force: true });
         }
       })
       .catch((e) => {
-        writeEv({ phase: 'error', error: String(e.message || e), message: String(e.message || e) });
+        if (!closed && !res.writableEnded) {
+          writeEv({ phase: 'error', error: String(e.message || e), message: String(e.message || e) });
+        }
       })
       .finally(() => {
         unsub();
         if (!closed && !res.writableEnded) {
-          setTimeout(() => {
-            try { res.end(); } catch { /* */ }
-          }, 50);
+          try { res.end(); } catch { /* */ }
         }
       });
     return;

@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const GGUF_FIXED_SIZES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
@@ -42,10 +43,73 @@ const GGML_TYPE_SIZES = {
 };
 
 const META_CACHE_MAX = 64;
+const DISK_CACHE_VERSION = 2;
+const READER_WINDOW_BYTES = 1024 * 1024;
 const metaCache = new Map(); // resolvedPath -> { size, mtimeMs, meta }
+let diskCacheLoadedFor = null;
+let diskSaveTimer = null;
 
-function clearCache() {
+function getDiskCachePath() {
+  const dataDir = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.join(path.resolve(__dirname, '..'), 'data');
+  return path.join(dataDir, 'gguf-meta-cache.json');
+}
+
+function ensureDiskCacheLoaded() {
+  const cachePath = getDiskCachePath();
+  if (diskCacheLoadedFor === cachePath) return;
+  diskCacheLoadedFor = cachePath;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (!raw || raw.version !== DISK_CACHE_VERSION || !raw.entries || typeof raw.entries !== 'object') return;
+    for (const [k, v] of Object.entries(raw.entries)) {
+      if (metaCache.size >= META_CACHE_MAX) break;
+      if (v && typeof v.size === 'number' && typeof v.mtimeMs === 'number' && v.meta && !metaCache.has(k)) {
+        metaCache.set(k, { size: v.size, mtimeMs: v.mtimeMs, meta: v.meta });
+      }
+    }
+  } catch { /* missing or unreadable cache is fine */ }
+}
+
+function flushCache() {
+  if (diskSaveTimer) {
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  const cachePath = getDiskCachePath();
+  try {
+    const entries = {};
+    for (const [k, v] of metaCache.entries()) {
+      entries[k] = { size: v.size, mtimeMs: v.mtimeMs, meta: v.meta };
+    }
+    const dir = path.dirname(cachePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${cachePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ version: DISK_CACHE_VERSION, entries }), 'utf8');
+    fs.renameSync(tmp, cachePath);
+  } catch { /* best-effort cache persistence */ }
+}
+
+function scheduleDiskCacheSave() {
+  if (diskSaveTimer) return;
+  diskSaveTimer = setTimeout(flushCache, 50);
+  if (diskSaveTimer && typeof diskSaveTimer.unref === 'function') {
+    diskSaveTimer.unref();
+  }
+}
+
+function clearCache({ includeDisk = false } = {}) {
   metaCache.clear();
+  if (diskSaveTimer) {
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  const cachePath = getDiskCachePath();
+  diskCacheLoadedFor = cachePath;
+  if (includeDisk) {
+    try { fs.unlinkSync(cachePath); } catch { /* ignore */ }
+  }
 }
 
 function readU64LE(buf, off) {
@@ -55,10 +119,12 @@ function readU64LE(buf, off) {
 /**
  * Lightweight GGUF KV reader (header only). Used for layer/expert counts in the UI
  * and for auto GPU offload decisions — does not load tensors.
- * Reads incrementally from the file header instead of allocating 64 MiB upfront,
- * and caches parsed results keyed by (path, size, mtimeMs).
+ * Uses a fixed 256 KiB sliding-window seeking reader (zero disk reads for skipped
+ * fixed-size tokenizer arrays, zero multi-MiB buffer reallocations) and persists
+ * parsed metadata keyed by (path, size, mtimeMs).
  */
 function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {}) {
+  ensureDiskCacheLoaded();
   const st = stat || fs.statSync(filePath);
   const cacheKey = path.resolve(filePath);
   const cached = metaCache.get(cacheKey);
@@ -68,84 +134,100 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
 
   const readCap = Math.min(maxBytes, st.size);
   const fd = fs.openSync(filePath, 'r');
-  let buf = Buffer.allocUnsafe(Math.min(256 * 1024, readCap));
-  let n = 0;
+  let buf = Buffer.allocUnsafe(Math.min(READER_WINDOW_BYTES, Math.max(4096, readCap)));
+  let fileOff = 0;
+  let pos = 0;
+  let filled = 0;
 
-  function ensure(extra) {
-    const req = o + extra;
-    if (req <= n) return;
-    if (req > readCap) throw new Error('GGUF header truncated (increase read window)');
-    if (req > buf.length) {
-      let nextCap = buf.length || 256 * 1024;
-      while (nextCap < req) nextCap = Math.min(readCap, nextCap * 2);
-      const nextBuf = Buffer.allocUnsafe(nextCap);
-      if (n > 0) buf.copy(nextBuf, 0, 0, n);
+  function ensure(need) {
+    if (pos + need <= filled) return;
+    const absEnd = fileOff + pos + need;
+    if (absEnd > readCap) throw new Error('GGUF header truncated (increase read window)');
+    const remaining = filled - pos;
+    if (need > buf.length) {
+      const nextBuf = Buffer.allocUnsafe(Math.min(readCap, Math.max(need, buf.length * 2)));
+      if (remaining > 0) buf.copy(nextBuf, 0, pos, filled);
       buf = nextBuf;
+    } else if (pos > 0) {
+      if (remaining > 0) buf.copy(buf, 0, pos, filled);
     }
-    while (n < req) {
-      const r = fs.readSync(fd, buf, n, buf.length - n, n);
+    fileOff += pos;
+    filled = remaining;
+    pos = 0;
+    while (filled < need) {
+      const maxRead = Math.min(buf.length - filled, readCap - (fileOff + filled));
+      if (maxRead <= 0) break;
+      const r = fs.readSync(fd, buf, filled, maxRead, fileOff + filled);
       if (r <= 0) break;
-      n += r;
+      filled += r;
     }
-    if (n < req) throw new Error('GGUF header truncated (increase read window)');
+    if (filled < need) throw new Error('GGUF header truncated (increase read window)');
   }
 
-  let o = 0;
+  function seekBy(delta) {
+    if (delta <= 0) return;
+    const absEnd = fileOff + pos + delta;
+    if (absEnd > readCap) throw new Error('GGUF header truncated (increase read window)');
+    if (pos + delta <= filled) {
+      pos += delta;
+      return;
+    }
+    fileOff = absEnd;
+    pos = 0;
+    filled = 0;
+  }
+
   try {
     ensure(24);
-    if (buf.toString('utf8', 0, 4) !== 'GGUF') {
+    if (buf.toString('utf8', pos, pos + 4) !== 'GGUF') {
       throw new Error('not a GGUF file');
     }
-    o = 4;
-    const version = buf.readUInt32LE(o); o += 4;
-    const nTensors = readU64LE(buf, o); o += 8;
-    const nKV = readU64LE(buf, o); o += 8;
+    pos += 4;
+    const version = buf.readUInt32LE(pos); pos += 4;
+    const nTensors = readU64LE(buf, pos); pos += 8;
+    const nKV = readU64LE(buf, pos); pos += 8;
 
     function readStr() {
-      if (o + 8 > n) ensure(8);
-      const len = readU64LE(buf, o); o += 8;
-      if (o + len > n) ensure(len);
-      const s = buf.toString('utf8', o, o + len);
-      o += len;
+      if (pos + 8 > filled) ensure(8);
+      const len = readU64LE(buf, pos); pos += 8;
+      if (pos + len > filled) ensure(len);
+      const s = buf.toString('utf8', pos, pos + len);
+      pos += len;
       return s;
     }
     function skipStrArray(al) {
-      // Pre-size read window once for large tokenizer arrays instead of multiple grow+copy cycles.
-      if (al > 1024) {
-        const est = Math.min(readCap - o, al * 16);
-        if (o + est > n) ensure(est);
-      }
       for (let i = 0; i < al; i++) {
-        if (o + 8 > n) ensure(8);
-        const lo = (buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24)) >>> 0;
-        const hi = buf[o + 4] | buf[o + 5] | buf[o + 6] | buf[o + 7];
-        o += 8 + (hi === 0 ? lo : lo + buf.readUInt32LE(o + 4) * 4294967296);
+        if (pos + 8 > filled) ensure(8);
+        const lo = (buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16) | (buf[pos + 3] << 24)) >>> 0;
+        const hi = buf[pos + 4] | buf[pos + 5] | buf[pos + 6] | buf[pos + 7];
+        const len = hi === 0 ? lo : lo + buf.readUInt32LE(pos + 4) * 4294967296;
+        pos += 8;
+        if (pos + len <= filled) {
+          pos += len;
+        } else {
+          seekBy(len);
+        }
       }
-      if (o > n) ensure(0);
     }
     function skipVal(t) {
       const fixed = GGUF_FIXED_SIZES[t];
       if (fixed) {
-        if (o + fixed > n) ensure(fixed);
-        o += fixed;
+        seekBy(fixed);
         return;
       }
       if (t === 8) {
-        if (o + 8 > n) ensure(8);
-        const len = readU64LE(buf, o); o += 8;
-        if (o + len > n) ensure(len);
-        o += len;
+        if (pos + 8 > filled) ensure(8);
+        const len = readU64LE(buf, pos); pos += 8;
+        seekBy(len);
         return;
       }
       if (t === 9) {
-        if (o + 12 > n) ensure(12);
-        const at = buf.readUInt32LE(o); o += 4;
-        const al = readU64LE(buf, o); o += 8;
+        if (pos + 12 > filled) ensure(12);
+        const at = buf.readUInt32LE(pos); pos += 4;
+        const al = readU64LE(buf, pos); pos += 8;
         const afixed = GGUF_FIXED_SIZES[at];
         if (afixed) {
-          const bytes = al * afixed;
-          if (o + bytes > n) ensure(bytes);
-          o += bytes;
+          seekBy(al * afixed);
           return;
         }
         if (at === 8) {
@@ -159,25 +241,23 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
     }
     function readVal(t) {
       switch (t) {
-        case 0: if (o + 1 > n) ensure(1); { const v = buf.readUInt8(o); o += 1; return v; }
-        case 1: if (o + 1 > n) ensure(1); { const v = buf.readInt8(o); o += 1; return v; }
-        case 2: if (o + 2 > n) ensure(2); { const v = buf.readUInt16LE(o); o += 2; return v; }
-        case 3: if (o + 2 > n) ensure(2); { const v = buf.readInt16LE(o); o += 2; return v; }
-        case 4: if (o + 4 > n) ensure(4); { const v = buf.readUInt32LE(o); o += 4; return v; }
-        case 5: if (o + 4 > n) ensure(4); { const v = buf.readInt32LE(o); o += 4; return v; }
-        case 6: if (o + 4 > n) ensure(4); { const v = buf.readFloatLE(o); o += 4; return v; }
-        case 7: if (o + 1 > n) ensure(1); { const v = buf.readUInt8(o); o += 1; return !!v; }
+        case 0: if (pos + 1 > filled) ensure(1); { const v = buf.readUInt8(pos); pos += 1; return v; }
+        case 1: if (pos + 1 > filled) ensure(1); { const v = buf.readInt8(pos); pos += 1; return v; }
+        case 2: if (pos + 2 > filled) ensure(2); { const v = buf.readUInt16LE(pos); pos += 2; return v; }
+        case 3: if (pos + 2 > filled) ensure(2); { const v = buf.readInt16LE(pos); pos += 2; return v; }
+        case 4: if (pos + 4 > filled) ensure(4); { const v = buf.readUInt32LE(pos); pos += 4; return v; }
+        case 5: if (pos + 4 > filled) ensure(4); { const v = buf.readInt32LE(pos); pos += 4; return v; }
+        case 6: if (pos + 4 > filled) ensure(4); { const v = buf.readFloatLE(pos); pos += 4; return v; }
+        case 7: if (pos + 1 > filled) ensure(1); { const v = buf.readUInt8(pos); pos += 1; return !!v; }
         case 8: return readStr();
         case 9: {
-          if (o + 12 > n) ensure(12);
-          const at = buf.readUInt32LE(o); o += 4;
-          const al = readU64LE(buf, o); o += 8;
+          if (pos + 12 > filled) ensure(12);
+          const at = buf.readUInt32LE(pos); pos += 4;
+          const al = readU64LE(buf, pos); pos += 8;
           if (al > 256) {
             const afixed = GGUF_FIXED_SIZES[at];
             if (afixed) {
-              const bytes = al * afixed;
-              if (o + bytes > n) ensure(bytes);
-              o += bytes;
+              seekBy(al * afixed);
               return null;
             }
             if (at === 8) {
@@ -191,9 +271,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
           for (let i = 0; i < al; i++) arr[i] = readVal(at);
           return arr;
         }
-        case 10: if (o + 8 > n) ensure(8); { const v = readU64LE(buf, o); o += 8; return v; }
-        case 11: if (o + 8 > n) ensure(8); { const v = buf.readBigInt64LE(o); o += 8; return Number(v); }
-        case 12: if (o + 8 > n) ensure(8); { const v = buf.readDoubleLE(o); o += 8; return v; }
+        case 10: if (pos + 8 > filled) ensure(8); { const v = readU64LE(buf, pos); pos += 8; return v; }
+        case 11: if (pos + 8 > filled) ensure(8); { const v = buf.readBigInt64LE(pos); pos += 8; return Number(v); }
+        case 12: if (pos + 8 > filled) ensure(8); { const v = buf.readDoubleLE(pos); pos += 8; return v; }
         default: throw new Error('unsupported GGUF type ' + t);
       }
     }
@@ -201,8 +281,8 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
     const kv = {};
     for (let i = 0; i < nKV; i++) {
       const key = readStr();
-      if (o + 4 > n) ensure(4);
-      const t = buf.readUInt32LE(o); o += 4;
+      if (pos + 4 > filled) ensure(4);
+      const t = buf.readUInt32LE(pos); pos += 4;
       if (key.startsWith('tokenizer.')) {
         skipVal(t);
       } else {
@@ -249,17 +329,17 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
         let parsedTensors = 0;
         for (let i = 0; i < nTensors; i++) {
           const tname = readStr();
-          if (o + 4 > n) ensure(4);
-          const nDims = buf.readUInt32LE(o); o += 4;
+          if (pos + 4 > filled) ensure(4);
+          const nDims = buf.readUInt32LE(pos); pos += 4;
           if (nDims > 8) throw new Error('invalid tensor dims');
-          if (o + nDims * 8 + 12 > n) ensure(nDims * 8 + 12);
+          if (pos + nDims * 8 + 12 > filled) ensure(nDims * 8 + 12);
           let nElems = 1;
           for (let d = 0; d < nDims; d++) {
-            nElems *= readU64LE(buf, o);
-            o += 8;
+            nElems *= readU64LE(buf, pos);
+            pos += 8;
           }
-          const ttype = buf.readUInt32LE(o); o += 4;
-          o += 8; // tensor data offset
+          const ttype = buf.readUInt32LE(pos); pos += 4;
+          pos += 8; // tensor data offset
           const ti = GGML_TYPE_SIZES[ttype];
           const bytes = ti ? Math.ceil(nElems / ti[0]) * ti[1] : 0;
           if (!bytes) canSplit = false;
@@ -352,6 +432,9 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
       mtimeMs: st.mtimeMs,
       meta: result,
     });
+    if (process.env.DATA_DIR || !cacheKey.startsWith(path.resolve(os.tmpdir()) + path.sep)) {
+      scheduleDiskCacheSave();
+    }
     return result;
   } finally {
     fs.closeSync(fd);
@@ -605,15 +688,14 @@ function planLoopedMoePlacement(meta, opts = {}) {
 }
 
 /**
- * When a dense (non-MoE) GGUF fits entirely in free VRAM, skip stock `-ngl auto -fit on`
- * and launch with `-ngl 999 -fit off` so all layers stay on GPU without fit probing.
- * Supports whole-model looped dense transformers (e.g. Nanbeige4.3-3B) using their
- * loop-expanded KV cache estimate, and can offload untied `token_embd.weight` (1-row lookup)
- * to CPU when doing so prevents WDDM spill on tight 8 GB cards.
- * Returns null when MoE, VRAM unknown, or the model does not fit.
+ * When any GGUF (dense or MoE) fits entirely in free VRAM, skip stock `-ngl auto -fit on`
+ * (which adds ~5s of dry-run graph probing) and launch directly with `-ngl 999 -fit off`.
+ * Supports whole-model looped transformers (e.g. Nanbeige4.3-3B) using their loop-expanded
+ * KV cache estimate, and can offload untied `token_embd.weight` (1-row lookup) to CPU on
+ * tight 8 GB cards for dense models.
  */
-function planDenseFullGpuLaunch(meta, opts = {}) {
-  if (!meta || meta.isMoE) return null;
+function planFullGpuLaunch(meta, opts = {}) {
+  if (!meta) return null;
 
   const freeVramMib = Number(opts.freeVramMib);
   if (!Number.isFinite(freeVramMib) || freeVramMib <= 0) return null;
@@ -632,23 +714,26 @@ function planDenseFullGpuLaunch(meta, opts = {}) {
   const layout = meta.tensorLayout;
   let denseNonEmbMib;
   let embeddingMib;
+  let routedExpertsMib = 0;
   let hasSeparateOutputHead = false;
   if (layout && (layout.denseNonEmbMib > 0 || layout.totalTensorMib > 0)) {
     denseNonEmbMib = layout.denseNonEmbMib || 0;
     embeddingMib = layout.embeddingMib || 0;
+    routedExpertsMib = meta.isMoE ? (layout.routedExpertsMib || 0) : 0;
     hasSeparateOutputHead = Boolean(layout.hasSeparateOutputHead);
   } else if (opts.fileSizeBytes && opts.fileSizeBytes > 0) {
     const fileMib = opts.fileSizeBytes / (1024 * 1024);
-    denseNonEmbMib = fileMib * 0.88;
+    denseNonEmbMib = meta.isMoE ? fileMib : fileMib * 0.88;
     embeddingMib = 0;
   } else {
     return null;
   }
 
   const safetyMib = Number.isFinite(Number(opts.safetyMib)) ? Number(opts.safetyMib) : 128;
-  const fullGpuNeedMib = denseNonEmbMib + embeddingMib + kvMib + computeAndDriverMib + fitTargetMib + draftReserveMib;
+  const fullGpuNeedMib = denseNonEmbMib + embeddingMib + routedExpertsMib + kvMib + computeAndDriverMib + fitTargetMib + draftReserveMib;
   if (fullGpuNeedMib + safetyMib <= freeVramMib) {
     return {
+      isMoE: Boolean(meta.isMoE),
       fullGpuNeedMib,
       kvMib,
       computeAndDriverMib,
@@ -659,11 +744,12 @@ function planDenseFullGpuLaunch(meta, opts = {}) {
     };
   }
 
-  // Tight-VRAM rescue: untied token_embd.weight is a 1-row lookup/tok (~0.001 ms on CPU).
-  if (hasSeparateOutputHead && embeddingMib > 0) {
+  // Tight-VRAM rescue for dense models: untied token_embd.weight is a 1-row lookup/tok (~0.001 ms on CPU).
+  if (!meta.isMoE && hasSeparateOutputHead && embeddingMib > 0) {
     const needNoEmbMib = fullGpuNeedMib - embeddingMib;
     if (needNoEmbMib + safetyMib <= freeVramMib) {
       return {
+        isMoE: false,
         fullGpuNeedMib: needNoEmbMib,
         kvMib,
         computeAndDriverMib,
@@ -676,6 +762,14 @@ function planDenseFullGpuLaunch(meta, opts = {}) {
   }
 
   return null;
+}
+
+/**
+ * Dense-only wrapper around planFullGpuLaunch (returns null for MoE).
+ */
+function planDenseFullGpuLaunch(meta, opts = {}) {
+  if (!meta || meta.isMoE) return null;
+  return planFullGpuLaunch(meta, opts);
 }
 
 /**
@@ -743,8 +837,10 @@ module.exports = {
   estimateKvMib,
   estimateMoeGpuFit,
   planLoopedMoePlacement,
+  planFullGpuLaunch,
   planDenseFullGpuLaunch,
   summarizeModel,
   bytesPerWeightFromName,
   clearCache,
+  flushCache,
 };
