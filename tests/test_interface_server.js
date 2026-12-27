@@ -1509,3 +1509,118 @@ describe('prhVision (PRH image bridge)', () => {
     );
   });
 });
+
+describe('inkling2_bnl (Track2_BNL_MicroLoop_Full) GP104 planner & env', () => {
+  it('plans 100%-VRAM GP104 launch with shared MLA KV and zero speculative decode', () => {
+    const settingsMod = require('../interface/server/settings');
+    const bnlMeta = {
+      architecture: 'inkling2_bnl',
+      layers: 16,
+      embeddingLength: 2304,
+      headCount: 24,
+      headCountKv: 1,
+      expertCount: 128,
+      expertUsed: 8,
+      isMoE: true,
+      loopStart: 4,
+      loopEnd: 12,
+      loopCount: 3,
+      microLoopCount: 3,
+      microLoopFfnLength: 320,
+      moeDeltaRank: 128,
+      kvLoraRank: 384,
+      qkRopeHeadDim: 64,
+      kvSharedAcrossLoops: true,
+      slidingWindow: 1024,
+      slidingWindowPattern: 4,
+      lmHeadSvdRank: 96,
+      tensorLayout: {
+        totalTensorMib: 2576.0,
+        embeddingMib: 469.3,
+        outputHeadMib: 381.9,
+        hasSeparateOutputHead: true,
+        denseNonEmbMib: 548.8,
+        routedExpertsMib: 1557.9,
+        perLayerExpertMib: {},
+      },
+    };
+    assert.equal(ggufMeta.isInklingBnl(bnlMeta), true);
+    const kv8k = ggufMeta.estimateKvMib(bnlMeta, 8192, 'q8_0', 'q4_0');
+    assert.ok(kv8k >= 20 && kv8k <= 35, `expected ~27 MiB MLA KV, got ${kv8k}`);
+
+    const plan = ggufMeta.planInklingBnlLaunch(bnlMeta, { freeVramMib: 6756, ctx: 8192 });
+    assert.ok(plan);
+    assert.equal(plan.offloadEmbeddingToCpu, true);
+    assert.deepEqual(plan.overrides, ['^token_embd\\.weight$=CPU']);
+    assert.ok(plan.projectedGpuMib <= 2650, `expected ~2554 MiB VRAM, got ${plan.projectedGpuMib}`);
+
+    const args = llama.buildArgs(
+      { ...settingsMod.DEFAULTS, llama_server_path: 'llama.cpp/build-cuda-gp104/bin/llama-server.exe' },
+      '/tmp/Inkling-2-Mini-BNL.gguf',
+      null,
+      { meta: bnlMeta, freeVramMib: 6756 },
+    );
+    assert.equal(args[args.indexOf('-ngl') + 1], '999');
+    assert.equal(args[args.indexOf('-fit') + 1], 'off');
+    assert.equal(args[args.indexOf('-ub') + 1], '512');
+    assert.ok(args.includes('^token_embd\\.weight$=CPU'));
+    assert.equal(args.includes('--spec-type'), false);
+
+    const env = llama.buildChildEnv({}, '/tmp/cuda', {
+      backend: 'cuda',
+      inklingBnl: { enabled: true, adaptiveGate: true, nucleusP: 0.96 },
+    });
+    assert.equal(env.GGML_CUDA_ALLOW_PASCAL_GRAPHS, '1');
+    assert.equal(env.GGML_CUDA_BNL_MICROLOOP, '1');
+    assert.equal(env.GGML_CUDA_BNL_SOA32, '1');
+    assert.equal(env.GGML_CUDA_BNL_SVD_HEAD, '1');
+    assert.equal(env.GGML_CUDA_BNL_AITKEN_GATE, '1');
+    assert.equal(env.GGML_CUDA_BNL_NUCLEUS_P, '0.96');
+  });
+
+  it('start-inkling-bnl-gp104.cmd and apply-inkling-bnl-profile.js merge profile non-destructively', () => {
+    const cmdText = fs.readFileSync(path.join(__dirname, '..', 'interface', 'start-inkling-bnl-gp104.cmd'), 'utf8');
+    for (const token of [
+      'apply-inkling-bnl-profile.js',
+      'GGML_CUDA_ALLOW_PASCAL_GRAPHS=1',
+      'GGML_CUDA_WDDM_SPIN_US=2000',
+      'GGML_CUDA_BNL_MICROLOOP=1',
+      'GGML_CUDA_BNL_SOA32=1',
+      'GGML_CUDA_BNL_SVD_HEAD=1',
+      'GGML_CUDA_BNL_AITKEN_GATE=1',
+      'GGML_CUDA_BNL_NUCLEUS_P=0.96',
+      'server\\index.js',
+    ]) {
+      assert.ok(cmdText.includes(token), `start-inkling-bnl-gp104.cmd missing ${token}`);
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-bnl-cmd-'));
+    const fakeServer = path.join(tmpDir, 'llama-server.exe');
+    const fakeModel = path.join(tmpDir, 'Inkling-2-Mini-BNL.gguf');
+    fs.writeFileSync(fakeServer, '', 'utf8');
+    fs.writeFileSync(fakeModel, '', 'utf8');
+    process.env.DATA_DIR = tmpDir;
+    delete require.cache[require.resolve('../interface/server/paths')];
+    delete require.cache[require.resolve('../interface/server/settings')];
+    delete require.cache[require.resolve('../interface/scripts/apply-inkling-bnl-profile')];
+    try {
+      const settingsMod = require('../interface/server/settings');
+      const { applyBnlProfile } = require('../interface/scripts/apply-inkling-bnl-profile');
+      // Seed custom user preference that must survive profile application
+      settingsMod.save({ ...settingsMod.DEFAULTS, temperature: 0.42, spec_decode: 'ngram-mod' });
+      const res = applyBnlProfile({ model: fakeModel, server: fakeServer });
+      assert.equal(res.serverPath, fakeServer);
+      assert.equal(res.serverExists, true);
+      assert.equal(res.selectedModel, fakeModel);
+      assert.equal(res.saved.temperature, 0.42);
+      assert.equal(res.saved.spec_decode, 'none');
+      assert.equal(res.saved.kv_cache_type, 'q8_0/q4_0');
+      assert.equal(res.saved.inkling_bnl_adaptive_gate, true);
+      assert.equal(res.saved.inkling_bnl_nucleus_p, 0.96);
+    } finally {
+      delete process.env.DATA_DIR;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+

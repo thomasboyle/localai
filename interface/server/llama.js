@@ -4,7 +4,14 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { DATA } = require('./paths');
-const { readGgufMeta, planLoopedMoePlacement, planFullGpuLaunch, planDenseFullGpuLaunch } = require('./ggufMeta');
+const {
+  readGgufMeta,
+  isInklingBnl,
+  planInklingBnlLaunch,
+  planLoopedMoePlacement,
+  planFullGpuLaunch,
+  planDenseFullGpuLaunch,
+} = require('./ggufMeta');
 const {
   draftPairsWithTarget,
   findPairedDraftForTarget,
@@ -637,6 +644,7 @@ function buildChildEnv(baseEnv, binDir, {
   vulkanDirs = null,
   cudaDirs = null,
   backend = null,
+  inklingBnl = null,
 } = {}) {
   const childEnv = { ...(baseEnv || {}) };
   const sep = platform === 'win32' ? ';' : ':';
@@ -696,6 +704,24 @@ function buildChildEnv(baseEnv, binDir, {
     }
     if (!hasEnvKey(childEnv, 'CUDA_CACHE_DISABLE')) {
       childEnv.CUDA_CACHE_DISABLE = '0';
+    }
+    if (inklingBnl && inklingBnl.enabled) {
+      if (!hasEnvKey(childEnv, 'GGML_CUDA_BNL_MICROLOOP')) {
+        childEnv.GGML_CUDA_BNL_MICROLOOP = '1';
+      }
+      if (!hasEnvKey(childEnv, 'GGML_CUDA_BNL_SOA32')) {
+        childEnv.GGML_CUDA_BNL_SOA32 = '1';
+      }
+      if (!hasEnvKey(childEnv, 'GGML_CUDA_BNL_SVD_HEAD')) {
+        childEnv.GGML_CUDA_BNL_SVD_HEAD = '1';
+      }
+      if (!hasEnvKey(childEnv, 'GGML_CUDA_BNL_AITKEN_GATE')) {
+        childEnv.GGML_CUDA_BNL_AITKEN_GATE = inklingBnl.adaptiveGate === false ? '0' : '1';
+      }
+      if (!hasEnvKey(childEnv, 'GGML_CUDA_BNL_NUCLEUS_P')) {
+        const np = Number(inklingBnl.nucleusP);
+        childEnv.GGML_CUDA_BNL_NUCLEUS_P = (Number.isFinite(np) && np > 0 && np <= 1) ? String(np) : '0.96';
+      }
     }
   }
   return childEnv;
@@ -1088,8 +1114,9 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
     extras.push('-ctv', ctv);
   }
 
+  const isBnlModel = isInklingBnl(ggufInfo);
   const isLoopedMoe = Boolean(
-    ggufInfo && ggufInfo.isMoE && ggufInfo.loopCount != null && ggufInfo.loopCount > 1
+    !isBnlModel && ggufInfo && ggufInfo.isMoE && ggufInfo.loopCount != null && ggufInfo.loopCount > 1
   );
   // Looped-MoE prefill is PCIe-bound at ub=512. Raise the launch ubatch and plan
   // expert placement with that same ub so the compute buffer stays inside VRAM.
@@ -1120,12 +1147,23 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
       draftReserveMib = Math.round(draftBytes / (1024 * 1024)) + 180;
     }
   }
+  let bnlPlan = null;
   let loopPlan = null;
   let denseFullGpu = null;
   if (autoNgl && !userHasOt && ggufInfo && freeVramMib != null && freeVramMib > 0) {
     let fileSizeBytes = opts && opts.fileSizeBytes != null ? Number(opts.fileSizeBytes) : null;
     if (fileSizeBytes == null && modelPath) {
       try { fileSizeBytes = fs.statSync(modelPath).size; } catch { /* ignore */ }
+    }
+    if (isBnlModel) {
+      bnlPlan = planInklingBnlLaunch(ggufInfo, {
+        freeVramMib,
+        ctx,
+        ctk,
+        ctv,
+        fitTargetMib: Math.max(400, fitTargetMib),
+        fileSizeBytes,
+      });
     }
     const sidecarDraftPlanned = Boolean(draftReserveMib > 0 && (draftModelPath || effectiveDraftPath));
     const blockDraft = sidecarDraftPlanned && !hasExplicitDraftFlag && serverCtx === ctx
@@ -1140,20 +1178,22 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         '-ub', '--ubatch-size', '--op-offload', '--moe-cache-fit', '--moe-cache-mib',
         '--moe-cache-cpu-share', '--swa-full', '--parallel', '--spec-default',
       ]);
-    loopPlan = planLoopedMoePlacement(ggufInfo, {
-      freeVramMib: sidecarDraftPlanned
-        ? Math.max(512, freeVramMib - draftReserveMib)
-        : freeVramMib,
-      ctx,
-      ctk,
-      ctv,
-      ubatchSize: effectiveUb,
-      inklingResidency,
-      expertCacheMib: settings.inkling_expert_cache_mib,
-      backend,
-      fitTargetMib,
-      fileSizeBytes,
-    });
+    if (!bnlPlan) {
+      loopPlan = planLoopedMoePlacement(ggufInfo, {
+        freeVramMib: sidecarDraftPlanned
+          ? Math.max(512, freeVramMib - draftReserveMib)
+          : freeVramMib,
+        ctx,
+        ctk,
+        ctv,
+        ubatchSize: effectiveUb,
+        inklingResidency,
+        expertCacheMib: settings.inkling_expert_cache_mib,
+        backend,
+        fitTargetMib,
+        fileSizeBytes,
+      });
+    }
     if (loopPlan?.inklingResidency && blockDraft) {
       // Keep verification within three rollback slots; longer n-gram drafts would force checkpoints.
       const stripped = stripExtrasFlags(extras, [
@@ -1186,7 +1226,7 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
         fileSizeBytes,
       });
     }
-    if (!loopPlan) {
+    if (!bnlPlan && !loopPlan) {
       denseFullGpu = planFullGpuLaunch(ggufInfo, {
         freeVramMib,
         ctx,
@@ -1201,7 +1241,38 @@ function buildArgs(settings, modelPath, mmprojPath, opts = null) {
   }
 
   // Inject / normalize fit policy for auto offload.
-  if (loopPlan) {
+  if (bnlPlan) {
+    // Track2_BNL_MicroLoop_Full: 100% VRAM-resident (~2,552 MiB @ 8K ctx on 8 GiB GP104),
+    // zero DDR4 MoE spill, no speculative decoding required.
+    const nglIdx = args.indexOf('-ngl');
+    if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '999';
+    appendTensorOverrides(extras, bnlPlan.overrides);
+    const stripBnl = [];
+    if (autoInjectedMoeCacheFit) stripBnl.push('--moe-cache-fit');
+    if (stripBnl.length) {
+      const cleaned = stripExtrasFlags(extras, stripBnl);
+      extras.length = 0;
+      extras.push(...cleaned);
+    }
+    if (!extrasHasFlag(extras, ['--no-op-offload', '--op-offload'])) {
+      extras.push('--no-op-offload');
+    }
+    if (!extrasHasFlag(extras, ['--poll'])) {
+      extras.push('--poll', '100');
+    }
+    if (!extrasHasFlag(extras, ['-b', '--batch-size'])) {
+      extras.push('-b', '2048');
+    }
+    if (!extrasHasFlag(extras, ['-fit', '--fit'])) {
+      extras.push('-fit', 'off');
+    } else {
+      for (let i = 0; i < extras.length; i++) {
+        if ((extras[i] === '-fit' || extras[i] === '--fit') && i + 1 < extras.length) {
+          extras[i + 1] = 'off';
+        }
+      }
+    }
+  } else if (loopPlan) {
     const nglIdx = args.indexOf('-ngl');
     // Inkling hybrid offload: ngl 99 + -ot (not 999) avoids WDDM VRAM overcommit on 8GB Pascal.
     if (nglIdx >= 0 && nglIdx + 1 < args.length) args[nglIdx + 1] = '99';
@@ -1605,8 +1676,18 @@ async function selectModel(settings, modelPath, mmprojPath, opts = null) {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
 
     const backend = inferLlamaBackend(serverPath);
-    const childEnv = buildChildEnv(process.env, binDir, { backend });
+    let modelMeta = null;
+    try { modelMeta = readGgufMeta(modelPath); } catch { /* unreadable header */ }
+    const inklingBnl = isInklingBnl(modelMeta)
+      ? {
+          enabled: true,
+          adaptiveGate: settings.inkling_bnl_adaptive_gate !== false,
+          nucleusP: settings.inkling_bnl_nucleus_p ?? 0.96,
+        }
+      : null;
+    const childEnv = buildChildEnv(process.env, binDir, { backend, inklingBnl });
     const args = buildArgs(settings, modelPath, mmprojPath, {
+      meta: modelMeta,
       freeVramMib: preLaunchVram ? preLaunchVram.freeMib : null,
       draftModelPath: (opts && opts.draftModelPath) || settings.draft_model || null,
     });

@@ -312,6 +312,14 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
     const loopStart = num(kv[p + 'loop.start'] ?? kv[p + 'loop_start']);
     const loopEnd = num(kv[p + 'loop.end'] ?? kv[p + 'loop_end']);
     const loopCount = num(kv[p + 'loop.count'] ?? kv[p + 'loop_count'] ?? kv[p + 'num_loops'] ?? kv['num_loops']);
+    const kvLoraRank = num(kv[p + 'attention.kv_lora_rank']);
+    const qkRopeHeadDim = num(kv[p + 'attention.qk_rope_head_dim']);
+    const kvSharedAcrossLoops = Boolean(kv[p + 'attention.kv_shared_across_loops']);
+    const microLoopCount = num(kv[p + 'micro_loop.count']);
+    const microLoopFfnLength = num(kv[p + 'micro_loop.ffn_length']);
+    const moeDeltaRank = num(kv[p + 'moe.delta_rank']);
+    const moeNucleusP = num(kv[p + 'moe.nucleus_p']);
+    const lmHeadSvdRank = num(kv[p + 'lm_head.svd_rank']);
     const isMoE = Boolean(expertCount && expertCount > 0);
 
     // Optional tensor-table scan (header only) for exact dense vs per-layer MoE expert byte accounting.
@@ -419,6 +427,14 @@ function readGgufMeta(filePath, maxBytes = 64 * 1024 * 1024, { stat = null } = {
       loopStart,
       loopEnd,
       loopCount,
+      kvLoraRank,
+      qkRopeHeadDim,
+      kvSharedAcrossLoops,
+      microLoopCount,
+      microLoopFfnLength,
+      moeDeltaRank,
+      moeNucleusP,
+      lmHeadSvdRank,
       isMoE,
       tensorLayout,
       parameterCount: num(kv['general.parameter_count']),
@@ -474,7 +490,7 @@ function bytesPerWeightFromName(name) {
 function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
   if (!meta || !meta.layers || !meta.embeddingLength || !meta.headCount) return null;
   let layers = meta.layers;
-  if (meta.loopCount && meta.loopCount > 1) {
+  if (meta.loopCount && meta.loopCount > 1 && !meta.kvSharedAcrossLoops) {
     if (meta.loopStart != null && meta.loopEnd != null && meta.loopEnd > meta.loopStart) {
       layers += (meta.loopCount - 1) * (meta.loopEnd - meta.loopStart);
     } else {
@@ -482,16 +498,6 @@ function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
       layers = meta.layers * meta.loopCount;
     }
   }
-  const nHead = meta.headCount;
-  const fallbackHeadDim = Math.max(1, Math.round(meta.embeddingLength / nHead));
-  const keyDim = meta.keyLength || fallbackHeadDim;
-  const valDim = meta.valueLength || keyDim;
-  let nKv = meta.headCountKv;
-  if (Array.isArray(nKv)) {
-    nKv = nKv.reduce((a, b) => a + Number(b || 0), 0) / nKv.length;
-  }
-  nKv = Number(nKv);
-  if (!Number.isFinite(nKv) || nKv <= 0) nKv = nHead;
   const bytesType = (t) => {
     const s = String(t || '').toLowerCase();
     if (s.includes('q8')) return 1;
@@ -511,9 +517,93 @@ function estimateKvMib(meta, ctx, ctk = 'f16', ctv = 'f16') {
     }
     effCtx = fullFrac * ctx + (1 - fullFrac) * meta.slidingWindow;
   }
+  // Cross-Loop Shared MLA latent KV (e.g. inkling2_bnl: 384 Q4_0 c_KV + 64 Q8_0 k_R = 284 B/cell + 15 MiB conv).
+  if (meta.kvLoraRank && meta.kvLoraRank > 0) {
+    const ropeDim = meta.qkRopeHeadDim || 64;
+    const isBnlDefault = meta.architecture === 'inkling2_bnl' && meta.kvLoraRank === 384 && ropeDim === 64;
+    const cellBytes = isBnlDefault
+      ? 284
+      : Math.ceil(meta.kvLoraRank / 32) * 32 * bytesType(ctv) + Math.ceil(ropeDim / 32) * 32 * bytesType(ctk);
+    const convMib = meta.architecture === 'inkling2_bnl' ? 15 : 0;
+    return Math.round((layers * effCtx * cellBytes) / (1024 * 1024)) + convMib;
+  }
+  const nHead = meta.headCount;
+  const fallbackHeadDim = Math.max(1, Math.round(meta.embeddingLength / nHead));
+  const keyDim = meta.keyLength || fallbackHeadDim;
+  const valDim = meta.valueLength || keyDim;
+  let nKv = meta.headCountKv;
+  if (Array.isArray(nKv)) {
+    nKv = nKv.reduce((a, b) => a + Number(b || 0), 0) / nKv.length;
+  }
+  nKv = Number(nKv);
+  if (!Number.isFinite(nKv) || nKv <= 0) nKv = nHead;
   const k = layers * nKv * keyDim * effCtx * bytesType(ctk);
   const v = layers * nKv * valDim * effCtx * bytesType(ctv);
   return Math.round((k + v) / (1024 * 1024));
+}
+
+function isInklingBnl(meta) {
+  return Boolean(
+    meta
+    && meta.architecture === 'inkling2_bnl'
+    && meta.layers > 0
+    && meta.microLoopCount >= 2
+    && meta.kvLoraRank > 0
+    && meta.moeDeltaRank > 0
+  );
+}
+
+/**
+ * Plan 100%-VRAM GP104 launch for Inkling-BNL (`Track2_BNL_MicroLoop_Full`: 4+8+4 layers,
+ * M=3 L2/SMEM micro-loops, Native SB-Delta-MoE r=128, Cross-Loop Shared MLA-384+64 KV,
+ * Exact 2-Stage SVD-INT8 LM-Head). Keeps >= 400 MiB WDDM margin and offloads untied
+ * `token_embd.weight` (1-row CPU lookup) when present.
+ */
+function planInklingBnlLaunch(meta, opts = {}) {
+  if (!isInklingBnl(meta)) return null;
+  const freeVramMib = Number(opts.freeVramMib);
+  if (!Number.isFinite(freeVramMib) || freeVramMib <= 0) return null;
+
+  const ctx = Number(opts.ctx) || 8192;
+  const ctk = opts.ctk || 'q8_0';
+  const ctv = opts.ctv || 'q4_0';
+  const fitTargetMib = Math.max(400, Number.isFinite(Number(opts.fitTargetMib)) ? Number(opts.fitTargetMib) : 400);
+  const kvMib = estimateKvMib(meta, ctx, ctk, ctv) || 28;
+  const computeAndDriverMib = 420;
+
+  const layout = meta.tensorLayout;
+  let weightsNonEmbMib;
+  let embeddingMib = 0;
+  let hasSeparateOutputHead = false;
+  if (layout && layout.totalTensorMib > 0) {
+    embeddingMib = layout.embeddingMib || 0;
+    hasSeparateOutputHead = Boolean(layout.hasSeparateOutputHead);
+    weightsNonEmbMib = Math.max(0, layout.totalTensorMib - embeddingMib);
+  } else if (opts.fileSizeBytes && opts.fileSizeBytes > 0) {
+    weightsNonEmbMib = opts.fileSizeBytes / (1024 * 1024);
+  } else {
+    return null;
+  }
+
+  const offloadEmbeddingToCpu = hasSeparateOutputHead && embeddingMib > 0;
+  const gpuWeightsMib = offloadEmbeddingToCpu ? weightsNonEmbMib : (weightsNonEmbMib + embeddingMib);
+  const projectedGpuMib = Math.round(gpuWeightsMib + kvMib + computeAndDriverMib);
+  if (projectedGpuMib + fitTargetMib > freeVramMib) return null;
+
+  return {
+    architecture: 'inkling2_bnl',
+    microLoopCount: meta.microLoopCount,
+    microLoopFfnLength: meta.microLoopFfnLength || 320,
+    moeDeltaRank: meta.moeDeltaRank,
+    kvLoraRank: meta.kvLoraRank,
+    lmHeadSvdRank: meta.lmHeadSvdRank || 96,
+    kvMib,
+    computeAndDriverMib,
+    projectedGpuMib,
+    freeVramMib: Math.round(freeVramMib),
+    offloadEmbeddingToCpu,
+    overrides: offloadEmbeddingToCpu ? ['^token_embd\\.weight$=CPU'] : [],
+  };
 }
 
 function supportsInklingResidency(meta) {
@@ -836,6 +926,8 @@ module.exports = {
   readGgufMeta,
   estimateKvMib,
   estimateMoeGpuFit,
+  isInklingBnl,
+  planInklingBnlLaunch,
   planLoopedMoePlacement,
   planFullGpuLaunch,
   planDenseFullGpuLaunch,

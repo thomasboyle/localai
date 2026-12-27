@@ -1,0 +1,25 @@
+{
+  "context_size": 8192,
+  "ubatch_size": 512,
+  "kv_cache_type": "q8_0/q4_0",
+  "spec_decode": "none",
+  "gpu_layers": "auto",
+  "load_mode": "mmap",
+  "skip_warmup": true,
+  "flash_attn": true,
+  "parallel_slots": 1,
+  "threads": 8,
+  "inkling_decode_residency": false,
+  "inkling_expert_cache_mib": 0,
+  "inkling_bnl_adaptive_gate": true,
+  "inkling_bnl_nucleus_p": 0.96,
+  "llama_server_path": "llama.cpp\\build-cuda-gp104\\bin\\llama-server.exe",
+  "extra_args": [
+    "-fa",
+    "on",
+    "-np",
+    "1",
+    "--no-ui",
+    "--jinja"
+  ]
+}

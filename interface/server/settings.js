@@ -23,6 +23,8 @@ const DEFAULTS = {
   skip_warmup: true, // pass --no-warmup so llama-server skips throwaway startup forward pass before /health OK
   inkling_decode_residency: false, // opt-in CUDA/Vulkan placement after --inkling-residency A/B
   inkling_expert_cache_mib: 0, // CUDA only: replace static expert placement with a bounded cache
+  inkling_bnl_adaptive_gate: true, // Track2_BNL_MicroLoop_Full: enable zero-sync Aitken Delta^2 + composite loop gate
+  inkling_bnl_nucleus_p: 0.96, // Track2_BNL_MicroLoop_Full: dynamic nucleus top-k cumulative mass threshold
   vulkan_device: 'Vulkan0', // Vulkan device name passed via --device (empty or 'auto' lets llama-server decide)
   threads: 8,
   llama_server_path: path.join(
