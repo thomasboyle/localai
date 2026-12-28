@@ -5924,7 +5924,13 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     else:
                         mid = str(msg.get("model_id") or live.rsl_model_id or "")
                         bank = TWIL_RSL.load_workspace_bank(ws.root, model_id=mid)
-                        emit({"type": "rsl_status", "available": True, "enhancing": _rsl_running(), "status": bank.status_summary()})
+                        emit({
+                            "type": "rsl_status",
+                            "available": True,
+                            "enhancing": _rsl_running(),
+                            "status": bank.status_summary(),
+                            "models": TWIL_RSL.list_model_banks(ws.root),
+                        })
                 elif op == "rsl_stop":
                     if _rsl_running() and rsl_stop_event is not None:
                         rsl_stop_event.set()
@@ -5980,6 +5986,7 @@ async def live_bridge_main(simulate: bool = False) -> None:
                                 "model_key": mkey,
                                 "report": report.to_dict(),
                                 "status": bank.status_summary(),
+                                "models": TWIL_RSL.list_model_banks(ws.root),
                             })
                         except asyncio.CancelledError:
                             emit({"type": "error", "error": "neural enhancement pass cancelled", "rsl_id": local_id})

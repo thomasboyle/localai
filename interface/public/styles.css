@@ -957,7 +957,9 @@ button:not(:disabled):active { transform: scale(.97); }
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--forest) 25%, transparent);
 }
 .enhance-panel {
-  width: min(520px, 92vw);
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
 }
 .enhance-subtitle {
   margin: -6px 0 14px;
@@ -1113,4 +1115,107 @@ button:not(:disabled):active { transform: scale(.97); }
   font-size: 12px;
   color: var(--ink-muted);
   line-height: 1.5;
+}
+.enhance-history-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--sage) 18%, var(--white));
+}
+.enhance-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.enhance-history-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.enhance-history-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--forest);
+}
+.enhance-history-count {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.enhance-history-select {
+  width: auto !important;
+  max-width: 240px;
+  padding: 4px 8px !important;
+  font-size: 12px !important;
+  border-radius: 8px !important;
+}
+.enhance-history-chart {
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--white);
+}
+.enhance-history-chart svg {
+  display: block;
+  width: 100%;
+  height: 76px;
+}
+.enhance-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+.enhance-history-empty {
+  font-size: 12px;
+  color: var(--ink-muted);
+  padding: 6px 2px;
+}
+.enhance-history-row {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--white);
+}
+.enhance-history-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.enhance-history-row-when {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+.enhance-history-row-scores {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.enhance-history-delta {
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--sage) 55%, var(--white));
+  color: var(--ink-muted);
+}
+.enhance-history-delta.is-positive {
+  background: color-mix(in srgb, var(--forest) 14%, var(--white));
+  color: var(--forest);
+}
+.enhance-history-row-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.4;
 }

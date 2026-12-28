@@ -284,14 +284,15 @@ async function handleApi(req, res, url) {
   if (req.method === 'GET' && p === '/api/v1/rsl/status') {
     if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
     try {
-      const modelId = activeModelId(settings);
+      const activeId = activeModelId(settings);
+      const requestedId = url.searchParams.get('model_id') || activeId;
       await ensureAgentBridge(settings, { simulate: Boolean(settings.mcp_bridge_simulate) });
-      const ev = await agentBridge.rslStatus({ modelId });
+      const ev = await agentBridge.rslStatus({ modelId: requestedId });
       return sendJson(res, 200, {
         ...ev,
         live_pass: agentBridge.rslLiveState(),
         model_ready: Boolean(llama.status().ready),
-        selected_model: modelId || null,
+        selected_model: activeId || null,
       });
     } catch (e) {
       return sendJson(res, 500, { error: String(e.message || e) });

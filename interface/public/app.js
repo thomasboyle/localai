@@ -2638,6 +2638,8 @@ async function saveSettings() {
 const enhanceUi = {
   es: null,
   status: null,
+  models: [],
+  historyModelKey: '',
   live: null,
   modelReady: false,
   selectedModel: null,
@@ -2750,6 +2752,220 @@ function renderEnhanceReport(report) {
   $('enhance-result-details').textContent = parts.join('  ·  ');
 }
 
+function fmtPassTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+  try {
+    return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function renderEnhanceHistoryChart(passes) {
+  const host = $('enhance-history-chart');
+  if (!host) return;
+  host.replaceChildren();
+  if (!passes || !passes.length) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  const ns = 'http://www.w3.org/2000/svg';
+  const W = 460;
+  const H = 76;
+  const padL = 30;
+  const padR = 14;
+  const padT = 10;
+  const padB = 14;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const yFor = (val) => padT + plotH * (1 - Math.max(0, Math.min(100, Number(val) || 0)) / 100);
+
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Model enhancement pass score progression');
+
+  for (const tick of [0, 50, 100]) {
+    const y = yFor(tick);
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', String(padL));
+    line.setAttribute('x2', String(W - padR));
+    line.setAttribute('y1', String(y));
+    line.setAttribute('y2', String(y));
+    line.setAttribute('stroke', 'rgba(28, 71, 60, 0.12)');
+    line.setAttribute('stroke-width', '1');
+    svg.appendChild(line);
+
+    const lbl = document.createElementNS(ns, 'text');
+    lbl.setAttribute('x', String(padL - 4));
+    lbl.setAttribute('y', String(y + 3));
+    lbl.setAttribute('text-anchor', 'end');
+    lbl.setAttribute('font-size', '9');
+    lbl.setAttribute('fill', '#546963');
+    lbl.textContent = `${tick}%`;
+    svg.appendChild(lbl);
+  }
+
+  const n = passes.length;
+  const xFor = (idx) => (n === 1 ? padL + plotW * 0.5 : padL + (plotW * idx) / (n - 1));
+
+  // Connect end_value trajectory across passes
+  if (n > 1) {
+    const pts = passes.map((p, i) => `${xFor(i).toFixed(1)},${yFor(p.end_value).toFixed(1)}`).join(' ');
+    const poly = document.createElementNS(ns, 'polyline');
+    poly.setAttribute('points', pts);
+    poly.setAttribute('fill', 'none');
+    poly.setAttribute('stroke', '#126453');
+    poly.setAttribute('stroke-width', '2');
+    poly.setAttribute('stroke-linecap', 'round');
+    poly.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(poly);
+  }
+
+  passes.forEach((p, i) => {
+    const x = xFor(i);
+    const ys = yFor(p.start_value);
+    const ye = yFor(p.end_value);
+
+    // Vertical improvement segment from start_value to end_value
+    const seg = document.createElementNS(ns, 'line');
+    seg.setAttribute('x1', x.toFixed(1));
+    seg.setAttribute('x2', x.toFixed(1));
+    seg.setAttribute('y1', ys.toFixed(1));
+    seg.setAttribute('y2', ye.toFixed(1));
+    seg.setAttribute('stroke', '#538b7b');
+    seg.setAttribute('stroke-width', '2');
+    seg.setAttribute('stroke-dasharray', '2 2');
+    svg.appendChild(seg);
+
+    const cStart = document.createElementNS(ns, 'circle');
+    cStart.setAttribute('cx', x.toFixed(1));
+    cStart.setAttribute('cy', ys.toFixed(1));
+    cStart.setAttribute('r', '3');
+    cStart.setAttribute('fill', '#fff');
+    cStart.setAttribute('stroke', '#538b7b');
+    cStart.setAttribute('stroke-width', '1.5');
+    svg.appendChild(cStart);
+
+    const cEnd = document.createElementNS(ns, 'circle');
+    cEnd.setAttribute('cx', x.toFixed(1));
+    cEnd.setAttribute('cy', ye.toFixed(1));
+    cEnd.setAttribute('r', '3.6');
+    cEnd.setAttribute('fill', '#126453');
+    svg.appendChild(cEnd);
+  });
+
+  host.appendChild(svg);
+}
+
+function renderEnhanceHistory() {
+  const select = $('enhance-history-model');
+  const list = $('enhance-history-list');
+  const countEl = $('enhance-history-count');
+  if (!select || !list) return;
+
+  const activeKey = enhanceUi.status?.model_key || 'default';
+  const byKey = new Map();
+  if (enhanceUi.status && enhanceUi.status.model_key) {
+    byKey.set(enhanceUi.status.model_key, enhanceUi.status);
+  }
+  for (const m of (enhanceUi.models || [])) {
+    if (m && m.model_key && !byKey.has(m.model_key)) {
+      byKey.set(m.model_key, m);
+    } else if (m && m.model_key && m.model_key === enhanceUi.status?.model_key) {
+      byKey.set(m.model_key, enhanceUi.status);
+    }
+  }
+  if (!enhanceUi.historyModelKey || !byKey.has(enhanceUi.historyModelKey)) {
+    enhanceUi.historyModelKey = activeKey;
+  }
+
+  select.replaceChildren();
+  const keys = [...byKey.keys()];
+  keys.sort((a, b) => (a === activeKey ? -1 : b === activeKey ? 1 : a.localeCompare(b)));
+  for (const key of keys) {
+    const m = byKey.get(key);
+    const cnt = Number(m?.pass_count ?? (m?.pass_history?.length || 0));
+    const opt = document.createElement('option');
+    opt.value = key;
+    const suffix = key === activeKey ? ' (active)' : '';
+    opt.textContent = `${key}${suffix} · ${cnt} pass${cnt === 1 ? '' : 'es'}`;
+    if (key === enhanceUi.historyModelKey) opt.selected = true;
+    select.appendChild(opt);
+  }
+  select.disabled = keys.length <= 1;
+
+  const currentBank = byKey.get(enhanceUi.historyModelKey) || enhanceUi.status || {};
+  const passes = Array.isArray(currentBank.pass_history) ? currentBank.pass_history : [];
+  if (countEl) {
+    const best = currentBank.best_end_value;
+    countEl.textContent = passes.length
+      ? `(${passes.length} run${passes.length === 1 ? '' : 's'}${best != null ? ` · best ${Number(best).toFixed(1)}%` : ''})`
+      : '(0 runs)';
+  }
+
+  renderEnhanceHistoryChart(passes);
+
+  list.replaceChildren();
+  if (!passes.length) {
+    const empty = document.createElement('div');
+    empty.className = 'enhance-history-empty';
+    empty.textContent = 'No enhancement passes recorded for this model yet.';
+    list.appendChild(empty);
+    return;
+  }
+
+  for (let i = passes.length - 1; i >= 0; i--) {
+    const p = passes[i];
+    const row = document.createElement('div');
+    row.className = 'enhance-history-row';
+
+    const top = document.createElement('div');
+    top.className = 'enhance-history-row-top';
+
+    const when = document.createElement('span');
+    when.className = 'enhance-history-row-when';
+    const stopTag = p.stop_reason === 'stopped' ? 'Stopped safely' : 'Completed';
+    when.textContent = `#${i + 1} · ${fmtPassTimestamp(p.finished_at || p.started_at)} · ${fmtMmSs(p.elapsed_seconds)} · ${stopTag}`;
+
+    const scores = document.createElement('span');
+    scores.className = 'enhance-history-row-scores';
+    const sv = Number(p.start_value || 0).toFixed(1);
+    const ev = Number(p.end_value || 0).toFixed(1);
+    const d = Number(p.delta != null ? p.delta : (Number(p.end_value || 0) - Number(p.start_value || 0)));
+    const scoreText = document.createTextNode(`${sv}% → ${ev}%`);
+    const badge = document.createElement('span');
+    badge.className = 'enhance-history-delta' + (d > 0 ? ' is-positive' : '');
+    badge.textContent = `${d > 0 ? '+' : ''}${d.toFixed(1)}%`;
+    scores.append(scoreText, badge);
+
+    top.append(when, scores);
+
+    const sub = document.createElement('div');
+    sub.className = 'enhance-history-row-sub';
+    const subParts = [
+      `Gen ${p.start_generation}→${p.end_generation}`,
+      `${p.generations_promoted}/${p.generations_attempted} promoted`,
+      `Rules ${p.principles_before}→${p.principles_after}`,
+      `Helpers ${p.primitives_before}→${p.primitives_after}`,
+    ];
+    if (Number(p.eval_total || 0) > 0) {
+      subParts.push(`${p.start_passed}/${p.eval_total}→${p.end_passed}/${p.eval_total} verified`);
+    }
+    if (Number(p.start_mean_tokens || 0) > 0) {
+      const ts = Number(p.token_delta_pct || 0) > 0 ? '+' : '';
+      subParts.push(`Tok ${Math.round(p.start_mean_tokens)}→${Math.round(p.end_mean_tokens)} (${ts}${p.token_delta_pct}%)`);
+    }
+    sub.textContent = subParts.join(' · ');
+
+    row.append(top, sub);
+    list.appendChild(row);
+  }
+}
+
 function renderEnhanceLive() {
   const live = enhanceUi.live;
   const running = Boolean(live && live.running);
@@ -2819,6 +3035,7 @@ function renderEnhanceLive() {
     : ((enhanceUi.status && enhanceUi.status.last_pass) || null);
   renderEnhanceReport(report);
   renderEnhanceMeta();
+  renderEnhanceHistory();
 }
 
 function connectEnhanceStream() {
@@ -2830,12 +3047,14 @@ function connectEnhanceStream() {
     try { ev = JSON.parse(msg.data); } catch { return; }
     if (ev.live) enhanceUi.live = ev.live;
     if (ev.status) enhanceUi.status = ev.status;
+    if (Array.isArray(ev.models)) enhanceUi.models = ev.models;
     if (ev.type === 'rsl_done' && ev.report) {
       if (!enhanceUi.live) enhanceUi.live = {};
       enhanceUi.live.running = false;
       enhanceUi.live.stopping = false;
       enhanceUi.live.report = ev.report;
       if (enhanceUi.status) enhanceUi.status.last_pass = ev.report;
+      if (enhanceUi.status?.model_key) enhanceUi.historyModelKey = enhanceUi.status.model_key;
     }
     renderEnhanceLive();
     if (ev.type === 'rsl_done' && !$('enhance-dialog')?.open) {
@@ -2858,6 +3077,8 @@ async function refreshEnhanceStatus() {
   try {
     const data = await api('/api/v1/rsl/status');
     enhanceUi.status = data.status || null;
+    enhanceUi.models = Array.isArray(data.models) ? data.models : [];
+    enhanceUi.historyModelKey = enhanceUi.status?.model_key || '';
     enhanceUi.live = data.live_pass || null;
     enhanceUi.modelReady = Boolean(data.model_ready);
     enhanceUi.selectedModel = data.selected_model || null;
@@ -3442,6 +3663,10 @@ function wire() {
   });
   $('enhance-minutes').addEventListener('input', () => {
     syncEnhancePresetHighlight(Number($('enhance-minutes').value));
+  });
+  $('enhance-history-model').addEventListener('change', (e) => {
+    enhanceUi.historyModelKey = e.target.value || '';
+    renderEnhanceHistory();
   });
   $('btn-close-settings').onclick = () => $('settings').close();
   $('settings-form').onsubmit = async (event) => {

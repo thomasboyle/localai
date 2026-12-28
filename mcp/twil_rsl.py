@@ -1077,6 +1077,7 @@ class CognitiveBank:
         self.frontier_queue: dict[str, Task] = {}
         self.history: list[GenerationRecord] = []
         self.last_pass: EnhancementPassReport | None = None
+        self.pass_history: list[EnhancementPassReport] = []
         self._next_pid: int = 1
         self._next_fnid: int = 1
         self._reranker: Any = False  # lazy sentinel: False = not attempted
@@ -1117,6 +1118,7 @@ class CognitiveBank:
         c.frontier_queue = copy.deepcopy(self.frontier_queue)
         c.history = copy.deepcopy(self.history)
         c.last_pass = copy.deepcopy(self.last_pass)
+        c.pass_history = copy.deepcopy(self.pass_history)
         c._next_pid = self._next_pid
         c._next_fnid = self._next_fnid
         c._reranker = self._reranker
@@ -1450,6 +1452,7 @@ class CognitiveBank:
             "frontier_queue": [t.to_dict() for t in sorted(self.frontier_queue.values(), key=lambda x: x.id)],
             "history": [h.to_dict() for h in self.history[-50:]],
             "last_pass": self.last_pass.to_dict() if self.last_pass is not None else None,
+            "pass_history": [p.to_dict() for p in self.pass_history[-50:]],
         }
 
     def load_dict(self, data: dict[str, Any]) -> None:
@@ -1478,6 +1481,13 @@ class CognitiveBank:
         self.history = [GenerationRecord.from_dict(x) for x in (data.get("history") or [])]
         raw_lp = data.get("last_pass")
         self.last_pass = EnhancementPassReport.from_dict(raw_lp) if isinstance(raw_lp, dict) else None
+        raw_ph = data.get("pass_history")
+        if isinstance(raw_ph, list):
+            self.pass_history = [EnhancementPassReport.from_dict(x) for x in raw_ph if isinstance(x, dict)]
+        elif self.last_pass is not None:
+            self.pass_history = [self.last_pass]
+        else:
+            self.pass_history = []
 
     def load(self) -> None:
         if not self.bank_file.is_file():
@@ -1517,6 +1527,9 @@ class CognitiveBank:
             },
             "last_generation": last,
             "last_pass": self.last_pass.to_dict() if self.last_pass is not None else None,
+            "pass_count": len(self.pass_history),
+            "best_end_value": max((p.end_value for p in self.pass_history), default=None),
+            "pass_history": [p.to_dict() for p in self.pass_history[-25:]],
             "pass_rate_trajectory": [
                 {"gen": h.generation, "promoted": h.promoted, "before": h.before_pass_rate, "after": h.after_pass_rate}
                 for h in self.history[-20:]
@@ -2531,6 +2544,9 @@ class RecursiveSelfLearner:
             finished_at=_utc_now(),
         )
         self.bank.last_pass = report
+        self.bank.pass_history.append(report)
+        if len(self.bank.pass_history) > 50:
+            self.bank.pass_history = self.bank.pass_history[-50:]
         self.bank.save(snapshot=False)
         self._emit("pass_done", report=report.to_dict())
         return report

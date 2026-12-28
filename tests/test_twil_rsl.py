@@ -638,3 +638,67 @@ def test_per_model_bank_isolation_and_live_session_switching(tmp_path):
     assert "Self-learned TwIL reasoning playbook" not in s_untrained
 
 
+def test_per_model_pass_history_accumulates_and_migrates_legacy(tmp_path):
+    twil_path = "/models/TwIL-8B-Q4_K_M-balanced.gguf"
+    inkling_path = "/models/Inkling-2-Mini-UD-Q4_K_M.gguf"
+    verifier = rsl.SandboxedVerifier(timeout_s=3.0)
+
+    # Run two timed passes on TwIL and confirm pass_history accumulates in order
+    bank_a = rsl.load_workspace_bank(tmp_path, model_id=twil_path)
+    llm_a = _ConditionedFrozenLLM()
+    for k, cell in bank_a.curriculum.cells.items():
+        if k != "math:proof_check":
+            cell.total_tasks = 2
+    learner_a = rsl.RecursiveSelfLearner(llm_a, bank_a, verifier)
+    rep1 = asyncio.run(
+        learner_a.run_timed_pass(
+            rsl.TimedPassConfig(
+                duration_seconds=20.0,
+                rsl_cfg=rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1),
+                max_generations=1,
+            )
+        )
+    )
+    # Second pass on algorithms:induction
+    bank_a.curriculum.cells["algorithms:induction"].total_tasks = 0
+    for k, cell in bank_a.curriculum.cells.items():
+        if k != "algorithms:induction":
+            cell.total_tasks = 5
+    rep2 = asyncio.run(
+        learner_a.run_timed_pass(
+            rsl.TimedPassConfig(
+                duration_seconds=20.0,
+                rsl_cfg=rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1),
+                max_generations=1,
+            )
+        )
+    )
+
+    reloaded_a = rsl.load_workspace_bank(tmp_path, model_id=twil_path)
+    st_a = reloaded_a.status_summary()
+    assert st_a["pass_count"] == 2
+    assert len(st_a["pass_history"]) == 2
+    assert st_a["pass_history"][0]["end_generation"] == rep1.end_generation
+    assert st_a["pass_history"][1]["end_generation"] == rep2.end_generation
+    assert st_a["best_end_value"] == 100.0
+
+    # Inkling bank remains completely isolated with 0 passes
+    bank_b = rsl.load_workspace_bank(tmp_path, model_id=inkling_path)
+    assert bank_b.status_summary()["pass_count"] == 0
+    assert bank_b.status_summary()["pass_history"] == []
+
+    # Legacy bank.json with last_pass but no pass_history migrates cleanly on load
+    raw = json.loads(reloaded_a.bank_file.read_text(encoding="utf-8"))
+    raw.pop("pass_history", None)
+    reloaded_a.bank_file.write_text(json.dumps(raw), encoding="utf-8")
+    migrated = rsl.load_workspace_bank(tmp_path, model_id=twil_path)
+    assert migrated.status_summary()["pass_count"] == 1
+    assert len(migrated.status_summary()["pass_history"]) == 1
+
+    # list_model_banks exposes per-model pass_history
+    listed = {m["model_key"]: m for m in rsl.list_model_banks(tmp_path)}
+    assert "twil-8b-q4_k_m-balanced" in listed
+    assert listed["twil-8b-q4_k_m-balanced"]["pass_count"] == 1
+
+
+

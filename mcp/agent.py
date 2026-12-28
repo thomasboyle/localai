@@ -3489,7 +3489,13 @@ async def bridge_main(simulate: bool = False) -> None:
                     continue
                 if op == "rsl_status":
                     try:
-                        _bridge_emit({"type": "rsl_status", "available": True, "status": agent.rsl_status(model_id=msg.get("model_id"))})
+                        rsl_mod = _load_twil_rsl()
+                        _bridge_emit({
+                            "type": "rsl_status",
+                            "available": True,
+                            "status": agent.rsl_status(model_id=msg.get("model_id")),
+                            "models": rsl_mod.list_model_banks(ws.root),
+                        })
                     except Exception as e:
                         _bridge_emit({"type": "rsl_status", "available": False, "error": str(e)})
                     continue
