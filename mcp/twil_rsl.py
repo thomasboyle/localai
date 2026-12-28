@@ -166,8 +166,50 @@ def split_think(text: str) -> tuple[str, str]:
     return "\n".join(t.strip() for t in thinks if t.strip()), cleaned
 
 
+def _escape_control_chars_in_strings(raw: str) -> str:
+    """Escape raw newlines/tabs inside JSON string literals produced by local LLMs."""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    for ch in raw:
+        if in_str:
+            if esc:
+                out.append(ch)
+                esc = False
+            elif ch == "\\":
+                out.append(ch)
+                esc = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+            out.append(ch)
+    return "".join(out)
+
+
+def _try_parse_json_dict(raw: str) -> dict[str, Any] | None:
+    for s in (raw, _escape_control_chars_in_strings(raw)):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
-    """Extract the first valid JSON object from model output (tolerating <think> and fences)."""
+    """Extract the first valid JSON object from model output (tolerating <think>, fences, and raw newlines)."""
     _, cleaned = split_think(text)
     candidates: list[str] = []
     for m in _JSON_BLOCK_RE.finditer(cleaned):
@@ -176,12 +218,9 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     for cand in candidates:
         if not cand:
             continue
-        try:
-            obj = json.loads(cand)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
+        parsed = _try_parse_json_dict(cand)
+        if parsed is not None:
+            return parsed
         # Balanced brace scan for embedded JSON object
         start = cand.find("{")
         while start >= 0:
@@ -205,12 +244,9 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
                     elif ch == "}":
                         depth -= 1
                         if depth == 0:
-                            try:
-                                obj = json.loads(cand[start:i + 1])
-                                if isinstance(obj, dict):
-                                    return obj
-                            except json.JSONDecodeError:
-                                pass
+                            parsed = _try_parse_json_dict(cand[start:i + 1])
+                            if parsed is not None:
+                                return parsed
                             break
             start = cand.find("{", start + 1)
     return None
@@ -372,8 +408,8 @@ class PolicyParams:
     temperature: float = TWIL_DEFAULT_TEMPERATURE
     top_p: float = TWIL_DEFAULT_TOP_P
     presence_penalty: float = TWIL_DEFAULT_PRESENCE_PENALTY
-    think_budget: int = 4096
-    max_tokens: int = 8192
+    think_budget: int = 2048
+    max_tokens: int = 3072
     refine_depth: int = 2
     candidates: int = 2
 
@@ -386,11 +422,27 @@ class PolicyParams:
             temperature=max(0.0, min(1.5, float(d.get("temperature", TWIL_DEFAULT_TEMPERATURE)))),
             top_p=max(0.1, min(1.0, float(d.get("top_p", TWIL_DEFAULT_TOP_P)))),
             presence_penalty=max(0.0, min(1.0, float(d.get("presence_penalty", TWIL_DEFAULT_PRESENCE_PENALTY)))),
-            think_budget=max(256, min(32768, int(d.get("think_budget", 4096)))),
-            max_tokens=max(512, min(40960, int(d.get("max_tokens", 8192)))),
+            think_budget=max(256, min(32768, int(d.get("think_budget", 2048)))),
+            max_tokens=max(512, min(40960, int(d.get("max_tokens", 3072)))),
             refine_depth=max(0, min(5, int(d.get("refine_depth", 2)))),
             candidates=max(1, min(6, int(d.get("candidates", 2)))),
         )
+
+
+def scaled_solve_budgets(pol: PolicyParams, difficulty: int) -> tuple[int, int]:
+    """Scale think_budget and max_tokens by task difficulty so early generations stay fast on local GPUs."""
+    d = max(1, min(10, int(difficulty or 2)))
+    if d <= 2:
+        cap = 640
+    elif d <= 4:
+        cap = 1024
+    elif d <= 6:
+        cap = 1536
+    else:
+        cap = pol.think_budget
+    think = min(pol.think_budget, cap)
+    max_tok = min(pol.max_tokens, think + 768)
+    return think, max(max_tok, think + 256)
 
 
 @dataclass
@@ -471,6 +523,10 @@ class EnhancementPassReport:
     stopped_safely: bool
     started_at: str
     finished_at: str
+    tasks_proposed: int = 0
+    tasks_verified: int = 0
+    tasks_rejected: int = 0
+    last_rejection_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -580,14 +636,23 @@ class SandboxedVerifier:
                 "PYTHONIOENCODING": "utf-8",
                 "PATH": os.environ.get("PATH", ""),
             }
-            proc = subprocess.run(
-                [sys.executable, "-I", "-S", tmp_path],
-                capture_output=True,
-                text=True,
-                timeout=lim,
-                env=env,
-                preexec_fn=_posix_limit_preexec(max(2, int(math.ceil(lim)) + 1)),
-            )
+            if os.name == "nt":
+                # Windows CPython requires SYSTEMROOT/WINDIR/TEMP to initialize Win32 DLLs & RNG
+                for win_key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "COMSPEC", "PATHEXT", "USERPROFILE", "LOCALAPPDATA"):
+                    val = os.environ.get(win_key)
+                    if val:
+                        env[win_key] = val
+            run_kw: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": lim,
+                "env": env,
+            }
+            if os.name == "nt":
+                run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                run_kw["preexec_fn"] = _posix_limit_preexec(max(2, int(math.ceil(lim)) + 1))
+            proc = subprocess.run([sys.executable, "-I", tmp_path], **run_kw)
             elapsed = int((time.monotonic() - t0) * 1000)
             stdout = (proc.stdout or "")[:self.max_output_bytes]
             stderr = (proc.stderr or "")[:self.max_output_bytes]
@@ -966,15 +1031,25 @@ class SandboxedVerifier:
 class CellState:
     domain: str
     task_type: str
-    difficulty: int = 2
+    difficulty: int = 5
     recent_pass_rates: list[float] = field(default_factory=list)
     total_tasks: int = 0
 
     def record(self, pass_rate: float) -> None:
+        pr = float(pass_rate)
         self.total_tasks += 1
-        self.recent_pass_rates.append(float(pass_rate))
+        self.recent_pass_rates.append(pr)
         if len(self.recent_pass_rates) > 6:
             self.recent_pass_rates = self.recent_pass_rates[-6:]
+        # Fast ZPD adaptation: jump immediately when clearly too easy or too hard
+        if pr >= 0.99:
+            self.difficulty = min(10, self.difficulty + 2)
+            self.recent_pass_rates = self.recent_pass_rates[-1:]
+            return
+        if pr <= 0.0:
+            self.difficulty = max(1, self.difficulty - 1)
+            self.recent_pass_rates = self.recent_pass_rates[-1:]
+            return
         if len(self.recent_pass_rates) >= 2:
             avg = sum(self.recent_pass_rates[-3:]) / min(3, len(self.recent_pass_rates))
             if avg >= 0.80:
@@ -992,7 +1067,7 @@ class CellState:
         return cls(
             domain=str(d["domain"]),
             task_type=str(d["task_type"]),
-            difficulty=max(1, min(10, int(d.get("difficulty") or 2))),
+            difficulty=max(1, min(10, int(d.get("difficulty") or 5))),
             recent_pass_rates=[float(x) for x in (d.get("recent_pass_rates") or [])][-6:],
             total_tasks=int(d.get("total_tasks") or 0),
         )
@@ -1549,8 +1624,9 @@ class LLMClient(Protocol):
         temperature: float = TWIL_DEFAULT_TEMPERATURE,
         top_p: float = TWIL_DEFAULT_TOP_P,
         presence_penalty: float = TWIL_DEFAULT_PRESENCE_PENALTY,
-        max_tokens: int = 8192,
-        think_budget: int | None = 4096,
+        max_tokens: int = 3072,
+        think_budget: int | None = 2048,
+        enable_thinking: bool = True,
     ) -> LLMResponse:
         ...
 
@@ -1580,6 +1656,49 @@ class OpenAICompatClient:
             await self._client.aclose()
             self._client = None
 
+    @staticmethod
+    def build_payload(
+        model: str,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = TWIL_DEFAULT_TEMPERATURE,
+        top_p: float = TWIL_DEFAULT_TOP_P,
+        presence_penalty: float = TWIL_DEFAULT_PRESENCE_PENALTY,
+        max_tokens: int = 3072,
+        think_budget: int | None = 2048,
+        enable_thinking: bool = True,
+        stream: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "presence_penalty": float(presence_penalty),
+            "max_tokens": int(max_tokens),
+            "stream": bool(stream),
+        }
+        if not enable_thinking:
+            # TwIL honours enable_thinking=False; cap reasoning_budget to 256 (not 0) for models
+            # like Inkling 2 that ignore enable_thinking and loop on budget 0.
+            cap = int(think_budget) if think_budget is not None else 256
+            payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "low"}
+            payload["reasoning_effort"] = "none"
+            payload["reasoning_budget"] = cap
+            payload["reasoning_budget_tokens"] = cap
+            payload["reasoning_format"] = "deepseek"
+        elif think_budget is not None:
+            budget = int(think_budget)
+            ctk: dict[str, Any] = {"enable_thinking": True}
+            if budget <= 1024:
+                ctk["reasoning_effort"] = "low"
+            payload["chat_template_kwargs"] = ctk
+            # Send both upstream llama.cpp (`reasoning_budget`) and patched (`reasoning_budget_tokens`)
+            payload["reasoning_budget"] = budget
+            payload["reasoning_budget_tokens"] = budget
+            payload["reasoning_format"] = "deepseek"
+        return payload
+
     async def generate(
         self,
         messages: list[dict[str, str]],
@@ -1587,38 +1706,110 @@ class OpenAICompatClient:
         temperature: float = TWIL_DEFAULT_TEMPERATURE,
         top_p: float = TWIL_DEFAULT_TOP_P,
         presence_penalty: float = TWIL_DEFAULT_PRESENCE_PENALTY,
-        max_tokens: int = 8192,
-        think_budget: int | None = 4096,
+        max_tokens: int = 3072,
+        think_budget: int | None = 2048,
+        enable_thinking: bool = True,
     ) -> LLMResponse:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": float(temperature),
-            "top_p": float(top_p),
-            "presence_penalty": float(presence_penalty),
-            "max_tokens": int(max_tokens),
-            "stream": False,
-        }
-        if think_budget is not None:
-            payload["chat_template_kwargs"] = {"enable_thinking": True}
-            payload["reasoning_budget_tokens"] = int(think_budget)
-            payload["reasoning_format"] = "deepseek"
+        payload = self.build_payload(
+            self.model,
+            messages,
+            temperature=temperature,
+            top_p=top_p,
+            presence_penalty=presence_penalty,
+            max_tokens=max_tokens,
+            think_budget=think_budget,
+            enable_thinking=enable_thinking,
+            stream=True,
+        )
 
-        resp = await self._http().post(
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        content_len = 0
+        reasoning_len = 0
+        next_r_check = 1600
+        next_c_check = 1600
+        tokens = 0
+
+        async with self._http().stream(
+            "POST",
             f"{self.base_url}/chat/completions",
             json=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        raw_content = str(msg.get("content") or "")
-        reasoning = str(msg.get("reasoning_content") or "")
+            headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+        ) as resp:
+            resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw_bytes = await resp.aread()
+                data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                choice = (data.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                raw_content = str(msg.get("content") or "")
+                reasoning = str(msg.get("reasoning_content") or "")
+                if not reasoning and "<think>" in raw_content.lower():
+                    reasoning, raw_content = split_think(raw_content)
+                usage = data.get("usage") or {}
+                tokens = int(usage.get("completion_tokens") or 0)
+                if tokens <= 0:
+                    tokens = max(1, (len(raw_content) + len(reasoning)) // 4)
+                return LLMResponse(content=raw_content, reasoning=reasoning, completion_tokens=tokens)
+
+            buf = ""
+            stop_stream = False
+            async for chunk in resp.aiter_text():
+                if not chunk:
+                    continue
+                lines = (buf + chunk).split("\n")
+                buf = lines.pop()
+                for line in lines:
+                    s = line.strip()
+                    if not s.startswith("data:"):
+                        continue
+                    data_str = s[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    usage = obj.get("usage") or {}
+                    if usage.get("completion_tokens"):
+                        tokens = int(usage["completion_tokens"])
+                    timings = obj.get("timings") or {}
+                    if not tokens and timings.get("predicted_n"):
+                        tokens = int(timings["predicted_n"])
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    rc = delta.get("reasoning_content") or ""
+                    if rc:
+                        reasoning_parts.append(rc)
+                        reasoning_len += len(rc)
+                        if reasoning_len >= next_r_check:
+                            next_r_check = reasoning_len + 400
+                            joined = "".join(reasoning_parts)
+                            tail = joined[-100:]
+                            if tail.strip() and joined.count(tail) >= 4:
+                                stop_stream = True
+                                break
+                    cc = delta.get("content") or ""
+                    if cc:
+                        content_parts.append(cc)
+                        content_len += len(cc)
+                        if content_len >= next_c_check:
+                            next_c_check = content_len + 400
+                            joined = "".join(content_parts)
+                            tail = joined[-100:]
+                            if tail.strip() and joined.count(tail) >= 4:
+                                stop_stream = True
+                                break
+                if stop_stream:
+                    break
+
+        raw_content = "".join(content_parts)
+        reasoning = "".join(reasoning_parts)
         if not reasoning and "<think>" in raw_content.lower():
             reasoning, raw_content = split_think(raw_content)
-        usage = data.get("usage") or {}
-        tokens = int(usage.get("completion_tokens") or 0)
         if tokens <= 0:
             tokens = max(1, (len(raw_content) + len(reasoning)) // 4)
         return LLMResponse(content=raw_content, reasoning=reasoning, completion_tokens=tokens)
@@ -1717,6 +1908,7 @@ async def solve_task_once(
 ) -> Rollout:
     """Single conditioned rollout on `task`, graded deterministically in the sandbox."""
     pol = policy_override or bank.policy_for(task.domain)
+    eff_think, eff_max = scaled_solve_budgets(pol, task.difficulty)
     ctx_block, used_ids = bank.render_query_context(task.prompt, domain=task.domain)
     sys_msg = SOLVER_SYSTEM + (f"\n\n{ctx_block}" if ctx_block else "")
     resp = await llm.generate(
@@ -1724,8 +1916,8 @@ async def solve_task_once(
         temperature=pol.temperature if temperature is None else temperature,
         top_p=pol.top_p,
         presence_penalty=pol.presence_penalty,
-        max_tokens=pol.max_tokens,
-        think_budget=pol.think_budget,
+        max_tokens=eff_max,
+        think_budget=eff_think,
     )
     ok, feedback, extracted = verifier.verify_solution(task, resp.content)
     return Rollout(
@@ -1752,6 +1944,7 @@ async def solve_task_recursive(
 ) -> tuple[Rollout, list[Rollout]]:
     """Generate -> deterministically verify -> execution-guided critique & repair recursion."""
     pol = policy_override or bank.policy_for(task.domain)
+    eff_think, eff_max = scaled_solve_budgets(pol, task.difficulty)
     max_depth = pol.refine_depth if refine_depth is None else int(refine_depth)
     ctx_block, used_ids = bank.render_query_context(task.prompt, domain=task.domain)
     sys_msg = SOLVER_SYSTEM + (f"\n\n{ctx_block}" if ctx_block else "")
@@ -1769,8 +1962,8 @@ async def solve_task_recursive(
             temperature=pol.temperature,
             top_p=pol.top_p,
             presence_penalty=pol.presence_penalty,
-            max_tokens=pol.max_tokens,
-            think_budget=pol.think_budget,
+            max_tokens=eff_max,
+            think_budget=eff_think,
         )
         ok, feedback, extracted = verifier.verify_solution(task, resp.content)
         ro = Rollout(
@@ -1897,6 +2090,9 @@ class RecursiveSelfLearner:
         self.verifier = verifier or SandboxedVerifier()
         self.on_event = on_event or (lambda _ev: None)
         self._last_gen_eval: tuple[EvalSummary, EvalSummary] | None = None
+        self._gen_verified_tasks: list[Task] = []
+        self._gen_baseline_results: dict[str, tuple[bool, int]] = {}
+        self._gen_stats: dict[str, Any] = {}
 
     def _emit(self, kind: str, **fields: Any) -> None:
         try:
@@ -1904,65 +2100,108 @@ class RecursiveSelfLearner:
         except Exception:
             pass
 
-    async def propose_task(self, cell: CellState) -> tuple[Task | None, str]:
-        """Ask TwIL to propose one self-contained task and validate it deterministically."""
-        prompt = _proposer_prompt(cell, self.bank)
-        pol = self.bank.policy_for(cell.domain)
-        resp = await self.llm.generate(
-            [{"role": "system", "content": PROPOSER_SYSTEM}, {"role": "user", "content": prompt}],
-            temperature=max(0.7, pol.temperature),
-            top_p=pol.top_p,
-            presence_penalty=0.0,
-            max_tokens=min(pol.max_tokens, 4096),
-            think_budget=min(pol.think_budget, 2048),
-        )
-        obj = extract_json_object(resp.content)
-        if not obj:
-            return None, "proposer did not emit valid JSON"
-
-        gen = self.bank.generation + 1
+    def _build_task_from_json(self, cell: CellState, obj: dict[str, Any], gen: int) -> tuple[Task | None, str]:
         if cell.task_type == "deduction":
-            task, msg = self.verifier.build_deduction_task(
-                program_code=str(obj.get("program_code") or ""),
-                input_expr=str(obj.get("input_expr") or ""),
+            prog = str(obj.get("program_code") or obj.get("code") or obj.get("program") or "")
+            inp = obj.get("input_expr")
+            if inp is None:
+                inp = obj.get("input")
+            inp_str = inp if isinstance(inp, str) else (repr(inp) if inp is not None else "")
+            return self.verifier.build_deduction_task(
+                program_code=prog,
+                input_expr=inp_str,
                 domain=cell.domain,
                 difficulty=cell.difficulty,
                 generation=gen,
             )
-        elif cell.task_type == "abduction":
-            task, msg = self.verifier.build_abduction_task(
-                program_code=str(obj.get("program_code") or ""),
-                witness_input_expr=str(obj.get("witness_input_expr") or ""),
+        if cell.task_type == "abduction":
+            prog = str(obj.get("program_code") or obj.get("code") or obj.get("program") or "")
+            wit = obj.get("witness_input_expr")
+            if wit is None:
+                wit = obj.get("witness_input", obj.get("witness", obj.get("input_expr")))
+            wit_str = wit if isinstance(wit, str) else (repr(wit) if wit is not None else "")
+            return self.verifier.build_abduction_task(
+                program_code=prog,
+                witness_input_expr=wit_str,
                 domain=cell.domain,
                 difficulty=cell.difficulty,
                 generation=gen,
             )
-        elif cell.task_type == "induction":
-            pub = [str(x) for x in (obj.get("public_inputs") or [])]
-            hid = [str(x) for x in (obj.get("hidden_inputs") or [])]
-            task, msg = self.verifier.build_induction_task(
-                description=str(obj.get("description") or ""),
-                spec_code=str(obj.get("spec_code") or ""),
+        if cell.task_type == "induction":
+            pub_raw = obj.get("public_inputs") or obj.get("examples") or []
+            hid_raw = obj.get("hidden_inputs") or obj.get("hidden_tests") or []
+            pub = [x if isinstance(x, str) else repr(x) for x in pub_raw]
+            hid = [x if isinstance(x, str) else repr(x) for x in hid_raw]
+            spec = str(obj.get("spec_code") or obj.get("code") or obj.get("reference_code") or "")
+            return self.verifier.build_induction_task(
+                description=str(obj.get("description") or obj.get("problem") or ""),
+                spec_code=spec,
                 public_inputs=pub,
                 hidden_inputs=hid,
                 domain=cell.domain,
                 difficulty=cell.difficulty,
                 generation=gen,
             )
-        else:
-            task, msg = self.verifier.build_proof_check_task(
-                description=str(obj.get("description") or ""),
-                verifier_code=str(obj.get("verifier_code") or ""),
-                witness_answer_expr=str(obj.get("witness_answer_expr") or ""),
-                domain=cell.domain,
-                difficulty=cell.difficulty,
-                generation=gen,
+        wit = obj.get("witness_answer_expr")
+        if wit is None:
+            wit = obj.get("witness_answer", obj.get("witness", obj.get("answer")))
+        wit_str = wit if isinstance(wit, str) else (repr(wit) if wit is not None else "")
+        return self.verifier.build_proof_check_task(
+            description=str(obj.get("description") or obj.get("problem") or ""),
+            verifier_code=str(obj.get("verifier_code") or obj.get("verifier") or obj.get("code") or ""),
+            witness_answer_expr=wit_str,
+            domain=cell.domain,
+            difficulty=cell.difficulty,
+            generation=gen,
+        )
+
+    async def propose_task(self, cell: CellState) -> tuple[Task | None, str]:
+        """Ask TwIL to propose one self-contained task and validate it deterministically (with 1 repair retry)."""
+        prompt = _proposer_prompt(cell, self.bank)
+        pol = self.bank.policy_for(cell.domain)
+        msgs: list[dict[str, str]] = [
+            {"role": "system", "content": PROPOSER_SYSTEM},
+            {"role": "user", "content": prompt},
+        ]
+        last_msg = "proposer did not emit valid JSON"
+        gen = self.bank.generation + 1
+
+        for attempt in range(2):
+            resp = await self.llm.generate(
+                msgs,
+                temperature=min(0.85, max(0.6, pol.temperature)),
+                top_p=pol.top_p,
+                presence_penalty=0.0,
+                max_tokens=min(pol.max_tokens, 1024),
+                think_budget=256,
+                enable_thinking=False,
             )
-        if task is None:
-            return None, msg
-        if self.bank.has_task_hash(task.content_hash):
-            return None, "duplicate task"
-        return task, "ok"
+            obj = extract_json_object(resp.content) or (extract_json_object(resp.reasoning) if resp.reasoning else None)
+            if not obj:
+                if not resp.content.strip() and resp.reasoning.strip():
+                    last_msg = f"empty content ({len(resp.reasoning)} reasoning chars; hit token cap inside <think>)"
+                else:
+                    last_msg = "proposer did not emit valid JSON"
+                if attempt == 0:
+                    msgs.append({"role": "assistant", "content": resp.content[:800] or "(empty)"})
+                    msgs.append({"role": "user", "content": "Output ONLY a single valid JSON object matching the schema. No prose, no thinking essay."})
+                continue
+
+            task, msg = self._build_task_from_json(cell, obj, gen)
+            if task is not None and not self.bank.has_task_hash(task.content_hash):
+                return task, "ok"
+            last_msg = "duplicate task" if task is not None else msg
+            if attempt == 0:
+                msgs.append({"role": "assistant", "content": resp.content[:1000]})
+                msgs.append({
+                    "role": "user",
+                    "content": (
+                        f"Your proposal failed deterministic sandbox validation: {last_msg}. "
+                        "Fix the issue and return ONLY one valid JSON object matching the exact schema."
+                    ),
+                })
+
+        return None, last_msg
 
     async def distill_mutations(
         self,
@@ -1997,8 +2236,8 @@ class RecursiveSelfLearner:
             temperature=0.4,
             top_p=0.95,
             presence_penalty=0.0,
-            max_tokens=2048,
-            think_budget=1536,
+            max_tokens=1024,
+            think_budget=512,
         )
         obj = extract_json_object(resp.content)
         if not obj or not isinstance(obj.get("mutations"), list):
@@ -2141,19 +2380,40 @@ class RecursiveSelfLearner:
         # Phase 2: Propose & deterministically validate ZPD frontier tasks (zero external data)
         slots = self.bank.curriculum.select_slots(cfg.tasks_per_gen)
         tasks_proposed = 0
+        tasks_rejected = 0
+        last_reject_reason = ""
         verified_tasks: list[Task] = []
-        for cell in slots:
+        self._gen_verified_tasks = []
+        self._gen_baseline_results = {}
+        self._gen_stats = {"proposed": 0, "verified": 0, "rejected": 0, "last_rejection_reason": ""}
+        for idx, cell in enumerate(slots, 1):
             tasks_proposed += 1
+            self._gen_stats["proposed"] = tasks_proposed
+            self._emit(
+                "proposing_task",
+                index=idx,
+                total=len(slots),
+                domain=cell.domain,
+                task_type=cell.task_type,
+                difficulty=cell.difficulty,
+            )
             task, msg = await self.propose_task(cell)
             if task is not None:
                 verified_tasks.append(task)
+                self._gen_verified_tasks.append(task)
+                self._gen_stats["verified"] = len(verified_tasks)
                 self._emit("task_verified", task_id=task.id, domain=task.domain, task_type=task.task_type, difficulty=task.difficulty)
             else:
+                tasks_rejected += 1
+                last_reject_reason = msg
+                self._gen_stats["rejected"] = tasks_rejected
+                self._gen_stats["last_rejection_reason"] = msg
                 self._emit("task_rejected", domain=cell.domain, task_type=cell.task_type, reason=msg)
 
         # Phase 3: Self-play rollouts + execution-guided recursive repair
         frontier_count = 0
-        for task in verified_tasks:
+        for idx, task in enumerate(verified_tasks, 1):
+            self._emit("solving_task", index=idx, total=len(verified_tasks), task_id=task.id, domain=task.domain, difficulty=task.difficulty)
             base_rollouts: list[Rollout] = []
             for _ in range(max(1, cfg.k_rollouts)):
                 ro = await solve_task_once(self.llm, self.verifier, self.bank, task)
@@ -2161,6 +2421,9 @@ class RecursiveSelfLearner:
             pass_count = sum(1 for r in base_rollouts if r.passed)
             pass_rate = pass_count / len(base_rollouts)
             task.baseline_pass_rate = pass_rate
+            if base_rollouts:
+                mean_tok = int(sum(r.tokens for r in base_rollouts) / len(base_rollouts))
+                self._gen_baseline_results[task.id] = (pass_rate >= 0.5, mean_tok)
 
             if pass_rate == 1.0:
                 task.status = "anchor"
@@ -2176,6 +2439,7 @@ class RecursiveSelfLearner:
 
             if first_pass is None:
                 # 0/k baseline -> attempt execution-guided recursive refinement to unlock a verified trace!
+                self._emit("repairing_task", index=idx, total=len(verified_tasks), task_id=task.id)
                 best, ref_rollouts = await solve_task_recursive(
                     self.llm, self.verifier, self.bank, task, refine_depth=cfg.refine_depth
                 )
@@ -2236,6 +2500,7 @@ class RecursiveSelfLearner:
             self._emit("generation_done", record=rec.to_dict())
             return rec
 
+        self._emit("evaluating_gate", eval_tasks=len(eval_tasks))
         before = await self.evaluate_bank(self.bank, eval_tasks, eval_temperature=cfg.eval_temperature)
         after = await self.evaluate_bank(candidate, eval_tasks, eval_temperature=cfg.eval_temperature)
         self._last_gen_eval = (before, after)
@@ -2364,9 +2629,14 @@ class RecursiveSelfLearner:
         an apples-to-apples Start Value -> End Value score on the verified evaluation suite.
         """
         pass_cfg = pass_cfg or TimedPassConfig()
-        rsl_cfg = pass_cfg.rsl_cfg
-        stop = stop_event or asyncio.Event()
         duration_s = max(1.0, float(pass_cfg.duration_seconds))
+        rsl_cfg = copy.copy(pass_cfg.rsl_cfg)
+        # Auto-size generation breadth for short timed passes so even a 2-minute pass finishes full cycles
+        if duration_s <= 180.0:
+            rsl_cfg.tasks_per_gen = min(rsl_cfg.tasks_per_gen, 2)
+            rsl_cfg.k_rollouts = min(rsl_cfg.k_rollouts, 2)
+            rsl_cfg.refine_depth = min(rsl_cfg.refine_depth, 1)
+        stop = stop_event or asyncio.Event()
         started_at = _utc_now()
         t0 = time.monotonic()
         deadline = t0 + duration_s
@@ -2394,6 +2664,10 @@ class RecursiveSelfLearner:
         stop_reason = "completed"
         gens_attempted = 0
         gens_promoted = 0
+        pass_proposed = 0
+        pass_verified = 0
+        pass_rejected = 0
+        last_reject_reason = ""
 
         # If the bank already has verified benchmark tasks, measure Start Value immediately
         initial_suite = self._select_eval_suite([], rsl_cfg.eval_suite_limit)
@@ -2424,15 +2698,39 @@ class RecursiveSelfLearner:
                     break
                 last_clean = self.bank.to_dict()
                 self._last_gen_eval = None
+                self._gen_baseline_results = {}
+                self._gen_stats = {"proposed": 0, "verified": 0, "rejected": 0, "last_rejection_reason": ""}
                 gen_before = self.bank.generation
                 gens_attempted += 1
                 try:
                     rec = await self.run_generation(rsl_cfg)
                 except _StopRequested as sr:
-                    # Roll back any half-finished in-flight generation state cleanly
+                    pass_proposed += int(self._gen_stats.get("proposed") or 0)
+                    pass_verified += int(self._gen_stats.get("verified") or 0)
+                    pass_rejected += int(self._gen_stats.get("rejected") or 0)
+                    if self._gen_stats.get("last_rejection_reason"):
+                        last_reject_reason = str(self._gen_stats["last_rejection_reason"])
+                    if gen_before == start_gen:
+                        for tid, tup in self._gen_baseline_results.items():
+                            start_cache.setdefault(tid, tup)
+                    # Roll back unpromoted principles/generation cleanly, but preserve any newly verified sandbox tasks
+                    preserved = list(self._gen_verified_tasks)
                     self.bank.load_dict(last_clean)
+                    for vt in preserved:
+                        if not self.bank.has_task_hash(vt.content_hash):
+                            self.bank.add_validation_task(vt)
                     stop_reason = sr.reason
                     break
+
+                pass_proposed += int(self._gen_stats.get("proposed") or 0)
+                pass_verified += int(self._gen_stats.get("verified") or 0)
+                pass_rejected += int(self._gen_stats.get("rejected") or 0)
+                if self._gen_stats.get("last_rejection_reason"):
+                    last_reject_reason = str(self._gen_stats["last_rejection_reason"])
+
+                if gen_before == start_gen:
+                    for tid, tup in self._gen_baseline_results.items():
+                        start_cache.setdefault(tid, tup)
 
                 # Harvest deterministic eval caches from the completed generation
                 if self._last_gen_eval is not None:
@@ -2482,18 +2780,16 @@ class RecursiveSelfLearner:
             start_mean_tok = end_mean_tok = 0.0
             start_val = end_val = 0.0
         elif self.bank.generation == start_gen:
-            # No promotion occurred -> B_end is identical to B_start (exact 0.0 delta, zero extra GPU wait)
-            if start_cache:
-                cached_tasks = [t for t in final_suite if t.id in start_cache]
-                if cached_tasks:
-                    start_passed = sum(1 for t in cached_tasks if start_cache[t.id][0])
-                    eval_total = len(cached_tasks)
-                    start_mean_tok = sum(start_cache[t.id][1] for t in cached_tasks) / eval_total
-                else:
-                    start_passed = eval_total = 0
-                    start_mean_tok = 0.0
+            # No promotion occurred -> B_end is identical to B_start (exact 0.0 delta).
+            # Use already-measured baseline cache, falling back to recorded task baseline_pass_rate.
+            cached_tasks = [t for t in final_suite if t.id in start_cache]
+            if cached_tasks:
+                start_passed = sum(1 for t in cached_tasks if start_cache[t.id][0])
+                eval_total = len(cached_tasks)
+                start_mean_tok = sum(start_cache[t.id][1] for t in cached_tasks) / eval_total
             else:
-                start_passed = eval_total = 0
+                eval_total = len(final_suite)
+                start_passed = sum(1 for t in final_suite if t.baseline_pass_rate >= 0.5)
                 start_mean_tok = 0.0
             end_passed = start_passed
             end_mean_tok = start_mean_tok
@@ -2542,6 +2838,10 @@ class RecursiveSelfLearner:
             stopped_safely=True,
             started_at=started_at,
             finished_at=_utc_now(),
+            tasks_proposed=pass_proposed,
+            tasks_verified=pass_verified,
+            tasks_rejected=pass_rejected,
+            last_rejection_reason=last_reject_reason[:200],
         )
         self.bank.last_pass = report
         self.bank.pass_history.append(report)

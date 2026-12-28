@@ -2662,9 +2662,14 @@ function stageLabel(stage, stopping) {
     measuring_baseline: 'Measuring Start Value baseline…',
     baseline_measured: 'Baseline measured — starting self-play…',
     generation_start: 'Starting next self-learning generation…',
+    proposing_task: 'Proposing verifiable self-play task…',
     task_verified: 'Self-play task verified in sandbox…',
-    frontier_discovered: 'Frontier task discovered — solving & contrasting…',
-    distilled: 'Distilling reasoning principles & validating…',
+    task_rejected: 'Proposal rejected by sandbox — moving to next slot…',
+    solving_task: 'Running baseline self-play rollouts…',
+    repairing_task: 'Running execution-guided recursive repair…',
+    frontier_discovered: 'Frontier task discovered — contrasting traces…',
+    distilled: 'Distilling reasoning principles & helpers…',
+    evaluating_gate: 'Evaluating candidate bank on monotonic gate…',
     generation_done: 'Generation evaluated against monotonic gate…',
     pass_progress: 'Advancing recursive curriculum…',
     finalizing_score: 'Finalizing Start → End quantification…',
@@ -2745,9 +2750,15 @@ function renderEnhanceReport(report) {
     `Principles: ${report.principles_before} → ${report.principles_after}`,
     `Helpers: ${report.primitives_before} → ${report.primitives_after}`,
   ];
+  if (Number(report.tasks_proposed || 0) > 0) {
+    parts.push(`Tasks: ${report.tasks_verified || 0}/${report.tasks_proposed} verified`);
+  }
   if (report.start_mean_tokens > 0) {
     const tSign = report.token_delta_pct > 0 ? '+' : '';
     parts.push(`Tokens/task: ${Math.round(report.start_mean_tokens)} → ${Math.round(report.end_mean_tokens)} (${tSign}${report.token_delta_pct}%)`);
+  }
+  if (Number(report.tasks_verified || 0) === 0 && report.last_rejection_reason) {
+    parts.push(`Last rejection: ${report.last_rejection_reason}`);
   }
   $('enhance-result-details').textContent = parts.join('  ·  ');
 }
@@ -3010,10 +3021,14 @@ function renderEnhanceLive() {
       const meta = [
         `Elapsed ${fmtMmSs(elapsed)} / ${fmtMmSs(dur)}`,
         `Gen ${live.generation || 0} (${live.generationsPromoted || 0}/${live.generationsAttempted || 0} promoted)`,
-        `Frontier found: ${live.frontierFound || 0}`,
+        `Tasks: ${live.tasksVerified || 0}/${live.tasksProposed || 0} verified` + (live.tasksRejected ? ` (${live.tasksRejected} rejected)` : ''),
+        `Frontier: ${live.frontierFound || 0}`,
       ];
       if (live.startValue != null) {
         meta.push(`Start Value: ${Number(live.startValue).toFixed(1)}%`);
+      }
+      if (live.lastNote) {
+        meta.push(live.lastNote);
       }
       $('enhance-live-meta').textContent = meta.join('  ·  ');
     }

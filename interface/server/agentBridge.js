@@ -75,7 +75,11 @@ class AgentBridge {
       generation: 0,
       generationsAttempted: 0,
       generationsPromoted: 0,
+      tasksProposed: 0,
+      tasksVerified: 0,
+      tasksRejected: 0,
       frontierFound: 0,
+      lastNote: '',
       startValue: null,
       report: null,
       error: null,
@@ -694,7 +698,11 @@ class AgentBridge {
       generation: 0,
       generationsAttempted: 0,
       generationsPromoted: 0,
+      tasksProposed: 0,
+      tasksVerified: 0,
+      tasksRejected: 0,
       frontierFound: 0,
+      lastNote: '',
       startValue: null,
       report: null,
       error: null,
@@ -728,7 +736,18 @@ class AgentBridge {
         if (typeof ev.current_generation === 'number') this._rslLive.generation = ev.current_generation;
         if (typeof ev.generations_attempted === 'number') this._rslLive.generationsAttempted = ev.generations_attempted;
         if (typeof ev.generations_promoted === 'number') this._rslLive.generationsPromoted = ev.generations_promoted;
-        if (ev.stage === 'frontier_discovered') this._rslLive.frontierFound += 1;
+        if (ev.stage === 'proposing_task') {
+          this._rslLive.tasksProposed += 1;
+          this._rslLive.lastNote = `${ev.domain || ''}/${ev.task_type || ''} (diff ${ev.difficulty || ''})`;
+        } else if (ev.stage === 'task_verified') {
+          this._rslLive.tasksVerified += 1;
+          this._rslLive.lastNote = `verified ${ev.domain || ''}/${ev.task_type || ''}`;
+        } else if (ev.stage === 'task_rejected') {
+          this._rslLive.tasksRejected += 1;
+          this._rslLive.lastNote = ev.reason ? `rejected: ${ev.reason}` : 'proposal rejected';
+        } else if (ev.stage === 'frontier_discovered') {
+          this._rslLive.frontierFound += 1;
+        }
         if (typeof ev.start_value === 'number') this._rslLive.startValue = ev.start_value;
         this._emitRsl({ ...ev, live: this.rslLiveState() });
       } else if (ev.type === 'rsl_done') {

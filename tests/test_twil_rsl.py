@@ -701,4 +701,104 @@ def test_per_model_pass_history_accumulates_and_migrates_legacy(tmp_path):
     assert listed["twil-8b-q4_k_m-balanced"]["pass_count"] == 1
 
 
+def test_proposer_repair_retry_aliases_and_difficulty_scaled_budgets(tmp_path):
+    pol = rsl.PolicyParams()
+    t_easy, m_easy = rsl.scaled_solve_budgets(pol, 2)
+    t_hard, m_hard = rsl.scaled_solve_budgets(pol, 8)
+    assert t_easy == 640 and m_easy == 1408
+    assert t_hard == 2048 and m_hard == 2816
+
+    class _RetryProposerLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+            self.calls += 1
+            assert kwargs.get("think_budget", 9999) <= 384
+            if self.calls == 1:
+                return rsl.LLMResponse(content='{"code": "def f(x): return 1/0", "input": "2"}', completion_tokens=40)
+            # Second attempt fixes the runtime error and uses alias keys `code` and `input`
+            assert "failed deterministic sandbox validation" in messages[-1]["content"]
+            return rsl.LLMResponse(content='{"code": "def f(x): return x * 3 + 1", "input": "4"}', completion_tokens=45)
+
+    bank = rsl.CognitiveBank(tmp_path / "rsl")
+    llm = _RetryProposerLLM()
+    learner = rsl.RecursiveSelfLearner(llm, bank)
+    task, msg = asyncio.run(learner.propose_task(rsl.CellState(domain="math", task_type="deduction", difficulty=2)))
+    assert task is not None and msg == "ok" and llm.calls == 2
+    assert task.reference_code == "13"
+
+
+def test_extract_json_recovers_multiline_python_and_zero_promo_reports_verified_baseline(tmp_path):
+    raw_multiline = '{\n  "program_code": "def f(n):\n    return n * n",\n  "input_expr": "6"\n}'
+    parsed = rsl.extract_json_object(raw_multiline)
+    assert parsed is not None
+    assert "return n * n" in parsed["program_code"]
+
+    # Fast ZPD escalation from default difficulty 5
+    cell = rsl.CellState(domain="math", task_type="deduction")
+    assert cell.difficulty == 5
+    cell.record(1.0)
+    assert cell.difficulty == 7
+    cell.record(0.0)
+    assert cell.difficulty == 6
+
+    # Even with 0 promotions (100% baseline pass), report records real verified tasks & 100% score
+    class _AlwaysSolvesLLM:
+        async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+            if "Curriculum Proposer" in messages[0]["content"]:
+                return rsl.LLMResponse(content=raw_multiline, completion_tokens=30)
+            return rsl.LLMResponse(content='{"answer": 36}', completion_tokens=20)
+
+    bank = rsl.load_workspace_bank(tmp_path, model_id="/models/TwIL-8B-Q4_K_M-balanced.gguf")
+    for k, c in bank.curriculum.cells.items():
+        if k != "math:deduction":
+            c.total_tasks = 2
+    learner = rsl.RecursiveSelfLearner(_AlwaysSolvesLLM(), bank)
+    report = asyncio.run(
+        learner.run_timed_pass(
+            rsl.TimedPassConfig(
+                duration_seconds=30.0,
+                rsl_cfg=rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=0),
+                max_generations=1,
+            )
+        )
+    )
+    assert report.generations_promoted == 0
+    assert report.tasks_proposed == 1 and report.tasks_verified == 1 and report.tasks_rejected == 0
+    assert report.eval_total == 1
+    assert report.start_value == 100.0 and report.end_value == 100.0 and report.delta == 0.0
+
+
+def test_openai_payload_sets_llama_cpp_reasoning_budget_and_proposer_disables_thinking(tmp_path):
+    p_solve = rsl.OpenAICompatClient.build_payload(
+        "local", [{"role": "user", "content": "hi"}], max_tokens=1408, think_budget=640, enable_thinking=True
+    )
+    assert p_solve["reasoning_budget"] == 640
+    assert p_solve["reasoning_budget_tokens"] == 640
+    assert p_solve["chat_template_kwargs"]["enable_thinking"] is True
+    assert p_solve["chat_template_kwargs"]["reasoning_effort"] == "low"
+
+    p_prop = rsl.OpenAICompatClient.build_payload(
+        "local", [{"role": "user", "content": "hi"}], max_tokens=1024, think_budget=256, enable_thinking=False
+    )
+    assert p_prop["chat_template_kwargs"]["enable_thinking"] is False
+    assert p_prop["reasoning_budget"] == 256
+    assert p_prop["reasoning_budget_tokens"] == 256
+
+    class _OverflowThinkLLM:
+        async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+            assert kwargs.get("enable_thinking") is False
+            return rsl.LLMResponse(content="", reasoning="thinking forever without closing...", completion_tokens=1024)
+
+    bank = rsl.CognitiveBank(tmp_path / "rsl")
+    learner = rsl.RecursiveSelfLearner(_OverflowThinkLLM(), bank)
+    task, msg = asyncio.run(learner.propose_task(rsl.CellState(domain="math", task_type="deduction", difficulty=5)))
+    assert task is None
+    assert "empty content" in msg and "reasoning chars" in msg
+
+
+
+
+
 

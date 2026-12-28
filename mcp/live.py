@@ -5971,10 +5971,15 @@ async def live_bridge_main(simulate: bool = False) -> None:
                         client = TWIL_RSL.OpenAICompatClient(base_url=cfg.url, model=cfg.model)
                         try:
                             bank = TWIL_RSL.load_workspace_bank(ws.root, model_id=local_mid)
+                            def _emit_rsl(ev: dict[str, Any]) -> None:
+                                full = {**ev, "rsl_id": local_id, "model_key": mkey}
+                                live._log(full)
+                                emit(full)
+
                             learner = TWIL_RSL.RecursiveSelfLearner(
                                 client,
                                 bank,
-                                on_event=lambda ev: emit({**ev, "rsl_id": local_id, "model_key": mkey}),
+                                on_event=_emit_rsl,
                             )
                             report = await learner.run_timed_pass(pass_cfg, stop_event=local_stop)
                             live.refresh_rsl_playbook()
