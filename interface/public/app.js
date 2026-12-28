@@ -2814,7 +2814,9 @@ function renderEnhanceLive() {
     }
   }
 
-  const report = (live && live.report) || (enhanceUi.status && enhanceUi.status.last_pass) || null;
+  const report = (live && live.report && (!live.modelId || !enhanceUi.selectedModel || live.modelId === enhanceUi.selectedModel))
+    ? live.report
+    : ((enhanceUi.status && enhanceUi.status.last_pass) || null);
   renderEnhanceReport(report);
   renderEnhanceMeta();
 }

@@ -415,6 +415,14 @@ describe('AgentBridge', () => {
     assert.equal(b.rslLiveState().running, false);
     assert.equal(b.rslLiveState().report.end_value, 75.0);
     assert.ok(seen.includes('rsl_stopping'));
+
+    // Switching models sends set_model and clears stale report from the previous model
+    b._rslLive.modelId = '/models/TwIL-8B-Q4_K_M-balanced.gguf';
+    b.setModel('/models/Inkling-2-Mini-UD-Q4_K_M.gguf');
+    assert.equal(writes[2].op, 'set_model');
+    assert.equal(writes[2].model_id, '/models/Inkling-2-Mini-UD-Q4_K_M.gguf');
+    assert.equal(b.status.modelId, '/models/Inkling-2-Mini-UD-Q4_K_M.gguf');
+    assert.equal(b.rslLiveState().report, null);
   });
 });
 

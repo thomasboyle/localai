@@ -2861,6 +2861,7 @@ class LiveSession:
         self._compaction_fallbacks = 0
         self._manifest = workspace_manifest(getattr(ws, "root", None))
         self._agents_md = self._load_agents_md()
+        self.rsl_model_id: str = str(getattr(cfg, "model_id", "") or (cfg.model if getattr(cfg, "model", "local") != "local" else ""))
         self._rsl_playbook = self._load_rsl_playbook()
         self.sampling: dict[str, Any] = {}
         self.warmup_task: asyncio.Task | None = None
@@ -2889,7 +2890,11 @@ class LiveSession:
         if TWIL_RSL is None or getattr(self.ws, "root", None) is None:
             return ""
         try:
-            return TWIL_RSL.render_workspace_playbook(self.ws.root, max_chars=1200)
+            return TWIL_RSL.render_workspace_playbook(
+                self.ws.root,
+                model_id=getattr(self, "rsl_model_id", ""),
+                max_chars=1200,
+            )
         except Exception:
             return ""
 
@@ -2897,6 +2902,15 @@ class LiveSession:
         self._rsl_playbook = self._load_rsl_playbook()
         self._warmed_key = ""
         return self._rsl_playbook
+
+    def set_rsl_model(self, model_id: str | None) -> str:
+        new_id = str(model_id or "")
+        old_key = TWIL_RSL.normalize_model_key(self.rsl_model_id) if TWIL_RSL is not None else self.rsl_model_id
+        new_key = TWIL_RSL.normalize_model_key(new_id) if TWIL_RSL is not None else new_id
+        self.rsl_model_id = new_id
+        if new_key != old_key:
+            self.refresh_rsl_playbook()
+        return new_key
 
     def _reset_state(self) -> None:
         self._cancel_warmup()
@@ -5826,6 +5840,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
             live.sampling = dict(init["sampling"])
         if init.get("datetime"):
             live.datetime_block = str(init["datetime"])
+        if init.get("model_id"):
+            live.set_rsl_model(str(init["model_id"]))
         # Initialise the HTTP client and discover the context budget before the first timed turn.
         await live._sync_server_ctx()
         emit({"type": "ready", "tools": sorted(toolbox.tools), "mode": cfg.mode, "workdir": str(ws.root),
@@ -5896,12 +5912,18 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     emit({"type": "reset_ok"})
                 elif op == "status":
                     emit({"type": "status", "tools": sorted(toolbox.tools), "busy": live.state != "idle" or _rsl_running(),
-                          "state": live.state, "queued": len(live.pending), "enhancing": _rsl_running(), "live": True})
+                          "state": live.state, "queued": len(live.pending), "enhancing": _rsl_running(),
+                          "model_id": live.rsl_model_id, "live": True})
+                elif op == "set_model":
+                    mid = str(msg.get("model_id") or "")
+                    mkey = live.set_rsl_model(mid)
+                    emit({"type": "model_set", "model_id": mid, "model_key": mkey})
                 elif op == "rsl_status":
                     if TWIL_RSL is None:
                         emit({"type": "rsl_status", "available": False, "enhancing": False, "error": "twil_rsl unavailable"})
                     else:
-                        bank = TWIL_RSL.load_workspace_bank(ws.root)
+                        mid = str(msg.get("model_id") or live.rsl_model_id or "")
+                        bank = TWIL_RSL.load_workspace_bank(ws.root, model_id=mid)
                         emit({"type": "rsl_status", "available": True, "enhancing": _rsl_running(), "status": bank.status_summary()})
                 elif op == "rsl_stop":
                     if _rsl_running() and rsl_stop_event is not None:
@@ -5916,6 +5938,9 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     if TWIL_RSL is None:
                         emit({"type": "error", "error": "twil_rsl unavailable", "rsl_id": msg.get("id")})
                         continue
+                    if msg.get("model_id"):
+                        live.set_rsl_model(str(msg["model_id"]))
+                    effective_mid = str(msg.get("model_id") or live.rsl_model_id or "")
                     rsl_active_id = msg.get("id")
                     rsl_stop_event = asyncio.Event()
                     duration_s = max(10.0, min(14400.0, float(msg.get("duration_seconds") or 300.0)))
@@ -5931,17 +5956,19 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     )
                     local_id = rsl_active_id
                     local_stop = rsl_stop_event
+                    local_mid = effective_mid
 
                     async def _run_enhance_bg() -> None:
                         live._cancel_warmup()
-                        emit({"type": "rsl_start", "rsl_id": local_id, "mode": "enhance", "duration_seconds": duration_s})
+                        mkey = TWIL_RSL.normalize_model_key(local_mid)
+                        emit({"type": "rsl_start", "rsl_id": local_id, "mode": "enhance", "duration_seconds": duration_s, "model_id": local_mid, "model_key": mkey})
                         client = TWIL_RSL.OpenAICompatClient(base_url=cfg.url, model=cfg.model)
                         try:
-                            bank = TWIL_RSL.load_workspace_bank(ws.root)
+                            bank = TWIL_RSL.load_workspace_bank(ws.root, model_id=local_mid)
                             learner = TWIL_RSL.RecursiveSelfLearner(
                                 client,
                                 bank,
-                                on_event=lambda ev: emit({**ev, "rsl_id": local_id}),
+                                on_event=lambda ev: emit({**ev, "rsl_id": local_id, "model_key": mkey}),
                             )
                             report = await learner.run_timed_pass(pass_cfg, stop_event=local_stop)
                             live.refresh_rsl_playbook()
@@ -5949,6 +5976,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
                                 "type": "rsl_done",
                                 "rsl_id": local_id,
                                 "mode": "enhance",
+                                "model_id": local_mid,
+                                "model_key": mkey,
                                 "report": report.to_dict(),
                                 "status": bank.status_summary(),
                             })
@@ -5967,6 +5996,9 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     if TWIL_RSL is None:
                         emit({"type": "error", "error": "twil_rsl unavailable", "rsl_id": msg.get("id")})
                         continue
+                    if msg.get("model_id"):
+                        live.set_rsl_model(str(msg["model_id"]))
+                    effective_mid = str(msg.get("model_id") or live.rsl_model_id or "")
                     rsl_id = msg.get("id")
                     gens = max(1, min(20, int(msg.get("generations") or 1)))
                     rsl_cfg = TWIL_RSL.RSLConfig(
@@ -5975,10 +6007,10 @@ async def live_bridge_main(simulate: bool = False) -> None:
                         refine_depth=max(0, min(4, int(msg.get("refine_depth") or 2))),
                         eval_suite_limit=max(2, min(32, int(msg.get("eval_suite_limit") or 16))),
                     )
-                    emit({"type": "rsl_start", "rsl_id": rsl_id, "generations": gens})
+                    emit({"type": "rsl_start", "rsl_id": rsl_id, "generations": gens, "model_id": effective_mid})
                     client = TWIL_RSL.OpenAICompatClient(base_url=cfg.url, model=cfg.model)
                     try:
-                        bank = TWIL_RSL.load_workspace_bank(ws.root)
+                        bank = TWIL_RSL.load_workspace_bank(ws.root, model_id=effective_mid)
                         learner = TWIL_RSL.RecursiveSelfLearner(
                             client,
                             bank,
@@ -5989,6 +6021,7 @@ async def live_bridge_main(simulate: bool = False) -> None:
                         emit({
                             "type": "rsl_done",
                             "rsl_id": rsl_id,
+                            "model_id": effective_mid,
                             "records": [r.to_dict() for r in recs],
                             "status": bank.status_summary(),
                         })

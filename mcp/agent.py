@@ -2520,14 +2520,16 @@ class Agent:
         self.ws.log({"dream": {"report": report, "cursor": new_cursor}})
         return report
 
-    def rsl_status(self) -> dict[str, Any]:
+    def rsl_status(self, model_id: str | None = None) -> dict[str, Any]:
         rsl = _load_twil_rsl()
-        return rsl.load_workspace_bank(self.ws.root).status_summary()
+        mid = model_id if model_id is not None else (self.cfg.model if self.cfg.model != "local" else "")
+        return rsl.load_workspace_bank(self.ws.root, model_id=mid).status_summary()
 
     async def evolve(
         self,
         generations: int = 1,
         *,
+        model_id: str | None = None,
         tasks_per_gen: int = 4,
         k_rollouts: int = 2,
         refine_depth: int = 2,
@@ -2535,7 +2537,8 @@ class Agent:
     ) -> dict[str, Any]:
         """Run offline zero-data recursive self-learning generations against the local model."""
         rsl = _load_twil_rsl()
-        bank = rsl.load_workspace_bank(self.ws.root)
+        mid = model_id if model_id is not None else (self.cfg.model if self.cfg.model != "local" else "")
+        bank = rsl.load_workspace_bank(self.ws.root, model_id=mid)
         client = rsl.OpenAICompatClient(base_url=self.cfg.url, model=self.cfg.model)
         try:
             learner = rsl.RecursiveSelfLearner(
@@ -3486,7 +3489,7 @@ async def bridge_main(simulate: bool = False) -> None:
                     continue
                 if op == "rsl_status":
                     try:
-                        _bridge_emit({"type": "rsl_status", "available": True, "status": agent.rsl_status()})
+                        _bridge_emit({"type": "rsl_status", "available": True, "status": agent.rsl_status(model_id=msg.get("model_id"))})
                     except Exception as e:
                         _bridge_emit({"type": "rsl_status", "available": False, "error": str(e)})
                     continue
@@ -3501,6 +3504,7 @@ async def bridge_main(simulate: bool = False) -> None:
                         _bridge_emit({"type": "rsl_start", "rsl_id": rsl_id, "generations": gens})
                         res = await agent.evolve(
                             generations=gens,
+                            model_id=msg.get("model_id"),
                             tasks_per_gen=max(1, min(16, int(msg.get("tasks_per_gen") or 4))),
                             k_rollouts=max(1, min(6, int(msg.get("k_rollouts") or 2))),
                             refine_depth=max(0, min(4, int(msg.get("refine_depth") or 2))),

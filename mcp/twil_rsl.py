@@ -1062,10 +1062,12 @@ class CognitiveBank:
     MAX_VALIDATION_TASKS = 64
     MAX_FRONTIER_QUEUE = 48
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, model_id: str = "", model_key: str = "") -> None:
         self.root = Path(root)
         self.bank_file = self.root / "bank.json"
         self.snapshots_dir = self.root / "snapshots"
+        self.model_id: str = str(model_id or "")
+        self.model_key: str = str(model_key or (normalize_model_key(model_id) if model_id else "default"))
         self.generation: int = 0
         self.principles: dict[str, Principle] = {}
         self.primitives: dict[str, VerifiedPrimitive] = {}
@@ -1080,6 +1082,10 @@ class CognitiveBank:
         self._reranker: Any = False  # lazy sentinel: False = not attempted
         if self.bank_file.is_file():
             self.load()
+            if model_id and not self.model_id:
+                self.model_id = str(model_id)
+            if model_key:
+                self.model_key = str(model_key)
 
     def _get_reranker(self) -> Any:
         if self._reranker is False:
@@ -1100,6 +1106,8 @@ class CognitiveBank:
         c.root = self.root
         c.bank_file = self.bank_file
         c.snapshots_dir = self.snapshots_dir
+        c.model_id = self.model_id
+        c.model_key = self.model_key
         c.generation = self.generation
         c.principles = copy.deepcopy(self.principles)
         c.primitives = copy.deepcopy(self.primitives)
@@ -1428,6 +1436,8 @@ class CognitiveBank:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": 1,
+            "model_key": self.model_key,
+            "model_id": self.model_id,
             "generation": self.generation,
             "updated_at": _utc_now(),
             "next_pid": self._next_pid,
@@ -1443,6 +1453,10 @@ class CognitiveBank:
         }
 
     def load_dict(self, data: dict[str, Any]) -> None:
+        if data.get("model_key"):
+            self.model_key = str(data["model_key"])
+        if data.get("model_id"):
+            self.model_id = str(data["model_id"])
         self.generation = int(data.get("generation") or 0)
         self._next_pid = int(data.get("next_pid") or 1)
         self._next_fnid = int(data.get("next_fnid") or 1)
@@ -1490,6 +1504,8 @@ class CognitiveBank:
     def status_summary(self) -> dict[str, Any]:
         last = self.history[-1].to_dict() if self.history else None
         return {
+            "model_key": self.model_key,
+            "model_id": self.model_id or None,
             "generation": self.generation,
             "active_principles": len(self.active_principles()),
             "active_primitives": len(self.active_primitives()),
@@ -2521,24 +2537,77 @@ class RecursiveSelfLearner:
 
 
 # ---------------------------------------------------------------------------
-# Workspace Helpers & CLI
+# Workspace Helpers & CLI (Per-Model Scoped)
 # ---------------------------------------------------------------------------
 
-def rsl_dir_for_workspace(workspace: Path | str) -> Path:
-    return Path(workspace) / ".agent" / "rsl"
+_MODEL_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
-def load_workspace_bank(workspace: Path | str) -> CognitiveBank:
-    return CognitiveBank(rsl_dir_for_workspace(workspace))
+def normalize_model_key(model_id: str | Path | None) -> str:
+    """Normalize a GGUF path or model name into a stable filesystem-safe per-model key."""
+    raw = str(model_id or "").strip()
+    if not raw or raw.lower() == "local":
+        return "default"
+    # Extract basename across both POSIX and Windows separators
+    base = re.split(r"[\\/]+", raw)[-1].strip()
+    if base.lower().endswith(".gguf"):
+        base = base[:-5]
+    slug = _MODEL_SLUG_RE.sub("-", base.lower()).strip(".-_")
+    if not slug or slug == "local":
+        return "default"
+    return slug[:80]
 
 
-def render_workspace_playbook(workspace: Path | str, *, max_chars: int = 1200) -> str:
+def rsl_dir_for_workspace(workspace: Path | str, model_id: str | Path | None = None) -> Path:
+    """Return the per-model RSL directory: `<workspace>/.agent/rsl/models/<model_key>/`.
+
+    For the unnamed `"default"` key only, falls back to legacy `<workspace>/.agent/rsl/`
+    when a pre-existing legacy `bank.json` exists and `models/default/bank.json` does not.
+    """
+    base = Path(workspace) / ".agent" / "rsl"
+    key = normalize_model_key(model_id)
+    scoped = base / "models" / key
+    if key == "default" and not (scoped / "bank.json").is_file() and (base / "bank.json").is_file():
+        return base
+    return scoped
+
+
+def load_workspace_bank(workspace: Path | str, model_id: str | Path | None = None) -> CognitiveBank:
+    key = normalize_model_key(model_id)
+    return CognitiveBank(
+        rsl_dir_for_workspace(workspace, model_id=model_id),
+        model_id=str(model_id or ""),
+        model_key=key,
+    )
+
+
+def list_model_banks(workspace: Path | str) -> list[dict[str, Any]]:
+    """List all persisted per-model RSL banks in `workspace`."""
+    models_root = Path(workspace) / ".agent" / "rsl" / "models"
+    out: list[dict[str, Any]] = []
+    if models_root.is_dir():
+        for d in sorted(models_root.iterdir()):
+            if d.is_dir() and (d / "bank.json").is_file():
+                try:
+                    bank = CognitiveBank(d, model_key=d.name)
+                    out.append(bank.status_summary())
+                except Exception:
+                    pass
+    return out
+
+
+def render_workspace_playbook(
+    workspace: Path | str,
+    *,
+    model_id: str | Path | None = None,
+    max_chars: int = 1200,
+) -> str:
     """Fast read-only helper for LiveSession/Agent system prompts (empty when no RSL bank exists)."""
-    rsl_dir = rsl_dir_for_workspace(workspace)
+    rsl_dir = rsl_dir_for_workspace(workspace, model_id=model_id)
     if not (rsl_dir / "bank.json").is_file():
         return ""
     try:
-        return CognitiveBank(rsl_dir).render_core_playbook(max_chars=max_chars)
+        return CognitiveBank(rsl_dir, model_id=str(model_id or ""), model_key=normalize_model_key(model_id)).render_core_playbook(max_chars=max_chars)
     except Exception:
         return ""
 
@@ -2550,6 +2619,7 @@ async def _cli_main(argv: list[str] | None = None) -> int:
     p_ev = sub.add_parser("evolve", help="Run zero-data recursive self-learning generations against llama-server")
     p_ev.add_argument("--url", default="http://127.0.0.1:8081/v1")
     p_ev.add_argument("--model", default="local")
+    p_ev.add_argument("--model-id", default="", help="Model name/path key for per-model bank isolation")
     p_ev.add_argument("--workspace", default=os.environ.get("AI_WORKSPACE") or ".")
     p_ev.add_argument("--generations", type=int, default=3)
     p_ev.add_argument("--tasks-per-gen", type=int, default=4)
@@ -2560,6 +2630,7 @@ async def _cli_main(argv: list[str] | None = None) -> int:
     p_en = sub.add_parser("enhance", help="Run a fixed-duration, safely-stoppable GPU Neural Enhancement Pass")
     p_en.add_argument("--url", default="http://127.0.0.1:8081/v1")
     p_en.add_argument("--model", default="local")
+    p_en.add_argument("--model-id", default="", help="Model name/path key for per-model bank isolation")
     p_en.add_argument("--workspace", default=os.environ.get("AI_WORKSPACE") or ".")
     p_en.add_argument("--duration-seconds", type=float, default=300.0)
     p_en.add_argument("--tasks-per-gen", type=int, default=3)
@@ -2569,13 +2640,16 @@ async def _cli_main(argv: list[str] | None = None) -> int:
 
     p_st = sub.add_parser("status", help="Show CognitiveBank generation, principles, and accuracy trajectory")
     p_st.add_argument("--workspace", default=os.environ.get("AI_WORKSPACE") or ".")
+    p_st.add_argument("--model-id", default="", help="Model name/path key for per-model bank isolation")
 
     p_rb = sub.add_parser("rollback", help="Roll back CognitiveBank to a prior promoted generation snapshot")
     p_rb.add_argument("--workspace", default=os.environ.get("AI_WORKSPACE") or ".")
+    p_rb.add_argument("--model-id", default="", help="Model name/path key for per-model bank isolation")
     p_rb.add_argument("--generation", type=int, required=True)
 
     args = parser.parse_args(argv)
-    bank = load_workspace_bank(args.workspace)
+    effective_model_id = getattr(args, "model_id", "") or (getattr(args, "model", "") if getattr(args, "model", "local") != "local" else "")
+    bank = load_workspace_bank(args.workspace, model_id=effective_model_id)
 
     if args.cmd == "status":
         print(json.dumps(bank.status_summary(), indent=2))

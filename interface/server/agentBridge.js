@@ -14,7 +14,7 @@ const RISKY = new Set(['write_file', 'edit_file', 'run_command', 'file_ops']);
 const INTERNAL = new Set([
   'bridge_hello', 'ready', 'log', 'status', 'reset_ok',
   'heartbeat', 'input_ack', 'interrupt_ack', 'state', 'warmup',
-  'rsl_status', 'rsl_start', 'rsl_event', 'rsl_stopping', 'rsl_done',
+  'model_set', 'rsl_status', 'rsl_start', 'rsl_event', 'rsl_stopping', 'rsl_done',
 ]);
 
 function harnessFiles(agentPath) {
@@ -68,6 +68,7 @@ class AgentBridge {
       running: false,
       stopping: false,
       rslId: null,
+      modelId: null,
       startedAtMs: null,
       durationSeconds: 0,
       stage: 'idle',
@@ -128,11 +129,12 @@ class AgentBridge {
     maxTokens,
     thinkBudget,
     sampling,
+    modelId,
   }) {
     if (this._startPromise) return this._startPromise;
     this._startPromise = this._startInner({
       pythonPath, serverPath, agentPath, workdir, url, ctx, mode, alwaysAllow, datetime,
-      simulate, noThink, maxTokens, thinkBudget, sampling,
+      simulate, noThink, maxTokens, thinkBudget, sampling, modelId,
     }).finally(() => { this._startPromise = null; });
     return this._startPromise;
   }
@@ -153,6 +155,7 @@ class AgentBridge {
       agentPath: agent,
       url: opts.url || null,
       ctx: opts.ctx != null ? Number(opts.ctx) : null,
+      modelId: opts.modelId || null,
       simulate: Boolean(opts.simulate),
       live: true,
       tools: [],
@@ -228,6 +231,7 @@ class AgentBridge {
     if (opts.maxTokens) init.max_tokens = opts.maxTokens;
     if (opts.thinkBudget != null && opts.thinkBudget !== '') init.think_budget = opts.thinkBudget;
     if (opts.sampling && typeof opts.sampling === 'object') init.sampling = opts.sampling;
+    if (opts.modelId) init.model_id = String(opts.modelId);
 
     // Send init immediately once bridge_hello arrives (with a short fallback timer) — no blind sleep or race.
     let initSent = false;
@@ -527,7 +531,32 @@ class AgentBridge {
     }
   }
 
-  async rslStatus({ timeoutMs = 10000 } = {}) {
+  setModel(modelId) {
+    const mid = modelId ? String(modelId) : '';
+    this.status.modelId = mid || null;
+    if (this._lastOpts) this._lastOpts.modelId = mid || null;
+    if (!this._rslBusy && this._rslLive.modelId && this._rslLive.modelId !== mid) {
+      this._rslLive = {
+        ...this._rslLive,
+        running: false,
+        stopping: false,
+        modelId: mid || null,
+        stage: 'idle',
+        startValue: null,
+        report: null,
+        error: null,
+      };
+    }
+    if (!this.status.running || !this.proc) return false;
+    try {
+      this._write({ op: 'set_model', model_id: mid });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async rslStatus({ modelId = null, timeoutMs = 10000 } = {}) {
     if (!this.status.running) throw new Error('agent bridge not running');
     return await new Promise((resolve, reject) => {
       let done = false;
@@ -547,7 +576,10 @@ class AgentBridge {
         }
       });
       try {
-        this._write({ op: 'rsl_status' });
+        const msg = { op: 'rsl_status' };
+        const eff = modelId != null ? modelId : this.status.modelId;
+        if (eff) msg.model_id = String(eff);
+        this._write(msg);
       } catch (e) {
         done = true;
         clearTimeout(timer);
@@ -557,7 +589,7 @@ class AgentBridge {
     });
   }
 
-  async rslEvolve({ generations = 1, tasksPerGen = 4, kRollouts = 2, refineDepth = 2, evalSuiteLimit = 16, emit, signal } = {}) {
+  async rslEvolve({ generations = 1, tasksPerGen = 4, kRollouts = 2, refineDepth = 2, evalSuiteLimit = 16, modelId = null, emit, signal } = {}) {
     if (!this.status.running) throw new Error('agent bridge not running');
     if (this._turnBusy) throw new Error('turn already in progress');
     if (signal && signal.aborted) throw new Error('aborted');
@@ -593,7 +625,7 @@ class AgentBridge {
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     this._turnBusy = true;
     try {
-      this._write({
+      const msg = {
         op: 'rsl_evolve',
         id: rslId,
         generations: Number(generations),
@@ -601,7 +633,10 @@ class AgentBridge {
         k_rollouts: Number(kRollouts),
         refine_depth: Number(refineDepth),
         eval_suite_limit: Number(evalSuiteLimit),
-      });
+      };
+      const eff = modelId != null ? modelId : this.status.modelId;
+      if (eff) msg.model_id = String(eff);
+      this._write(msg);
       return await promise;
     } finally {
       this._turnBusy = false;
@@ -640,21 +675,23 @@ class AgentBridge {
     };
   }
 
-  startEnhancementPass({ durationSeconds = 300, tasksPerGen = 3, kRollouts = 2, refineDepth = 2, evalSuiteLimit = 12 } = {}) {
+  startEnhancementPass({ durationSeconds = 300, tasksPerGen = 3, kRollouts = 2, refineDepth = 2, evalSuiteLimit = 12, modelId = null } = {}) {
     if (!this.status.running) throw new Error('agent bridge not running');
     if (this._turnBusy || this._rslBusy) throw new Error('model is already busy');
     const dur = Math.max(10, Math.min(14400, Number(durationSeconds) || 300));
     const rslId = randomUUID();
+    const effModel = modelId != null ? String(modelId) : (this.status.modelId || '');
     this._turnBusy = true;
     this._rslBusy = true;
     this._rslLive = {
       running: true,
       stopping: false,
       rslId,
+      modelId: effModel || null,
       startedAtMs: Date.now(),
       durationSeconds: dur,
       stage: 'starting',
-      generation: this._rslLive.generation || 0,
+      generation: 0,
       generationsAttempted: 0,
       generationsPromoted: 0,
       frontierFound: 0,
@@ -718,7 +755,7 @@ class AgentBridge {
     });
 
     try {
-      this._write({
+      const msg = {
         op: 'rsl_enhance',
         id: rslId,
         duration_seconds: dur,
@@ -726,7 +763,9 @@ class AgentBridge {
         k_rollouts: Number(kRollouts),
         refine_depth: Number(refineDepth),
         eval_suite_limit: Number(evalSuiteLimit),
-      });
+      };
+      if (effModel) msg.model_id = effModel;
+      this._write(msg);
     } catch (e) {
       this._rslLive.running = false;
       this._rslLive.stage = 'error';

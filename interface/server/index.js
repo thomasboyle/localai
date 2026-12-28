@@ -74,6 +74,10 @@ function samplingFromSettings(s) {
   return out;
 }
 
+function activeModelId(s) {
+  return (llama.status && llama.status().model) || (s && s.selected_model) || '';
+}
+
 async function ensureAgentBridge(s, { simulate = false } = {}) {
   const localPython = path.join(REPO_ROOT, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
   const pythonPath = (!s.mcp_python_path || s.mcp_python_path === 'python') && fs.existsSync(localPython)
@@ -83,6 +87,7 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
   const port = (llama.state && llama.state.port) || s.llama_port || 8081;
   const url = 'http://127.0.0.1:' + port + '/v1';
   const ctx = s.context_size || 8192;
+  const modelId = activeModelId(s);
   if (
     agentBridge.status.running &&
     agentBridge.status.pythonPath === pythonPath &&
@@ -94,6 +99,9 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     agentBridge.status.live &&
     !agentBridge.stale()
   ) {
+    if (!agentBridge._rslBusy && (agentBridge.status.modelId || '') !== modelId) {
+      agentBridge.setModel(modelId);
+    }
     return agentBridge.status;
   }
   if (agentBridge.status.running) await agentBridge.stop();
@@ -108,6 +116,7 @@ async function ensureAgentBridge(s, { simulate = false } = {}) {
     workdir,
     url,
     ctx,
+    modelId,
     mode: 'ask',
     alwaysAllow,
     datetime: buildDatetimeBlock(),
@@ -275,13 +284,14 @@ async function handleApi(req, res, url) {
   if (req.method === 'GET' && p === '/api/v1/rsl/status') {
     if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
     try {
+      const modelId = activeModelId(settings);
       await ensureAgentBridge(settings, { simulate: Boolean(settings.mcp_bridge_simulate) });
-      const ev = await agentBridge.rslStatus();
+      const ev = await agentBridge.rslStatus({ modelId });
       return sendJson(res, 200, {
         ...ev,
         live_pass: agentBridge.rslLiveState(),
         model_ready: Boolean(llama.status().ready),
-        selected_model: llama.status().model || settings.selected_model || null,
+        selected_model: modelId || null,
       });
     } catch (e) {
       return sendJson(res, 500, { error: String(e.message || e) });
@@ -301,6 +311,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 409, { error: agentBridge._rslBusy ? 'neural enhancement pass already running' : 'chat turn already in progress' });
     }
     try {
+      const modelId = payload.model_id || activeModelId(settings);
       await ensureAgentBridge(settings, { simulate });
       const live = agentBridge.startEnhancementPass({
         durationSeconds: payload.duration_seconds != null ? Number(payload.duration_seconds) : (Number(payload.duration_minutes || 5) * 60),
@@ -308,6 +319,7 @@ async function handleApi(req, res, url) {
         kRollouts: payload.k_rollouts || 2,
         refineDepth: payload.refine_depth != null ? payload.refine_depth : 2,
         evalSuiteLimit: payload.eval_suite_limit || 12,
+        modelId,
       });
       return sendJson(res, 202, { ok: true, live });
     } catch (e) {
@@ -374,6 +386,7 @@ async function handleApi(req, res, url) {
         kRollouts: payload.k_rollouts || 2,
         refineDepth: payload.refine_depth != null ? payload.refine_depth : 2,
         evalSuiteLimit: payload.eval_suite_limit || 16,
+        modelId: payload.model_id || activeModelId(settings),
         emit: (ev) => write(ev),
         signal: ac.signal,
       });
@@ -653,6 +666,7 @@ async function handleApi(req, res, url) {
         if (result && result.cancelled) {
           if (!closed && !res.writableEnded) writeEv({ phase: 'cancelled', ...result });
         } else if (agentBridge.status.running) {
+          if (!agentBridge._rslBusy) agentBridge.setModel(modelPath);
           // Warmup fills the shared llama slot with [system + tools] (~2k+ tokens); skip until MCP agent is active.
           scheduleAgentWarmup(s, { force: true });
         }

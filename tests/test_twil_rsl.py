@@ -572,3 +572,69 @@ def test_timed_enhancement_pass_stops_safely_mid_generation_and_preserves_gain(t
     assert report.end_value == 100.0
     assert report.delta == 100.0
 
+
+# ---------------------------------------------------------------------------
+# 8. Per-model isolation & live model switching
+# ---------------------------------------------------------------------------
+
+def test_per_model_bank_isolation_and_live_session_switching(tmp_path):
+    assert rsl.normalize_model_key(r"D:\Models\TwIL-8B-Q4_K_M-balanced.gguf") == "twil-8b-q4_k_m-balanced"
+    assert rsl.normalize_model_key("/models/TwIL-8B-Q4_K_M-balanced.gguf") == "twil-8b-q4_k_m-balanced"
+    assert rsl.normalize_model_key("/models/Inkling-2-Mini-UD-Q4_K_M.gguf") == "inkling-2-mini-ud-q4_k_m"
+    assert rsl.normalize_model_key("local") == "default"
+    assert rsl.normalize_model_key("") == "default"
+
+    twil_path = "/models/TwIL-8B-Q4_K_M-balanced.gguf"
+    inkling_path = "/models/Inkling-2-Mini-UD-Q4_K_M.gguf"
+    untrained_path = "/models/Nanbeige4-3B-Q8_0.gguf"
+
+    twil_bank = rsl.load_workspace_bank(tmp_path, model_id=twil_path)
+    twil_bank.generation = 2
+    twil_bank.apply_mutations([{
+        "op": "add_principle",
+        "domain": "math",
+        "title": "TwIL modular residue rule",
+        "rule": "Step by the larger modulus when solving simultaneous modular congruences.",
+    }], generation=2)
+    twil_bank.save(snapshot=True)
+
+    inkling_bank = rsl.load_workspace_bank(tmp_path, model_id=inkling_path)
+    inkling_bank.generation = 1
+    inkling_bank.apply_mutations([{
+        "op": "add_principle",
+        "domain": "algorithms",
+        "title": "Inkling DP sentinel rule",
+        "rule": "Initialize dynamic programming tables with explicit sentinel bounds before loops.",
+    }], generation=1)
+    inkling_bank.save(snapshot=True)
+
+    assert twil_bank.bank_file == tmp_path / ".agent" / "rsl" / "models" / "twil-8b-q4_k_m-balanced" / "bank.json"
+    assert inkling_bank.bank_file == tmp_path / ".agent" / "rsl" / "models" / "inkling-2-mini-ud-q4_k_m" / "bank.json"
+
+    listed = {item["model_key"]: item["generation"] for item in rsl.list_model_banks(tmp_path)}
+    assert listed == {"twil-8b-q4_k_m-balanced": 2, "inkling-2-mini-ud-q4_k_m": 1}
+
+    # LiveSession swaps playbooks cleanly when switching models
+    agent_mod = _load_mod("agent", "mcp/agent.py")
+    live_mod = _load_mod("live", "mcp/live.py")
+    ws = agent_mod.Workspace(tmp_path)
+    cfg = agent_mod.Config(url="http://127.0.0.1:8081/v1", workdir=tmp_path)
+    sess = live_mod.LiveSession(cfg, ws, agent_mod.ToolBox(), agent_mod.Permissions("ask"), on_event=lambda e: None)
+
+    sess.set_rsl_model(twil_path)
+    s_twil = sess._system()
+    assert "TwIL modular residue rule" in s_twil
+    assert "Inkling DP sentinel rule" not in s_twil
+
+    sess._warmed_key = "cached-prefix"
+    sess.set_rsl_model(inkling_path)
+    s_inkling = sess._system()
+    assert sess._warmed_key == ""
+    assert "Inkling DP sentinel rule" in s_inkling
+    assert "TwIL modular residue rule" not in s_inkling
+
+    sess.set_rsl_model(untrained_path)
+    s_untrained = sess._system()
+    assert "Self-learned TwIL reasoning playbook" not in s_untrained
+
+
