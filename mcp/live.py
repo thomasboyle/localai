@@ -108,6 +108,24 @@ except Exception:
     PAAD = None
 
 
+def _load_twil_rsl():
+    key = "_localai_twil_rsl"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent / "twil_rsl.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+try:
+    TWIL_RSL = _load_twil_rsl()
+except Exception:
+    TWIL_RSL = None
+
+
 def _load_mcp_tools():
     key = "_localai_mcp_tools"
     if key in sys.modules:
@@ -2843,6 +2861,7 @@ class LiveSession:
         self._compaction_fallbacks = 0
         self._manifest = workspace_manifest(getattr(ws, "root", None))
         self._agents_md = self._load_agents_md()
+        self._rsl_playbook = self._load_rsl_playbook()
         self.sampling: dict[str, Any] = {}
         self.warmup_task: asyncio.Task | None = None
         self._warmed_key = ""
@@ -2865,6 +2884,19 @@ class LiveSession:
         except OSError:
             pass
         return ""
+
+    def _load_rsl_playbook(self) -> str:
+        if TWIL_RSL is None or getattr(self.ws, "root", None) is None:
+            return ""
+        try:
+            return TWIL_RSL.render_workspace_playbook(self.ws.root, max_chars=1200)
+        except Exception:
+            return ""
+
+    def refresh_rsl_playbook(self) -> str:
+        self._rsl_playbook = self._load_rsl_playbook()
+        self._warmed_key = ""
+        return self._rsl_playbook
 
     def _reset_state(self) -> None:
         self._cancel_warmup()
@@ -3104,6 +3136,9 @@ class LiveSession:
         agents = getattr(self, "_agents_md", "") or ""
         if agents:
             parts.append(agents)
+        rsl = getattr(self, "_rsl_playbook", "") or ""
+        if rsl:
+            parts.append(rsl)
         return "\n\n".join(parts)
 
     def _active_specs(self) -> list[dict]:
@@ -5667,7 +5702,7 @@ class LiveSession:
 # =============================================================================== bridge
 def _harness_paths() -> list[Path]:
     here = Path(__file__).resolve().parent
-    return [here / name for name in ("live.py", "agent.py", "mcp.py", "paad.py", "rerank.py")]
+    return [here / name for name in ("live.py", "agent.py", "mcp.py", "paad.py", "rerank.py", "twil_rsl.py")]
 
 
 def _harness_stamp() -> dict[str, int]:
@@ -5802,14 +5837,28 @@ async def live_bridge_main(simulate: bool = False) -> None:
                 confirm_result[cid] = ("n", "interrupted by the user")
                 ev.set()
 
+        rsl_task: asyncio.Task | None = None
+        rsl_stop_event: asyncio.Event | None = None
+        rsl_active_id: str | None = None
+
+        def _rsl_running() -> bool:
+            return rsl_task is not None and not rsl_task.done()
+
         try:
             while True:
                 msg = await cmd_queue.get()
                 op = msg.get("op")
                 if op == "shutdown":
                     live.interrupt()
+                    if _rsl_running() and rsl_stop_event is not None:
+                        rsl_stop_event.set()
+                        assert rsl_task is not None
+                        rsl_task.cancel()
                     break
                 if op in ("turn", "input"):
+                    if _rsl_running():
+                        emit({"type": "error", "error": "neural enhancement pass in progress; stop it before starting a turn", "turn_id": msg.get("id")})
+                        continue
                     if op == "turn" and live.worker is not None and not live.worker.done():
                         emit({"type": "error", "error": "turn already in progress", "turn_id": msg.get("id")})
                         continue
@@ -5833,7 +5882,8 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     else:
                         emit({"type": "input_ack", "id": msg.get("id"), "how": how})
                 elif op == "warmup":
-                    live.warmup(force=bool(msg.get("force")))
+                    if not _rsl_running():
+                        live.warmup(force=bool(msg.get("force")))
                 elif op == "interrupt":
                     deny_all_confirms()
                     emit({"type": "interrupt_ack", "was_busy": live.interrupt()})
@@ -5845,11 +5895,116 @@ async def live_bridge_main(simulate: bool = False) -> None:
                     live.reset()
                     emit({"type": "reset_ok"})
                 elif op == "status":
-                    emit({"type": "status", "tools": sorted(toolbox.tools), "busy": live.state != "idle",
-                          "state": live.state, "queued": len(live.pending), "live": True})
+                    emit({"type": "status", "tools": sorted(toolbox.tools), "busy": live.state != "idle" or _rsl_running(),
+                          "state": live.state, "queued": len(live.pending), "enhancing": _rsl_running(), "live": True})
+                elif op == "rsl_status":
+                    if TWIL_RSL is None:
+                        emit({"type": "rsl_status", "available": False, "enhancing": False, "error": "twil_rsl unavailable"})
+                    else:
+                        bank = TWIL_RSL.load_workspace_bank(ws.root)
+                        emit({"type": "rsl_status", "available": True, "enhancing": _rsl_running(), "status": bank.status_summary()})
+                elif op == "rsl_stop":
+                    if _rsl_running() and rsl_stop_event is not None:
+                        rsl_stop_event.set()
+                        emit({"type": "rsl_stopping", "rsl_id": rsl_active_id, "running": True})
+                    else:
+                        emit({"type": "rsl_stopping", "rsl_id": rsl_active_id, "running": False})
+                elif op == "rsl_enhance":
+                    if live.state != "idle" or _rsl_running():
+                        emit({"type": "error", "error": "model busy; cannot start neural enhancement pass", "rsl_id": msg.get("id")})
+                        continue
+                    if TWIL_RSL is None:
+                        emit({"type": "error", "error": "twil_rsl unavailable", "rsl_id": msg.get("id")})
+                        continue
+                    rsl_active_id = msg.get("id")
+                    rsl_stop_event = asyncio.Event()
+                    duration_s = max(10.0, min(14400.0, float(msg.get("duration_seconds") or 300.0)))
+                    rsl_cfg = TWIL_RSL.RSLConfig(
+                        tasks_per_gen=max(1, min(12, int(msg.get("tasks_per_gen") or 3))),
+                        k_rollouts=max(1, min(6, int(msg.get("k_rollouts") or 2))),
+                        refine_depth=max(0, min(4, int(msg.get("refine_depth") or 2))),
+                        eval_suite_limit=max(2, min(32, int(msg.get("eval_suite_limit") or 12))),
+                    )
+                    pass_cfg = TWIL_RSL.TimedPassConfig(
+                        duration_seconds=duration_s,
+                        rsl_cfg=rsl_cfg,
+                    )
+                    local_id = rsl_active_id
+                    local_stop = rsl_stop_event
+
+                    async def _run_enhance_bg() -> None:
+                        live._cancel_warmup()
+                        emit({"type": "rsl_start", "rsl_id": local_id, "mode": "enhance", "duration_seconds": duration_s})
+                        client = TWIL_RSL.OpenAICompatClient(base_url=cfg.url, model=cfg.model)
+                        try:
+                            bank = TWIL_RSL.load_workspace_bank(ws.root)
+                            learner = TWIL_RSL.RecursiveSelfLearner(
+                                client,
+                                bank,
+                                on_event=lambda ev: emit({**ev, "rsl_id": local_id}),
+                            )
+                            report = await learner.run_timed_pass(pass_cfg, stop_event=local_stop)
+                            live.refresh_rsl_playbook()
+                            emit({
+                                "type": "rsl_done",
+                                "rsl_id": local_id,
+                                "mode": "enhance",
+                                "report": report.to_dict(),
+                                "status": bank.status_summary(),
+                            })
+                        except asyncio.CancelledError:
+                            emit({"type": "error", "error": "neural enhancement pass cancelled", "rsl_id": local_id})
+                        except Exception as e:
+                            emit({"type": "error", "error": f"rsl_enhance failed: {e}", "rsl_id": local_id})
+                        finally:
+                            await client.aclose()
+
+                    rsl_task = asyncio.create_task(_run_enhance_bg(), name="twil-rsl-enhance")
+                elif op == "rsl_evolve":
+                    if live.state != "idle" or _rsl_running():
+                        emit({"type": "error", "error": "cannot evolve while model is busy", "rsl_id": msg.get("id")})
+                        continue
+                    if TWIL_RSL is None:
+                        emit({"type": "error", "error": "twil_rsl unavailable", "rsl_id": msg.get("id")})
+                        continue
+                    rsl_id = msg.get("id")
+                    gens = max(1, min(20, int(msg.get("generations") or 1)))
+                    rsl_cfg = TWIL_RSL.RSLConfig(
+                        tasks_per_gen=max(1, min(16, int(msg.get("tasks_per_gen") or 4))),
+                        k_rollouts=max(1, min(6, int(msg.get("k_rollouts") or 2))),
+                        refine_depth=max(0, min(4, int(msg.get("refine_depth") or 2))),
+                        eval_suite_limit=max(2, min(32, int(msg.get("eval_suite_limit") or 16))),
+                    )
+                    emit({"type": "rsl_start", "rsl_id": rsl_id, "generations": gens})
+                    client = TWIL_RSL.OpenAICompatClient(base_url=cfg.url, model=cfg.model)
+                    try:
+                        bank = TWIL_RSL.load_workspace_bank(ws.root)
+                        learner = TWIL_RSL.RecursiveSelfLearner(
+                            client,
+                            bank,
+                            on_event=lambda ev: emit({**ev, "rsl_id": rsl_id}),
+                        )
+                        recs = await learner.run_loop(generations=gens, cfg=rsl_cfg)
+                        live.refresh_rsl_playbook()
+                        emit({
+                            "type": "rsl_done",
+                            "rsl_id": rsl_id,
+                            "records": [r.to_dict() for r in recs],
+                            "status": bank.status_summary(),
+                        })
+                    except Exception as e:
+                        emit({"type": "error", "error": f"rsl_evolve failed: {e}", "rsl_id": rsl_id})
+                    finally:
+                        await client.aclose()
                 else:
                     emit({"type": "error", "error": f"unknown op {op!r}"})
         finally:
+            if _rsl_running() and rsl_task is not None:
+                rsl_task.cancel()
+                try:
+                    await rsl_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             reload_task.cancel()
             await live.aclose()
 

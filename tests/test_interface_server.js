@@ -299,6 +299,123 @@ describe('AgentBridge', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('routes rslStatus and rslEvolve events and clears _turnBusy on rsl_done', async () => {
+    const b = new AgentBridge();
+    b.status.running = true;
+    const writes = [];
+    b.proc = {
+      stdin: {
+        writable: true,
+        write(line) {
+          const msg = JSON.parse(line);
+          writes.push(msg);
+          if (msg.op === 'rsl_status') {
+            setImmediate(() => b._emit({ type: 'rsl_status', available: true, status: { generation: 2 } }));
+          } else if (msg.op === 'rsl_evolve') {
+            setImmediate(() => {
+              b._emit({ type: 'rsl_start', rsl_id: msg.id, generations: msg.generations });
+              b._emit({ type: 'rsl_event', rsl_id: msg.id, stage: 'generation_done', generation: 3 });
+              b._emit({ type: 'rsl_done', rsl_id: msg.id, records: [{ generation: 3, promoted: true }], status: { generation: 3 } });
+            });
+          }
+        },
+      },
+    };
+    const st = await b.rslStatus();
+    assert.equal(st.available, true);
+    assert.equal(st.status.generation, 2);
+
+    const seen = [];
+    const done = await b.rslEvolve({ generations: 2, tasksPerGen: 3, emit: (ev) => seen.push(ev.type) });
+    assert.equal(done.type, 'rsl_done');
+    assert.equal(done.status.generation, 3);
+    assert.deepEqual(seen, ['rsl_start', 'rsl_event', 'rsl_done']);
+    assert.equal(b._turnBusy, false);
+    assert.equal(writes[1].op, 'rsl_evolve');
+    assert.equal(writes[1].generations, 2);
+    assert.equal(writes[1].tasks_per_gen, 3);
+  });
+
+  it('starts and safely stops a timed neural enhancement pass with start/end report', async () => {
+    const b = new AgentBridge();
+    b.status.running = true;
+    const writes = [];
+    let activeRslId = null;
+    b.proc = {
+      stdin: {
+        writable: true,
+        write(line) {
+          const msg = JSON.parse(line);
+          writes.push(msg);
+          if (msg.op === 'rsl_enhance') {
+            activeRslId = msg.id;
+            setImmediate(() => {
+              b._emit({ type: 'rsl_start', rsl_id: msg.id, mode: 'enhance', duration_seconds: msg.duration_seconds });
+              b._emit({ type: 'rsl_event', rsl_id: msg.id, stage: 'baseline_measured', start_value: 25.0, generation: 0 });
+            });
+          } else if (msg.op === 'rsl_stop') {
+            setImmediate(() => {
+              b._emit({
+                type: 'rsl_done',
+                rsl_id: activeRslId,
+                mode: 'enhance',
+                report: {
+                  start_value: 25.0,
+                  end_value: 75.0,
+                  delta: 50.0,
+                  start_passed: 1,
+                  end_passed: 3,
+                  eval_total: 4,
+                  start_generation: 0,
+                  end_generation: 2,
+                  generations_attempted: 2,
+                  generations_promoted: 2,
+                  stop_reason: 'stopped',
+                  stopped_safely: true,
+                  elapsed_seconds: 12.4,
+                },
+              });
+            });
+          }
+        },
+      },
+    };
+
+    const seen = [];
+    let resolveDone;
+    const doneP = new Promise((r) => { resolveDone = r; });
+    const off = b.onRslEvent((ev) => {
+      seen.push(ev.type);
+      if (ev.type === 'rsl_done') resolveDone(ev);
+    });
+
+    const snap = b.startEnhancementPass({ durationSeconds: 180, tasksPerGen: 3 });
+    assert.equal(snap.running, true);
+    assert.equal(b._rslBusy, true);
+    assert.equal(b._turnBusy, true);
+    assert.equal(writes[0].op, 'rsl_enhance');
+    assert.equal(writes[0].duration_seconds, 180);
+
+    // Wait a tick for start + baseline events, then trigger safe stop
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(b.rslLiveState().startValue, 25.0);
+
+    const stopRes = b.stopEnhancementPass();
+    assert.equal(stopRes.stopping, true);
+    assert.equal(writes[1].op, 'rsl_stop');
+
+    const doneEv = await doneP;
+    off();
+    assert.equal(doneEv.report.start_value, 25.0);
+    assert.equal(doneEv.report.end_value, 75.0);
+    assert.equal(doneEv.report.delta, 50.0);
+    assert.equal(b._rslBusy, false);
+    assert.equal(b._turnBusy, false);
+    assert.equal(b.rslLiveState().running, false);
+    assert.equal(b.rslLiveState().report.end_value, 75.0);
+    assert.ok(seen.includes('rsl_stopping'));
+  });
 });
 
 describe('llama Vulkan launch environment & args', () => {

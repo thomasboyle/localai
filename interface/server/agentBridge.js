@@ -14,6 +14,7 @@ const RISKY = new Set(['write_file', 'edit_file', 'run_command', 'file_ops']);
 const INTERNAL = new Set([
   'bridge_hello', 'ready', 'log', 'status', 'reset_ok',
   'heartbeat', 'input_ack', 'interrupt_ack', 'state', 'warmup',
+  'rsl_status', 'rsl_start', 'rsl_event', 'rsl_stopping', 'rsl_done',
 ]);
 
 function harnessFiles(agentPath) {
@@ -24,6 +25,7 @@ function harnessFiles(agentPath) {
     path.join(dir, 'mcp.py'),
     path.join(dir, 'paad.py'),
     path.join(dir, 'rerank.py'),
+    path.join(dir, 'twil_rsl.py'),
   ];
 }
 
@@ -60,6 +62,24 @@ class AgentBridge {
     this._readyWaiters = [];
     this._startPromise = null;
     this._turnBusy = false;
+    this._rslBusy = false;
+    this._rslSubscribers = new Set();
+    this._rslLive = {
+      running: false,
+      stopping: false,
+      rslId: null,
+      startedAtMs: null,
+      durationSeconds: 0,
+      stage: 'idle',
+      generation: 0,
+      generationsAttempted: 0,
+      generationsPromoted: 0,
+      frontierFound: 0,
+      startValue: null,
+      report: null,
+      error: null,
+    };
+    this._rslOff = null;
     this._lastOpts = null;
     this._loadedAt = 0;
     this._watcher = null;
@@ -505,6 +525,231 @@ class AgentBridge {
         this._reloadIfNeeded().catch(() => {});
       }
     }
+  }
+
+  async rslStatus({ timeoutMs = 10000 } = {}) {
+    if (!this.status.running) throw new Error('agent bridge not running');
+    return await new Promise((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        off();
+        reject(new Error('rsl_status timed out'));
+      }, timeoutMs);
+      const off = this.onEvent((ev) => {
+        if (ev.type === 'rsl_status') {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          off();
+          resolve(ev);
+        }
+      });
+      try {
+        this._write({ op: 'rsl_status' });
+      } catch (e) {
+        done = true;
+        clearTimeout(timer);
+        off();
+        reject(e);
+      }
+    });
+  }
+
+  async rslEvolve({ generations = 1, tasksPerGen = 4, kRollouts = 2, refineDepth = 2, evalSuiteLimit = 16, emit, signal } = {}) {
+    if (!this.status.running) throw new Error('agent bridge not running');
+    if (this._turnBusy) throw new Error('turn already in progress');
+    if (signal && signal.aborted) throw new Error('aborted');
+    const rslId = randomUUID();
+    let settled = false;
+    let resolveEv;
+    let rejectEv;
+    const promise = new Promise((resolve, reject) => {
+      resolveEv = resolve;
+      rejectEv = reject;
+    });
+    const finishOk = (ev) => {
+      if (settled) return;
+      settled = true;
+      resolveEv(ev);
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      rejectEv(err instanceof Error ? err : new Error(String(err || 'rsl_evolve error')));
+    };
+    const onEv = (ev) => {
+      if (ev.rsl_id && ev.rsl_id !== rslId) return;
+      if (ev.type === 'rsl_start' || ev.type === 'rsl_event' || ev.type === 'rsl_done') {
+        if (typeof emit === 'function') emit(ev);
+        if (ev.type === 'rsl_done') finishOk(ev);
+      } else if (ev.type === 'error' && (ev.rsl_id === rslId || (!ev.rsl_id && !this.proc))) {
+        finishErr(ev.error || 'rsl_evolve failed');
+      }
+    };
+    const off = this.onEvent(onEv);
+    const onAbort = () => finishErr('aborted');
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    this._turnBusy = true;
+    try {
+      this._write({
+        op: 'rsl_evolve',
+        id: rslId,
+        generations: Number(generations),
+        tasks_per_gen: Number(tasksPerGen),
+        k_rollouts: Number(kRollouts),
+        refine_depth: Number(refineDepth),
+        eval_suite_limit: Number(evalSuiteLimit),
+      });
+      return await promise;
+    } finally {
+      this._turnBusy = false;
+      off();
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (this._reloadWhenIdle) {
+        this._reloadWhenIdle = false;
+        this._reloadIfNeeded().catch(() => {});
+      }
+    }
+  }
+
+  onRslEvent(fn) {
+    this._rslSubscribers.add(fn);
+    return () => this._rslSubscribers.delete(fn);
+  }
+
+  _emitRsl(ev) {
+    for (const fn of this._rslSubscribers) {
+      try { fn(ev); } catch { /* */ }
+    }
+  }
+
+  rslLiveState() {
+    const s = this._rslLive;
+    const elapsedSeconds = s.running && s.startedAtMs
+      ? Math.max(0, (Date.now() - s.startedAtMs) / 1000)
+      : (s.report ? Number(s.report.elapsed_seconds || 0) : 0);
+    const remainingSeconds = s.running && s.durationSeconds > 0
+      ? Math.max(0, s.durationSeconds - elapsedSeconds)
+      : 0;
+    return {
+      ...s,
+      elapsedSeconds: Math.round(elapsedSeconds * 10) / 10,
+      remainingSeconds: Math.round(remainingSeconds * 10) / 10,
+    };
+  }
+
+  startEnhancementPass({ durationSeconds = 300, tasksPerGen = 3, kRollouts = 2, refineDepth = 2, evalSuiteLimit = 12 } = {}) {
+    if (!this.status.running) throw new Error('agent bridge not running');
+    if (this._turnBusy || this._rslBusy) throw new Error('model is already busy');
+    const dur = Math.max(10, Math.min(14400, Number(durationSeconds) || 300));
+    const rslId = randomUUID();
+    this._turnBusy = true;
+    this._rslBusy = true;
+    this._rslLive = {
+      running: true,
+      stopping: false,
+      rslId,
+      startedAtMs: Date.now(),
+      durationSeconds: dur,
+      stage: 'starting',
+      generation: this._rslLive.generation || 0,
+      generationsAttempted: 0,
+      generationsPromoted: 0,
+      frontierFound: 0,
+      startValue: null,
+      report: null,
+      error: null,
+    };
+
+    const cleanup = () => {
+      if (this._rslOff) {
+        this._rslOff();
+        this._rslOff = null;
+      }
+      this._rslBusy = false;
+      this._turnBusy = false;
+      if (this._reloadWhenIdle) {
+        this._reloadWhenIdle = false;
+        this._reloadIfNeeded().catch(() => {});
+      }
+    };
+
+    this._rslOff = this.onEvent((ev) => {
+      if (ev.rsl_id && ev.rsl_id !== rslId) return;
+      if (ev.type === 'rsl_start') {
+        this._rslLive.stage = 'running';
+        this._emitRsl({ ...ev, live: this.rslLiveState() });
+      } else if (ev.type === 'rsl_stopping') {
+        this._rslLive.stopping = true;
+        this._rslLive.stage = 'stopping';
+        this._emitRsl({ ...ev, live: this.rslLiveState() });
+      } else if (ev.type === 'rsl_event') {
+        if (ev.stage) this._rslLive.stage = ev.stage;
+        if (typeof ev.generation === 'number') this._rslLive.generation = ev.generation;
+        if (typeof ev.current_generation === 'number') this._rslLive.generation = ev.current_generation;
+        if (typeof ev.generations_attempted === 'number') this._rslLive.generationsAttempted = ev.generations_attempted;
+        if (typeof ev.generations_promoted === 'number') this._rslLive.generationsPromoted = ev.generations_promoted;
+        if (ev.stage === 'frontier_discovered') this._rslLive.frontierFound += 1;
+        if (typeof ev.start_value === 'number') this._rslLive.startValue = ev.start_value;
+        this._emitRsl({ ...ev, live: this.rslLiveState() });
+      } else if (ev.type === 'rsl_done') {
+        this._rslLive.running = false;
+        this._rslLive.stopping = false;
+        this._rslLive.stage = 'done';
+        if (ev.report) {
+          this._rslLive.report = ev.report;
+          this._rslLive.startValue = ev.report.start_value;
+          this._rslLive.generation = ev.report.end_generation;
+          this._rslLive.generationsAttempted = ev.report.generations_attempted;
+          this._rslLive.generationsPromoted = ev.report.generations_promoted;
+        }
+        cleanup();
+        this._emitRsl({ ...ev, live: this.rslLiveState() });
+      } else if (ev.type === 'error' && (ev.rsl_id === rslId || (!ev.rsl_id && !this.proc))) {
+        this._rslLive.running = false;
+        this._rslLive.stopping = false;
+        this._rslLive.stage = 'error';
+        this._rslLive.error = ev.error || 'neural enhancement pass failed';
+        cleanup();
+        this._emitRsl({ ...ev, live: this.rslLiveState() });
+      }
+    });
+
+    try {
+      this._write({
+        op: 'rsl_enhance',
+        id: rslId,
+        duration_seconds: dur,
+        tasks_per_gen: Number(tasksPerGen),
+        k_rollouts: Number(kRollouts),
+        refine_depth: Number(refineDepth),
+        eval_suite_limit: Number(evalSuiteLimit),
+      });
+    } catch (e) {
+      this._rslLive.running = false;
+      this._rslLive.stage = 'error';
+      this._rslLive.error = String(e.message || e);
+      cleanup();
+      throw e;
+    }
+
+    const snap = this.rslLiveState();
+    this._emitRsl({ type: 'rsl_snapshot', live: snap });
+    return snap;
+  }
+
+  stopEnhancementPass() {
+    if (!this._rslBusy || !this.proc) {
+      return { ok: true, running: false, stopping: false, live: this.rslLiveState() };
+    }
+    this._rslLive.stopping = true;
+    this._rslLive.stage = 'stopping';
+    this._write({ op: 'rsl_stop' });
+    const snap = this.rslLiveState();
+    this._emitRsl({ type: 'rsl_stopping', rsl_id: this._rslLive.rslId, running: true, live: snap });
+    return { ok: true, running: true, stopping: true, live: snap };
   }
 }
 

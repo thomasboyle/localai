@@ -2634,6 +2634,290 @@ async function saveSettings() {
   $('settings').close();
 }
 
+// ===== Neural Enhancement Pass (GPU Timed RSI Loop) =====
+const enhanceUi = {
+  es: null,
+  status: null,
+  live: null,
+  modelReady: false,
+  selectedModel: null,
+};
+
+function fmtMmSs(totalSeconds) {
+  const s = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function stageLabel(stage, stopping) {
+  if (stopping || stage === 'stopping') return 'Stopping safely & computing final score…';
+  const map = {
+    idle: 'Idle',
+    starting: 'Starting GPU enhancement pass…',
+    running: 'Running recursive self-learning…',
+    pass_start: 'Initializing enhancement pass…',
+    measuring_baseline: 'Measuring Start Value baseline…',
+    baseline_measured: 'Baseline measured — starting self-play…',
+    generation_start: 'Starting next self-learning generation…',
+    task_verified: 'Self-play task verified in sandbox…',
+    frontier_discovered: 'Frontier task discovered — solving & contrasting…',
+    distilled: 'Distilling reasoning principles & validating…',
+    generation_done: 'Generation evaluated against monotonic gate…',
+    pass_progress: 'Advancing recursive curriculum…',
+    finalizing_score: 'Finalizing Start → End quantification…',
+    done: 'Enhancement pass complete',
+    error: 'Enhancement pass stopped with error',
+  };
+  return map[stage] || `Running (${stage})…`;
+}
+
+function syncEnhancePresetHighlight(minutes) {
+  const wrap = $('enhance-presets');
+  if (!wrap) return;
+  for (const btn of wrap.querySelectorAll('.enhance-preset')) {
+    btn.setAttribute('aria-pressed', String(Number(btn.dataset.minutes) === Number(minutes)));
+  }
+}
+
+function renderEnhanceMeta() {
+  const grid = $('enhance-bank-meta');
+  if (!grid) return;
+  grid.replaceChildren();
+  const st = enhanceUi.status || {};
+  const modelName = enhanceUi.selectedModel
+    ? (enhanceUi.selectedModel.split(/[\\/]/).pop() || enhanceUi.selectedModel)
+    : (enhanceUi.modelReady ? 'Loaded' : 'Not loaded');
+  const items = [
+    ['GPU Model', modelName],
+    ['Generation', `Gen ${Number(st.generation || 0)}`],
+    ['Learned Bank', `${Number(st.active_principles || 0)} rules · ${Number(st.active_primitives || 0)} helpers`],
+  ];
+  for (const [k, v] of items) {
+    const pill = document.createElement('div');
+    pill.className = 'enhance-meta-pill';
+    const ke = document.createElement('div');
+    ke.className = 'k';
+    ke.textContent = k;
+    const ve = document.createElement('div');
+    ve.className = 'v';
+    ve.textContent = v;
+    ve.title = v;
+    pill.append(ke, ve);
+    grid.appendChild(pill);
+  }
+}
+
+function renderEnhanceReport(report) {
+  const box = $('enhance-result-box');
+  if (!box) return;
+  if (!report) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const startVal = Number(report.start_value || 0);
+  const endVal = Number(report.end_value || 0);
+  const delta = Number(report.delta != null ? report.delta : (endVal - startVal));
+  const total = Number(report.eval_total || 0);
+
+  $('enhance-result-title').textContent =
+    report.stop_reason === 'stopped'
+      ? `Pass Stopped Safely (${fmtMmSs(report.elapsed_seconds)}) — Quantified Improvement`
+      : `Pass Completed (${fmtMmSs(report.elapsed_seconds)}) — Quantified Improvement`;
+
+  $('enhance-start-val').textContent = `${startVal.toFixed(1)}%`;
+  $('enhance-start-sub').textContent = total ? `${report.start_passed}/${total} verified` : 'No verified tasks';
+
+  $('enhance-end-val').textContent = `${endVal.toFixed(1)}%`;
+  $('enhance-end-sub').textContent = total ? `${report.end_passed}/${total} verified` : 'No verified tasks';
+
+  const deltaEl = $('enhance-delta-val');
+  const sign = delta > 0 ? '+' : '';
+  deltaEl.textContent = `${sign}${delta.toFixed(1)}%`;
+  deltaEl.classList.toggle('is-positive', delta > 0);
+  $('enhance-delta-sub').textContent = `Gen ${report.start_generation} → Gen ${report.end_generation}`;
+
+  const parts = [
+    `Promoted ${report.generations_promoted}/${report.generations_attempted} gen(s)`,
+    `Principles: ${report.principles_before} → ${report.principles_after}`,
+    `Helpers: ${report.primitives_before} → ${report.primitives_after}`,
+  ];
+  if (report.start_mean_tokens > 0) {
+    const tSign = report.token_delta_pct > 0 ? '+' : '';
+    parts.push(`Tokens/task: ${Math.round(report.start_mean_tokens)} → ${Math.round(report.end_mean_tokens)} (${tSign}${report.token_delta_pct}%)`);
+  }
+  $('enhance-result-details').textContent = parts.join('  ·  ');
+}
+
+function renderEnhanceLive() {
+  const live = enhanceUi.live;
+  const running = Boolean(live && live.running);
+  const stopping = Boolean(live && live.stopping);
+  const dot = $('enhance-live-dot');
+  if (dot) dot.hidden = !running;
+
+  const progBox = $('enhance-progress-box');
+  const startBtn = $('btn-enhance-start');
+  const stopBtn = $('btn-enhance-stop');
+  const minInput = $('enhance-minutes');
+  const tpgInput = $('enhance-tasks-per-gen');
+  const presets = $('enhance-presets');
+
+  if (minInput) minInput.disabled = running;
+  if (tpgInput) tpgInput.disabled = running;
+  if (presets) {
+    for (const b of presets.querySelectorAll('button')) b.disabled = running;
+  }
+
+  if (startBtn) {
+    startBtn.hidden = running;
+    startBtn.disabled = running || !enhanceUi.modelReady;
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !running;
+    stopBtn.disabled = stopping;
+    stopBtn.textContent = stopping ? 'Stopping safely…' : 'Stop Safely';
+  }
+
+  if (progBox) {
+    progBox.hidden = !running;
+    if (running) {
+      $('enhance-stage').textContent = stageLabel(live.stage, stopping);
+      const dur = Math.max(1, Number(live.durationSeconds || 1));
+      const elapsed = Math.min(dur, Number(live.elapsedSeconds || 0));
+      const rem = Math.max(0, Number(live.remainingSeconds != null ? live.remainingSeconds : (dur - elapsed)));
+      $('enhance-timer').textContent = `${fmtMmSs(rem)} left`;
+      const pct = Math.max(3, Math.min(100, Math.round((elapsed / dur) * 100)));
+      $('enhance-prog-bar').style.width = `${pct}%`;
+
+      const meta = [
+        `Elapsed ${fmtMmSs(elapsed)} / ${fmtMmSs(dur)}`,
+        `Gen ${live.generation || 0} (${live.generationsPromoted || 0}/${live.generationsAttempted || 0} promoted)`,
+        `Frontier found: ${live.frontierFound || 0}`,
+      ];
+      if (live.startValue != null) {
+        meta.push(`Start Value: ${Number(live.startValue).toFixed(1)}%`);
+      }
+      $('enhance-live-meta').textContent = meta.join('  ·  ');
+    }
+  }
+
+  const errEl = $('enhance-error');
+  if (errEl) {
+    if (live && live.error) {
+      errEl.textContent = live.error;
+    } else if (!enhanceUi.modelReady && !running) {
+      errEl.textContent = 'Load a local GPU model first to run a Neural Enhancement Pass.';
+    } else {
+      errEl.textContent = '';
+    }
+  }
+
+  const report = (live && live.report) || (enhanceUi.status && enhanceUi.status.last_pass) || null;
+  renderEnhanceReport(report);
+  renderEnhanceMeta();
+}
+
+function connectEnhanceStream() {
+  if (enhanceUi.es) return;
+  const es = new EventSource('/api/v1/rsl/enhance/stream');
+  enhanceUi.es = es;
+  es.onmessage = (msg) => {
+    let ev;
+    try { ev = JSON.parse(msg.data); } catch { return; }
+    if (ev.live) enhanceUi.live = ev.live;
+    if (ev.status) enhanceUi.status = ev.status;
+    if (ev.type === 'rsl_done' && ev.report) {
+      if (!enhanceUi.live) enhanceUi.live = {};
+      enhanceUi.live.running = false;
+      enhanceUi.live.stopping = false;
+      enhanceUi.live.report = ev.report;
+      if (enhanceUi.status) enhanceUi.status.last_pass = ev.report;
+    }
+    renderEnhanceLive();
+    if (ev.type === 'rsl_done' && !$('enhance-dialog')?.open) {
+      disconnectEnhanceStream();
+    }
+  };
+  es.onerror = () => {
+    if (!enhanceUi.live?.running) disconnectEnhanceStream();
+  };
+}
+
+function disconnectEnhanceStream() {
+  if (enhanceUi.es) {
+    try { enhanceUi.es.close(); } catch { /* */ }
+    enhanceUi.es = null;
+  }
+}
+
+async function refreshEnhanceStatus() {
+  try {
+    const data = await api('/api/v1/rsl/status');
+    enhanceUi.status = data.status || null;
+    enhanceUi.live = data.live_pass || null;
+    enhanceUi.modelReady = Boolean(data.model_ready);
+    enhanceUi.selectedModel = data.selected_model || null;
+  } catch (err) {
+    const errEl = $('enhance-error');
+    if (errEl) errEl.textContent = err.message || 'Could not load enhancement status';
+  }
+  renderEnhanceLive();
+}
+
+async function openEnhanceDialog() {
+  $('enhance-error').textContent = '';
+  $('enhance-dialog').showModal();
+  await refreshEnhanceStatus();
+  connectEnhanceStream();
+}
+
+function closeEnhanceDialog() {
+  $('enhance-dialog').close();
+  if (!enhanceUi.live?.running) {
+    disconnectEnhanceStream();
+  }
+}
+
+async function startEnhancePass() {
+  const errEl = $('enhance-error');
+  errEl.textContent = '';
+  const mins = Math.max(1, Math.min(240, Number($('enhance-minutes').value) || 5));
+  const tasksPerGen = Math.max(1, Math.min(12, Number($('enhance-tasks-per-gen').value) || 3));
+  $('btn-enhance-start').disabled = true;
+  try {
+    connectEnhanceStream();
+    const res = await api('/api/v1/rsl/enhance/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        duration_seconds: mins * 60,
+        tasks_per_gen: tasksPerGen,
+      }),
+    });
+    if (res.live) enhanceUi.live = res.live;
+    renderEnhanceLive();
+  } catch (err) {
+    errEl.textContent = err.message || 'Failed to start enhancement pass';
+    $('btn-enhance-start').disabled = false;
+  }
+}
+
+async function stopEnhancePass() {
+  const errEl = $('enhance-error');
+  errEl.textContent = '';
+  $('btn-enhance-stop').disabled = true;
+  $('btn-enhance-stop').textContent = 'Stopping safely…';
+  try {
+    const res = await api('/api/v1/rsl/enhance/stop', { method: 'POST', body: '{}' });
+    if (res.live) enhanceUi.live = res.live;
+    renderEnhanceLive();
+  } catch (err) {
+    errEl.textContent = err.message || 'Failed to stop enhancement pass';
+    $('btn-enhance-stop').disabled = false;
+  }
+}
+
 async function loadModels(preloadedData = null) {
   const folder = state.settings?.models_folder;
   const data = preloadedData || await api('/api/models' + (folder ? `?folder=${encodeURIComponent(folder)}` : ''));
@@ -3028,7 +3312,10 @@ function wire() {
   $('sidebar-dismiss').onclick = closeMobileSidebar;
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
-    if ($('settings').open) {
+    if ($('enhance-dialog')?.open) {
+      event.preventDefault();
+      closeEnhanceDialog();
+    } else if ($('settings').open) {
       event.preventDefault();
       $('settings').close();
     } else if (state.selectMode) setSelectMode(false);
@@ -3136,6 +3423,24 @@ function wire() {
     closeMobileSidebar();
     openSettings();
   };
+  $('btn-enhance').onclick = () => {
+    closeMobileSidebar();
+    openEnhanceDialog();
+  };
+  $('btn-enhance-close').onclick = () => closeEnhanceDialog();
+  $('btn-enhance-start').onclick = () => startEnhancePass();
+  $('btn-enhance-stop').onclick = () => stopEnhancePass();
+  $('enhance-presets').addEventListener('click', (e) => {
+    const btn = e.target.closest('.enhance-preset');
+    if (!btn) return;
+    const mins = Number(btn.dataset.minutes);
+    if (!mins) return;
+    $('enhance-minutes').value = String(mins);
+    syncEnhancePresetHighlight(mins);
+  });
+  $('enhance-minutes').addEventListener('input', () => {
+    syncEnhancePresetHighlight(Number($('enhance-minutes').value));
+  });
   $('btn-close-settings').onclick = () => $('settings').close();
   $('settings-form').onsubmit = async (event) => {
     event.preventDefault();

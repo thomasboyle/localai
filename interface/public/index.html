@@ -22,6 +22,7 @@
         <button type="button" class="nav-row" id="btn-new"><span class="nav-ico" aria-hidden="true">+</span><span>New chat</span></button>
         <button type="button" class="nav-row" id="btn-search"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></span><span>Search</span></button>
         <button type="button" class="nav-row" id="btn-select-chats"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 6h11M9 12h11M9 18h11"/><rect x="3" y="4" width="4" height="4" rx="1"/><rect x="3" y="10" width="4" height="4" rx="1"/><rect x="3" y="16" width="4" height="4" rx="1"/></svg></span><span>Select</span></button>
+        <button type="button" class="nav-row" id="btn-enhance"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg></span><span>Neural Enhance</span><span id="enhance-live-dot" class="enhance-live-dot" hidden aria-label="Enhancement running"></span></button>
         <button type="button" class="nav-row" id="btn-settings"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg></span><span>Customize</span></button>
       </nav>
 
@@ -141,6 +142,76 @@
         <div class="settings-actions">
           <button type="submit" form="settings-form" id="btn-save-settings" class="primary">Save</button>
           <button type="button" id="btn-close-settings" class="ghost">Close</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="enhance-dialog" class="settings enhance-dialog" aria-labelledby="enhance-title">
+      <div class="settings-panel enhance-panel">
+        <h2 id="enhance-title">Neural Enhancement Pass</h2>
+        <p class="enhance-subtitle">Runs the GPU recursive self-learning loop for a fixed duration without retraining weights or adding external data.</p>
+
+        <div id="enhance-bank-meta" class="enhance-meta-grid"></div>
+
+        <div class="enhance-controls" id="enhance-controls">
+          <label for="enhance-minutes">Duration (minutes)</label>
+          <div class="enhance-presets" id="enhance-presets" role="group" aria-label="Duration presets">
+            <button type="button" class="enhance-preset" data-minutes="2">2m</button>
+            <button type="button" class="enhance-preset" data-minutes="5" aria-pressed="true">5m</button>
+            <button type="button" class="enhance-preset" data-minutes="15">15m</button>
+            <button type="button" class="enhance-preset" data-minutes="30">30m</button>
+            <button type="button" class="enhance-preset" data-minutes="60">60m</button>
+          </div>
+          <div class="enhance-input-row">
+            <div>
+              <label for="enhance-minutes">Custom minutes</label>
+              <input id="enhance-minutes" type="number" min="1" max="240" step="1" value="5" />
+            </div>
+            <div>
+              <label for="enhance-tasks-per-gen">Tasks / generation</label>
+              <input id="enhance-tasks-per-gen" type="number" min="1" max="12" step="1" value="3" />
+            </div>
+          </div>
+        </div>
+
+        <div id="enhance-progress-box" class="enhance-progress-box" hidden>
+          <div class="enhance-progress-head">
+            <span id="enhance-stage" class="enhance-stage">Running enhancement pass…</span>
+            <span id="enhance-timer" class="enhance-timer">00:00</span>
+          </div>
+          <div class="prog-track enhance-prog-track" aria-hidden="true">
+            <div id="enhance-prog-bar" class="prog-bar is-active" style="width: 4%"></div>
+          </div>
+          <div id="enhance-live-meta" class="enhance-live-meta"></div>
+        </div>
+
+        <div id="enhance-result-box" class="enhance-result-box" hidden>
+          <div class="enhance-result-title" id="enhance-result-title">Enhancement Quantification</div>
+          <div class="enhance-score-grid">
+            <div class="enhance-score-card">
+              <div class="enhance-score-label">Start Value</div>
+              <div class="enhance-score-val" id="enhance-start-val">—</div>
+              <div class="enhance-score-sub" id="enhance-start-sub"></div>
+            </div>
+            <div class="enhance-score-card">
+              <div class="enhance-score-label">End Value</div>
+              <div class="enhance-score-val" id="enhance-end-val">—</div>
+              <div class="enhance-score-sub" id="enhance-end-sub"></div>
+            </div>
+            <div class="enhance-score-card enhance-score-delta-card">
+              <div class="enhance-score-label">Improvement</div>
+              <div class="enhance-score-val" id="enhance-delta-val">—</div>
+              <div class="enhance-score-sub" id="enhance-delta-sub"></div>
+            </div>
+          </div>
+          <div id="enhance-result-details" class="enhance-result-details"></div>
+        </div>
+
+        <div id="enhance-error" class="load-error small" role="alert"></div>
+
+        <div class="settings-actions">
+          <button type="button" id="btn-enhance-start" class="primary">Start Enhancement Pass</button>
+          <button type="button" id="btn-enhance-stop" class="danger-btn" hidden>Stop Safely</button>
+          <button type="button" id="btn-enhance-close" class="ghost">Close</button>
         </div>
       </div>
     </dialog>

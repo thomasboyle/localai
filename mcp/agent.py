@@ -90,6 +90,18 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _load_twil_rsl():
+    key = "_localai_twil_rsl"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent / "twil_rsl.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _make_openai_client(base_url: str):
     """Lazy-import openai only for non-live CLI/SDK fallback; live.py uses httpx directly."""
     from openai import OpenAI
@@ -2508,6 +2520,42 @@ class Agent:
         self.ws.log({"dream": {"report": report, "cursor": new_cursor}})
         return report
 
+    def rsl_status(self) -> dict[str, Any]:
+        rsl = _load_twil_rsl()
+        return rsl.load_workspace_bank(self.ws.root).status_summary()
+
+    async def evolve(
+        self,
+        generations: int = 1,
+        *,
+        tasks_per_gen: int = 4,
+        k_rollouts: int = 2,
+        refine_depth: int = 2,
+        eval_suite_limit: int = 16,
+    ) -> dict[str, Any]:
+        """Run offline zero-data recursive self-learning generations against the local model."""
+        rsl = _load_twil_rsl()
+        bank = rsl.load_workspace_bank(self.ws.root)
+        client = rsl.OpenAICompatClient(base_url=self.cfg.url, model=self.cfg.model)
+        try:
+            learner = rsl.RecursiveSelfLearner(
+                client,
+                bank,
+                on_event=lambda ev: self.on_event(ev),
+            )
+            cfg = rsl.RSLConfig(
+                tasks_per_gen=tasks_per_gen,
+                k_rollouts=k_rollouts,
+                refine_depth=refine_depth,
+                eval_suite_limit=eval_suite_limit,
+            )
+            recs = await learner.run_loop(generations=generations, cfg=cfg)
+            summary = {"records": [r.to_dict() for r in recs], "status": bank.status_summary()}
+            self.ws.log({"rsl_evolve": summary})
+            return summary
+        finally:
+            await client.aclose()
+
     # ---- token accounting
     def estimate(self, view: list[dict], tools: list[dict]) -> int:
         chars = len(json.dumps(view, default=str)) + len(json.dumps(tools))
@@ -3113,7 +3161,7 @@ def detect_ctx(base_url: str) -> int | None:
         return None
 
 
-HELP = "Commands: /plan  /context  /compact  /clear  /memory  /dream  /mode ask|auto-edit|yolo  /help  /quit"
+HELP = "Commands: /plan  /context  /compact  /clear  /memory  /dream  /evolve [N]  /mode ask|auto-edit|yolo  /help  /quit"
 
 
 async def repl(agent: Agent) -> None:
@@ -3150,6 +3198,14 @@ async def repl(agent: Agent) -> None:
                 print(await agent.dream())
             except KeyboardInterrupt:
                 print("\n(dream interrupted; the cursor was not advanced past unfinished chunks)")
+        elif user == "/evolve" or user.startswith("/evolve "):
+            parts = user.split()
+            gens = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+            try:
+                res = await agent.evolve(generations=max(1, min(20, gens)))
+                print(json.dumps(res, indent=2))
+            except KeyboardInterrupt:
+                print("\n(evolve interrupted)")
         elif user == "/clear":
             agent.reset()
             print("Context cleared (plan and notes on disk are kept).")
@@ -3425,6 +3481,34 @@ async def bridge_main(simulate: bool = False) -> None:
                         _bridge_emit({"type": "dream_done", "content": await agent.dream()})
                     except Exception as e:
                         _bridge_emit({"type": "error", "error": f"dream failed: {e}"})
+                    finally:
+                        busy = False
+                    continue
+                if op == "rsl_status":
+                    try:
+                        _bridge_emit({"type": "rsl_status", "available": True, "status": agent.rsl_status()})
+                    except Exception as e:
+                        _bridge_emit({"type": "rsl_status", "available": False, "error": str(e)})
+                    continue
+                if op == "rsl_evolve":
+                    if busy:
+                        _bridge_emit({"type": "error", "error": "turn already in progress", "rsl_id": msg.get("id")})
+                        continue
+                    busy = True
+                    rsl_id = msg.get("id")
+                    gens = max(1, min(20, int(msg.get("generations") or 1)))
+                    try:
+                        _bridge_emit({"type": "rsl_start", "rsl_id": rsl_id, "generations": gens})
+                        res = await agent.evolve(
+                            generations=gens,
+                            tasks_per_gen=max(1, min(16, int(msg.get("tasks_per_gen") or 4))),
+                            k_rollouts=max(1, min(6, int(msg.get("k_rollouts") or 2))),
+                            refine_depth=max(0, min(4, int(msg.get("refine_depth") or 2))),
+                            eval_suite_limit=max(2, min(32, int(msg.get("eval_suite_limit") or 16))),
+                        )
+                        _bridge_emit({"type": "rsl_done", "rsl_id": rsl_id, **res})
+                    except Exception as e:
+                        _bridge_emit({"type": "error", "error": f"rsl_evolve failed: {e}", "rsl_id": rsl_id})
                     finally:
                         busy = False
                     continue

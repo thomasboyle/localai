@@ -1,0 +1,574 @@
+"""Focused unit & end-to-end tests for TwIL Recursive Self-Learning (mcp/twil_rsl.py)."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_mod(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rsl = _load_mod("_test_twil_rsl", "mcp/twil_rsl.py")
+
+
+# ---------------------------------------------------------------------------
+# 1. Sandbox AST safety & isolation
+# ---------------------------------------------------------------------------
+
+def test_sandbox_blocks_unsafe_code_and_enforces_timeout():
+    v = rsl.SandboxedVerifier(timeout_s=1.0)
+
+    unsafe_samples = [
+        "import os\nos.listdir('.')",
+        "from subprocess import run\nrun(['echo', 'hi'])",
+        "open('/etc/passwd').read()",
+        "__import__('os').getcwd()",
+        "eval('1+1')",
+        "().__class__.__bases__[0].__subclasses__()",
+        "from . import foo",
+    ]
+    for code in unsafe_samples:
+        err = rsl.check_safe_ast(code)
+        assert err is not None, f"expected AST rejection for: {code}"
+        res = v.run_python(code)
+        assert not res.ok and "safety:" in res.error
+
+    # Pure math/stdlib computation passes cleanly
+    ok_res = v.run_python("import math\nfrom fractions import Fraction\nprint(Fraction(1, 3) + Fraction(1, 6), math.gcd(24, 36))")
+    assert ok_res.ok and "1/2 12" in ok_res.stdout
+
+    # Infinite loop hits hard timeout
+    loop_res = v.run_python("while True:\n    pass", timeout_s=0.4)
+    assert not loop_res.ok and "timeout" in loop_res.error
+
+
+# ---------------------------------------------------------------------------
+# 2. All 4 zero-data task modalities + anti-gaming validation
+# ---------------------------------------------------------------------------
+
+def test_zero_data_task_modalities_and_anti_gaming():
+    v = rsl.SandboxedVerifier(timeout_s=3.0)
+
+    # Deduction: exact output oracle + string literal extraction
+    ded_task, msg = v.build_deduction_task(
+        program_code="def f(n):\n    return sum(i * i for i in range(1, n + 1))",
+        input_expr="5",
+        domain="math",
+        difficulty=2,
+        generation=1,
+    )
+    assert ded_task is not None and msg == "ok"
+    ok, _, _ = v.verify_solution(ded_task, '<think>1+4+9+16+25=55</think>\n{"answer": 55}')
+    assert ok
+    ok_bad, fb, _ = v.verify_solution(ded_task, '{"answer": 54}')
+    assert not ok_bad and "55" in fb
+
+    # String-valued deduction task: bare string in JSON must not raise NameError
+    str_task, _ = v.build_deduction_task(
+        program_code="def f(s):\n    return s[::-1]",
+        input_expr="'twil'",
+        domain="algorithms",
+        difficulty=1,
+        generation=1,
+    )
+    assert str_task is not None
+    ok_str, _, _ = v.verify_solution(str_task, '{"answer": "liwt"}')
+    assert ok_str
+
+    # Abduction: any valid pre-image passes (e.g. -7 for f(x)=x*x when witness was 7)
+    abd_task, msg = v.build_abduction_task(
+        program_code="def f(x):\n    return x * x + 1",
+        witness_input_expr="7",
+        domain="math",
+        difficulty=3,
+        generation=1,
+    )
+    assert abd_task is not None and msg == "ok"
+    ok_alt, _, _ = v.verify_solution(abd_task, '{"answer": -7}')
+    assert ok_alt
+    ok_wrong, _, _ = v.verify_solution(abd_task, '{"answer": 6}')
+    assert not ok_wrong
+
+    # Induction: general solution passes, hardcoded public-only cheats fail on hidden tests
+    ind_task, msg = v.build_induction_task(
+        description="Return the sum of even numbers in a list of integers.",
+        spec_code="def solve(nums):\n    return sum(x for x in nums if x % 2 == 0)",
+        public_inputs=["[1, 2, 3, 4]", "[5, 7]"],
+        hidden_inputs=["[0, -2, 8]", "[-3, -4, 10]"],
+        domain="algorithms",
+        difficulty=2,
+        generation=1,
+    )
+    assert ind_task is not None and msg == "ok"
+    good_code = "```python\ndef solve(nums):\n    return sum(v for v in nums if v % 2 == 0)\n```"
+    cheat_code = "```python\ndef solve(nums):\n    return 6 if nums == [1, 2, 3, 4] else 0\n```"
+    assert v.verify_solution(ind_task, good_code)[0] is True
+    assert v.verify_solution(ind_task, cheat_code)[0] is False
+
+    # Trivial constant induction spec is rejected
+    triv_ind, triv_msg = v.build_induction_task(
+        description="Always return 1.",
+        spec_code="def solve(x):\n    return 1",
+        public_inputs=["1", "2"],
+        hidden_inputs=["3", "4"],
+        domain="algorithms",
+        difficulty=1,
+        generation=1,
+    )
+    assert triv_ind is None and "constant" in triv_msg
+
+    # Proof check: valid property passes; trivial always-True verifier is rejected by decoy gate
+    prf_task, msg = v.build_proof_check_task(
+        description="Find a 2-tuple (a, b) of positive integers with a < b and a*a + b*b == 25.",
+        verifier_code="def verify(ans):\n    return isinstance(ans, tuple) and len(ans) == 2 and 0 < ans[0] < ans[1] and ans[0]**2 + ans[1]**2 == 25",
+        witness_answer_expr="(3, 4)",
+        domain="math",
+        difficulty=3,
+        generation=1,
+    )
+    assert prf_task is not None and msg == "ok"
+    assert v.verify_solution(prf_task, '{"answer": "(3, 4)"}')[0] is True
+    assert v.verify_solution(prf_task, '{"answer": "(4, 3)"}')[0] is False
+
+    triv_prf, triv_prf_msg = v.build_proof_check_task(
+        description="Anything works",
+        verifier_code="def verify(ans):\n    return True",
+        witness_answer_expr="42",
+        domain="math",
+        difficulty=1,
+        generation=1,
+    )
+    assert triv_prf is None and "trivial verifier" in triv_prf_msg
+
+
+# ---------------------------------------------------------------------------
+# 3. Execution-guided recursive solving (depth 0 fail -> depth 1 pass)
+# ---------------------------------------------------------------------------
+
+class _RepairMockLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+        self.calls += 1
+        last = messages[-1]["content"]
+        if "Deterministic verification FAILED" in last:
+            return rsl.LLMResponse(content='{"answer": 55}', reasoning="fixed sum", completion_tokens=80)
+        return rsl.LLMResponse(content='{"answer": 30}', reasoning="missed 5*5", completion_tokens=120)
+
+
+def test_recursive_solver_repairs_failure_from_sandbox_feedback(tmp_path):
+    v = rsl.SandboxedVerifier()
+    task, _ = v.build_deduction_task(
+        program_code="def f(n):\n    return sum(i * i for i in range(1, n + 1))",
+        input_expr="5",
+        domain="math",
+        difficulty=2,
+        generation=1,
+    )
+    assert task is not None
+    bank = rsl.CognitiveBank(tmp_path / "rsl")
+    llm = _RepairMockLLM()
+    best, rollouts = asyncio.run(rsl.solve_task_recursive(llm, v, bank, task, refine_depth=2))
+    assert best.passed is True
+    assert best.depth == 1
+    assert len(rollouts) == 2
+    assert rollouts[0].passed is False and "55" in rollouts[0].verifier_feedback
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-end recursive self-learning: frozen-weight conditioning improves
+#    verified validation accuracy across generations & unlocks parked tasks
+# ---------------------------------------------------------------------------
+
+class _ConditionedFrozenLLM:
+    """Simulates a frozen-weight model whose pass@1 accuracy genuinely depends on
+    whether the right general principle is present in its retrieved context."""
+
+    def __init__(self) -> None:
+        self.proposal_idx = 0
+        self.propose_queue = [
+            # Task 1 (math/proof_check): modular inverse / CRT reasoning
+            json.dumps({
+                "description": "Find the smallest positive integer x such that x % 5 == 3 and x % 7 == 4.",
+                "verifier_code": "def verify(ans):\n    return isinstance(ans, int) and ans > 0 and ans % 5 == 3 and ans % 7 == 4 and ans < 35",
+                "witness_answer_expr": "18",
+            }),
+            # Task 2 (algorithms/induction): prefix-sum subarray count with zero-prefix initialization
+            json.dumps({
+                "description": "Count contiguous subarrays whose elements sum to k.",
+                "spec_code": (
+                    "def solve(nums, k):\n"
+                    "    counts = {0: 1}\n"
+                    "    acc = 0\n"
+                    "    total = 0\n"
+                    "    for x in nums:\n"
+                    "        acc += x\n"
+                    "        total += counts.get(acc - k, 0)\n"
+                    "        counts[acc] = counts.get(acc, 0) + 1\n"
+                    "    return total\n"
+                ),
+                "public_inputs": ["([1, 1, 1], 2)", "([1, 2, 3], 3)"],
+                "hidden_inputs": ["([0, 0], 0)", "([3, -3, 3], 3)", "([-1, -1, 1], 0)"],
+            }),
+        ]
+
+    async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+        sys_msg = messages[0]["content"]
+        user_msg = messages[-1]["content"]
+
+        # Proposer role: respond matching the requested modality
+        if "Curriculum Proposer" in sys_msg:
+            if "Modality: induction" in user_msg:
+                payload = self.propose_queue[1]
+            else:
+                payload = self.propose_queue[0]
+            self.proposal_idx += 1
+            return rsl.LLMResponse(content=payload, completion_tokens=150)
+
+        # Reflector role: extract general principles & a verified helper primitive from contrastive pairs
+        if "Contrastive Self-Distillation Engine" in sys_msg:
+            muts = []
+            if "x % 5 == 3" in user_msg:
+                muts.append({
+                    "op": "add_principle",
+                    "domain": "math",
+                    "title": "Enumerate congruence residues by larger modulus",
+                    "rule": "For simultaneous modular congruences x % m1 == r1 and x % m2 == r2, step by the larger modulus (m2*k + r2) and check mod m1 instead of guessing.",
+                    "failure_mode": "off-by-one residue guess",
+                    "tags": ["modular", "congruence", "remainder", "crt"],
+                })
+            if "contiguous subarrays" in user_msg:
+                muts.append({
+                    "op": "add_principle",
+                    "domain": "algorithms",
+                    "title": "Seed prefix-sum frequency map with {0: 1}",
+                    "rule": "When counting subarrays summing to k via prefix sums, initialize counts = {0: 1} before iterating so subarrays starting at index 0 are counted.",
+                    "failure_mode": "missing zero-prefix subarrays",
+                    "tags": ["prefix", "subarray", "sum", "counts"],
+                })
+                muts.append({
+                    "op": "add_primitive",
+                    "domain": "algorithms",
+                    "name": "count_subarrays_sum",
+                    "signature": "def count_subarrays_sum(nums, k) -> int",
+                    "code": (
+                        "def count_subarrays_sum(nums, k):\n"
+                        "    counts = {0: 1}\n"
+                        "    acc = 0\n"
+                        "    ans = 0\n"
+                        "    for x in nums:\n"
+                        "        acc += x\n"
+                        "        ans += counts.get(acc - k, 0)\n"
+                        "        counts[acc] = counts.get(acc, 0) + 1\n"
+                        "    return ans\n"
+                    ),
+                    "self_test": "assert count_subarrays_sum([1, 2, 3], 3) == 2\nassert count_subarrays_sum([0, 0], 0) == 3",
+                    "tags": ["prefix", "subarray"],
+                })
+            return rsl.LLMResponse(content=json.dumps({"mutations": muts}), completion_tokens=180)
+
+        # Solver role: frozen capability conditioned strictly on retrieved context OR execution feedback
+        all_text = "\n".join(m["content"] for m in messages)
+        is_repair = "Deterministic verification FAILED" in user_msg
+
+        if "x % 5 == 3 and x % 7 == 4" in all_text:
+            has_principle = "larger modulus" in sys_msg
+            if has_principle or is_repair:
+                return rsl.LLMResponse(content='{"answer": 18}', completion_tokens=90 if has_principle else 180)
+            return rsl.LLMResponse(content='{"answer": 13}', completion_tokens=140)
+
+        if "x % 5 == 2 and x % 7 == 5" in all_text:
+            # Previously parked harder modular congruence problem: unlocked ONLY once CRT principle is promoted!
+            if "larger modulus" in sys_msg:
+                return rsl.LLMResponse(content='{"answer": 12}', completion_tokens=95)
+            return rsl.LLMResponse(content='{"answer": 17}', completion_tokens=150)
+
+        if "contiguous subarrays" in all_text:
+            has_principle = "{0: 1}" in sys_msg
+            if has_principle or is_repair:
+                code = (
+                    "```python\ndef solve(nums, k):\n"
+                    "    counts = {0: 1}\n    acc = 0\n    total = 0\n"
+                    "    for x in nums:\n        acc += x\n        total += counts.get(acc - k, 0)\n"
+                    "        counts[acc] = counts.get(acc, 0) + 1\n    return total\n```"
+                )
+                return rsl.LLMResponse(content=code, completion_tokens=110)
+            # Buggy baseline missing {0: 1} initialization
+            buggy = (
+                "```python\ndef solve(nums, k):\n"
+                "    counts = {}\n    acc = 0\n    total = 0\n"
+                "    for x in nums:\n        acc += x\n        total += counts.get(acc - k, 0)\n"
+                "        counts[acc] = counts.get(acc, 0) + 1\n    return total\n```"
+            )
+            return rsl.LLMResponse(content=buggy, completion_tokens=160)
+
+        return rsl.LLMResponse(content='{"answer": 0}', completion_tokens=50)
+
+
+def test_recursive_self_learning_improves_accuracy_and_unlocks_parked_task(tmp_path):
+    bank = rsl.CognitiveBank(tmp_path / ".agent" / "rsl")
+    verifier = rsl.SandboxedVerifier(timeout_s=3.0)
+
+    # Pre-seed a parked frontier task (simulating a task Generation 0 could not solve)
+    parked_task, msg = verifier.build_proof_check_task(
+        description="Find the smallest positive integer x such that x % 5 == 2 and x % 7 == 5.",
+        verifier_code="def verify(ans):\n    return isinstance(ans, int) and ans > 0 and ans % 5 == 2 and ans % 7 == 5 and ans < 35",
+        witness_answer_expr="12",
+        domain="math",
+        difficulty=4,
+        generation=0,
+    )
+    assert parked_task is not None and msg == "ok"
+    bank.park_frontier_task(parked_task)
+
+    llm = _ConditionedFrozenLLM()
+    events: list[dict[str, Any]] = []
+    learner = rsl.RecursiveSelfLearner(llm, bank, verifier, on_event=events.append)
+
+    # Start Generation 1 on math:proof_check
+    for k, cell in bank.curriculum.cells.items():
+        if k != "math:proof_check":
+            cell.total_tasks = 2
+
+    # Generation 1: proposes & verifies its own math/proof_check task, fails baseline, repairs, distills, promotes!
+    rec1 = asyncio.run(learner.run_generation(rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1)))
+    assert rec1.promoted is True
+    assert rec1.generation == 1
+    assert rec1.before_pass_rate == 0.0
+    assert rec1.after_pass_rate == 1.0
+    assert rec1.regressions == 0
+    assert rec1.improvements >= 1
+    assert len(bank.active_principles()) == 1
+    assert (bank.snapshots_dir / "gen_0001.json").is_file()
+
+    # Generation 2: revisits the previously-parked task and solves it thanks to Gen 1's principle,
+    # AND learns a new induction principle + verified helper primitive!
+    # Force next slot to algorithms:induction to test induction + primitive verification
+    bank.curriculum.cells["algorithms:induction"].total_tasks = 0
+    for k, cell in bank.curriculum.cells.items():
+        if k != "algorithms:induction":
+            cell.total_tasks = 5
+    rec2 = asyncio.run(learner.run_generation(rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1, revisit_limit=2)))
+    assert rec2.parked_solved == 1
+    assert rec2.promoted is True
+    assert rec2.generation == 2
+    assert rec2.after_pass_rate == 1.0
+    assert rec2.after_pass_rate > rec2.before_pass_rate
+    assert len(bank.active_primitives()) == 1
+    assert bank.active_primitives()[0].name == "count_subarrays_sum"
+    assert (bank.snapshots_dir / "gen_0002.json").is_file()
+
+    # Rollback cleanly restores Generation 1 snapshot
+    assert bank.rollback(1) is True
+    assert bank.generation == 1
+    assert len(bank.active_primitives()) == 0
+    assert len(bank.active_principles()) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Anti-collapse guarantee: Monotonic Gate rejects bad/regressing updates
+#    and promotes lossless efficiency / compression wins
+# ---------------------------------------------------------------------------
+
+def test_monotonic_gate_prevents_regression_and_rewards_compression():
+    cfg = rsl.RSLConfig(min_token_saving=0.10, max_allowed_regressions=0)
+    before = rsl.EvalSummary(
+        pass_rate=0.75, passed=3, total=4, mean_tokens=200.0,
+        per_task={"t1": True, "t2": True, "t3": True, "t4": False},
+        per_task_tokens={"t1": 200, "t2": 200, "t3": 200, "t4": 200},
+        per_task_principles={},
+    )
+
+    # Case A: Regression -> MUST reject
+    worse = rsl.EvalSummary(
+        pass_rate=0.50, passed=2, total=4, mean_tokens=150.0,
+        per_task={"t1": True, "t2": False, "t3": True, "t4": False},
+        per_task_tokens={"t1": 150, "t2": 150, "t3": 150, "t4": 150},
+        per_task_principles={},
+    )
+    ok, reason, regs, _ = rsl.RecursiveSelfLearner.decide_promotion(
+        before, worse, before_principle_count=3, after_principle_count=4, cfg=cfg
+    )
+    assert not ok and regs == 1 and "regressed" in reason
+
+    # Case B: Equal accuracy, same tokens, more principles -> MUST reject bloat
+    bloat = rsl.EvalSummary(
+        pass_rate=0.75, passed=3, total=4, mean_tokens=198.0,
+        per_task={"t1": True, "t2": True, "t3": True, "t4": False},
+        per_task_tokens={"t1": 198, "t2": 198, "t3": 198, "t4": 198},
+        per_task_principles={},
+    )
+    ok, _, _, _ = rsl.RecursiveSelfLearner.decide_promotion(
+        before, bloat, before_principle_count=3, after_principle_count=4, cfg=cfg
+    )
+    assert not ok
+
+    # Case C: Equal accuracy, zero regressions, strict token reduction -> PROMOTE
+    faster = rsl.EvalSummary(
+        pass_rate=0.75, passed=3, total=4, mean_tokens=160.0,
+        per_task={"t1": True, "t2": True, "t3": True, "t4": False},
+        per_task_tokens={"t1": 160, "t2": 160, "t3": 160, "t4": 160},
+        per_task_principles={},
+    )
+    ok, reason, regs, _ = rsl.RecursiveSelfLearner.decide_promotion(
+        before, faster, before_principle_count=3, after_principle_count=3, cfg=cfg
+    )
+    assert ok and regs == 0 and "efficiency" in reason
+
+    # Case D: Equal accuracy, zero regressions, fewer principles (merge) -> PROMOTE
+    ok, reason, regs, _ = rsl.RecursiveSelfLearner.decide_promotion(
+        before, bloat, before_principle_count=4, after_principle_count=2, cfg=cfg
+    )
+    assert ok and regs == 0 and "compression" in reason
+
+
+# ---------------------------------------------------------------------------
+# 6. LiveSession._system() integration (zero diff when empty; injects when promoted)
+# ---------------------------------------------------------------------------
+
+def test_live_session_system_prompt_integrates_rsl_playbook_cleanly(tmp_path):
+    agent_mod = _load_mod("agent", "mcp/agent.py")
+    live_mod = _load_mod("live", "mcp/live.py")
+
+    ws = agent_mod.Workspace(tmp_path)
+    cfg = agent_mod.Config(url="http://127.0.0.1:8081/v1", workdir=tmp_path)
+    tb = agent_mod.ToolBox()
+    perms = agent_mod.Permissions("ask")
+
+    sess = live_mod.LiveSession(cfg, ws, tb, perms, on_event=lambda e: None)
+    base_sys = sess._system()
+    assert "Self-learned TwIL reasoning playbook" not in base_sys
+
+    # Persist a promoted CognitiveBank in the workspace and refresh
+    bank = rsl.load_workspace_bank(tmp_path)
+    bank.generation = 1
+    bank.apply_mutations([{
+        "op": "add_principle",
+        "domain": "math",
+        "title": "Check boundary conditions",
+        "rule": "Verify n=0, n=1, and negative inputs before finalizing any closed-form formula.",
+    }], generation=1)
+    bank.save(snapshot=True)
+
+    sess.refresh_rsl_playbook()
+    updated_sys = sess._system()
+    assert "Self-learned TwIL reasoning playbook (gen 1" in updated_sys
+    assert "Check boundary conditions" in updated_sys
+    # Stable across calls (preserves llama.cpp KV prefix cache)
+    assert sess._system() == updated_sys
+
+
+# ---------------------------------------------------------------------------
+# 7. Timed Neural Enhancement Pass + Safe Mid-Run Stop + Start -> End Score
+# ---------------------------------------------------------------------------
+
+def test_timed_enhancement_pass_quantifies_start_and_end_values(tmp_path):
+    bank = rsl.CognitiveBank(tmp_path / ".agent" / "rsl")
+    verifier = rsl.SandboxedVerifier(timeout_s=3.0)
+    llm = _ConditionedFrozenLLM()
+    for k, cell in bank.curriculum.cells.items():
+        if k != "math:proof_check":
+            cell.total_tasks = 2
+
+    learner = rsl.RecursiveSelfLearner(llm, bank, verifier)
+    report = asyncio.run(
+        learner.run_timed_pass(
+            rsl.TimedPassConfig(
+                duration_seconds=30.0,
+                rsl_cfg=rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1),
+                max_generations=1,
+            )
+        )
+    )
+    assert report.stopped_safely is True
+    assert report.stop_reason == "max_generations"
+    assert report.start_generation == 0
+    assert report.end_generation == 1
+    assert report.generations_promoted == 1
+    assert report.eval_total >= 1
+    assert report.start_value == 0.0
+    assert report.end_value == 100.0
+    assert report.delta == 100.0
+    assert report.principles_before == 0 and report.principles_after == 1
+
+    # Persisted cleanly in bank.json & status_summary()
+    reloaded = rsl.CognitiveBank(tmp_path / ".agent" / "rsl")
+    assert reloaded.last_pass is not None
+    assert reloaded.last_pass.start_value == 0.0
+    assert reloaded.last_pass.end_value == 100.0
+    assert reloaded.status_summary()["last_pass"]["delta"] == 100.0
+
+
+class _SlowOnSecondGenLLM(_ConditionedFrozenLLM):
+    """Completes Gen 1 normally, then blocks on Gen 2's proposer to test safe mid-flight stop."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.propose_calls = 0
+        self.gen2_started = asyncio.Event()
+
+    async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+        if "Curriculum Proposer" in messages[0]["content"]:
+            self.propose_calls += 1
+            if self.propose_calls >= 2:
+                self.gen2_started.set()
+                await asyncio.sleep(10.0)
+        return await super().generate(messages, **kwargs)
+
+
+def test_timed_enhancement_pass_stops_safely_mid_generation_and_preserves_gain(tmp_path):
+    bank = rsl.CognitiveBank(tmp_path / ".agent" / "rsl")
+    verifier = rsl.SandboxedVerifier(timeout_s=3.0)
+    llm = _SlowOnSecondGenLLM()
+    for k, cell in bank.curriculum.cells.items():
+        if k != "math:proof_check":
+            cell.total_tasks = 2
+
+    async def _run():
+        stop_ev = asyncio.Event()
+        learner = rsl.RecursiveSelfLearner(llm, bank, verifier)
+
+        async def _trigger_stop():
+            await llm.gen2_started.wait()
+            await asyncio.sleep(0.05)
+            stop_ev.set()
+
+        stopper = asyncio.create_task(_trigger_stop())
+        report = await learner.run_timed_pass(
+            rsl.TimedPassConfig(
+                duration_seconds=60.0,
+                rsl_cfg=rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1),
+            ),
+            stop_event=stop_ev,
+        )
+        await stopper
+        return report
+
+    report = asyncio.run(_run())
+    assert report.stopped_safely is True
+    assert report.stop_reason == "stopped"
+    assert report.elapsed_seconds < 4.0  # Did NOT wait for the 10s blocked Gen 2 call
+    # Gen 1's promoted state is intact and quantified cleanly!
+    assert bank.generation == 1
+    assert len(bank.active_principles()) == 1
+    assert report.start_generation == 0 and report.end_generation == 1
+    assert report.start_value == 0.0
+    assert report.end_value == 100.0
+    assert report.delta == 100.0
+

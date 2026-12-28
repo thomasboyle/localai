@@ -946,3 +946,171 @@ button:not(:disabled):active { transform: scale(.97); }
   width: 100%;
   max-width: 28rem;
 }
+
+/* ===== Neural Enhancement Pass Dialog ===== */
+.enhance-live-dot {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--forest);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--forest) 25%, transparent);
+}
+.enhance-panel {
+  width: min(520px, 92vw);
+}
+.enhance-subtitle {
+  margin: -6px 0 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+.enhance-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.enhance-meta-pill {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--sage) 35%, var(--white));
+}
+.enhance-meta-pill .k {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+.enhance-meta-pill .v {
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.enhance-presets {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.enhance-preset {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--white);
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.enhance-preset:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.enhance-preset[aria-pressed="true"] {
+  background: var(--forest);
+  border-color: var(--forest);
+  color: var(--white);
+}
+.enhance-input-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.enhance-progress-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--sage) 28%, var(--white));
+}
+.enhance-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.enhance-stage {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.enhance-timer {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--forest);
+  font-weight: 600;
+}
+.enhance-prog-track {
+  height: 7px;
+  border-radius: 99px;
+  background: var(--prog-track);
+  overflow: hidden;
+}
+.enhance-live-meta {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+.enhance-result-box {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--forest) 30%, var(--line));
+  border-radius: 12px;
+  background: var(--white);
+}
+.enhance-result-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--forest);
+  margin-bottom: 10px;
+}
+.enhance-score-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.enhance-score-card {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--sage) 22%, var(--white));
+}
+.enhance-score-delta-card {
+  border-color: color-mix(in srgb, var(--forest) 35%, var(--line));
+  background: color-mix(in srgb, var(--sage) 55%, var(--white));
+}
+.enhance-score-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.enhance-score-val {
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.enhance-score-val.is-positive {
+  color: var(--forest);
+}
+.enhance-score-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.enhance-result-details {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}

@@ -272,6 +272,120 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (req.method === 'GET' && p === '/api/v1/rsl/status') {
+    if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    try {
+      await ensureAgentBridge(settings, { simulate: Boolean(settings.mcp_bridge_simulate) });
+      const ev = await agentBridge.rslStatus();
+      return sendJson(res, 200, {
+        ...ev,
+        live_pass: agentBridge.rslLiveState(),
+        model_ready: Boolean(llama.status().ready),
+        selected_model: llama.status().model || settings.selected_model || null,
+      });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/rsl/enhance/start') {
+    const raw = await readBody(req);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'bad json' }); }
+    if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    const simulate = Boolean(payload.simulate) || Boolean(settings.mcp_bridge_simulate) || process.env.LOCALAI_AGENT_SIMULATE === '1';
+    if (!simulate && !llama.status().ready) {
+      return sendJson(res, 409, { error: 'No local GPU model is loaded. Select and load a model first.' });
+    }
+    if (agentBridge._turnBusy || agentBridge._rslBusy) {
+      return sendJson(res, 409, { error: agentBridge._rslBusy ? 'neural enhancement pass already running' : 'chat turn already in progress' });
+    }
+    try {
+      await ensureAgentBridge(settings, { simulate });
+      const live = agentBridge.startEnhancementPass({
+        durationSeconds: payload.duration_seconds != null ? Number(payload.duration_seconds) : (Number(payload.duration_minutes || 5) * 60),
+        tasksPerGen: payload.tasks_per_gen || 3,
+        kRollouts: payload.k_rollouts || 2,
+        refineDepth: payload.refine_depth != null ? payload.refine_depth : 2,
+        evalSuiteLimit: payload.eval_suite_limit || 12,
+      });
+      return sendJson(res, 202, { ok: true, live });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/rsl/enhance/stop') {
+    try {
+      const out = agentBridge.stopEnhancementPass();
+      return sendJson(res, 200, out);
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'GET' && p === '/api/v1/rsl/enhance/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+    });
+    const write = (obj) => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch {} };
+    write({ type: 'rsl_snapshot', live: agentBridge.rslLiveState() });
+    const off = agentBridge.onRslEvent((ev) => write(ev));
+    const hb = setInterval(() => {
+      if (res.writableEnded) return;
+      write({ type: 'rsl_tick', live: agentBridge.rslLiveState() });
+    }, 1000);
+    res.once('close', () => {
+      clearInterval(hb);
+      off();
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/rsl/evolve') {
+    const raw = await readBody(req);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'bad json' }); }
+    if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
+    if (agentBridge._turnBusy) return sendJson(res, 409, { error: 'turn already in progress' });
+    try {
+      await ensureAgentBridge(settings, { simulate: Boolean(settings.mcp_bridge_simulate) });
+    } catch (e) {
+      return sendJson(res, 500, { error: 'agent harness start failed: ' + e.message });
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+    });
+    const write = (obj) => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch {} };
+    const ac = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        try { ac.abort(); } catch { /* */ }
+      }
+    });
+    try {
+      await agentBridge.rslEvolve({
+        generations: payload.generations || 1,
+        tasksPerGen: payload.tasks_per_gen || 4,
+        kRollouts: payload.k_rollouts || 2,
+        refineDepth: payload.refine_depth != null ? payload.refine_depth : 2,
+        evalSuiteLimit: payload.eval_suite_limit || 16,
+        emit: (ev) => write(ev),
+        signal: ac.signal,
+      });
+    } catch (e) {
+      write({ type: 'error', error: String(e.message || e) });
+    } finally {
+      try { res.write('data: [DONE]\n\n'); } catch {}
+      res.end();
+    }
+    return;
+  }
+
   // Agent chat with tools (SSE) — live.py core via agent.py --bridge --live when MCP is enabled.
   if (req.method === 'POST' && p === '/api/v1/agent') {
     const raw = await readBody(req);
@@ -901,7 +1015,7 @@ presence.configure({
     if (!ports.size) ports.add(8081);
     const results = [];
     for (const p of ports) {
-      if (presence.clientCount() > 0) break;
+      if (presence.clientCount() > 0 || agentBridge._rslBusy) break;
       const r = await llama.stopServedPort(p);
       results.push(r);
       if (r && r.cancelled) break;
