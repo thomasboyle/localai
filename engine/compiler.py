@@ -371,6 +371,12 @@ class MultiPathCompiler:
             prose = re.sub(r"\s+", " ", prose).strip()
             if len(prose) >= 25:
                 snippet = prose[:380]
+                facts.append(FactAtom(
+                    id=f"f_{sha256_text(bundle.source_path + '|secf|' + sec)[:12]}",
+                    topic=topic, subject=sec, relation="is", object=snippet[:260],
+                    source_path=bundle.source_path, source_hash=bundle.source_hash,
+                    source_mtime_ns=bundle.source_mtime_ns,
+                ))
                 edges.append(ActionEdge(
                     id=f"e_{sha256_text(bundle.source_path + '|sec|' + sec)[:12]}",
                     topic=topic, intent_type="explain",
@@ -507,6 +513,47 @@ class MultiPathCompiler:
 
         return facts, edges, macros
 
+    def _compile_code_source(
+        self,
+        bundle: ResearchBundle,
+        topic: str,
+    ) -> tuple[list[FactAtom], list[ActionEdge], list[CompiledMacro], int]:
+        """Lightweight structural compiler for JS/TS/CUDA/C++ sources (avoids Markdown regex mangling)."""
+        facts: list[FactAtom] = []
+        edges: list[ActionEdge] = []
+        vb_count = 0
+        fn_re = re.compile(r"^(?:export\s+)?(?:async\s+)?(?:function|class|__global__\s+void|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)\n]{0,80}\))?")
+        syms: list[str] = []
+        for ln in bundle.content.splitlines():
+            m = fn_re.match(ln.strip())
+            if m:
+                name = m.group(1)
+                sig = f"{name}{m.group(2) or ''}"
+                if name not in syms:
+                    syms.append(name)
+                    self.store.verbatim.put(name, f"{sig} ({bundle.source_path})", kind="symbol", source_hash=bundle.source_hash)
+                    vb_count += 1
+                    facts.append(FactAtom(
+                        id=f"f_{sha256_text(bundle.source_path + '|sym|' + name)[:12]}",
+                        topic=topic, subject=name, relation="defined_in", object=f"{bundle.source_path} ({sig})",
+                        source_path=bundle.source_path, source_hash=bundle.source_hash,
+                        source_mtime_ns=bundle.source_mtime_ns,
+                    ))
+                if len(syms) >= 12:
+                    break
+        if syms:
+            summary = f"`{bundle.source_path}` defines: " + ", ".join(f"`{s}`" for s in syms[:10])
+            edges.append(ActionEdge(
+                id=f"e_{sha256_text(bundle.source_path + '|code_exp')[:12]}",
+                topic=topic, intent_type="explain",
+                trigger_pattern=f"explain {topic} {bundle.source_path} {' '.join(syms[:8])}",
+                target_kind="direct_answer",
+                payload={"answer": summary},
+                est_latency_ms=10.0, token_cost=40,
+                source_path=bundle.source_path, source_hash=bundle.source_hash,
+            ))
+        return facts, edges, [], vb_count
+
     def compile_bundle(self, bundle: ResearchBundle) -> CompileReport:
         """Compile one verified ResearchBundle into all 4 fast-recall structures atomically."""
         t0 = time.perf_counter()
@@ -515,10 +562,15 @@ class MultiPathCompiler:
         # Clear any prior compiled entries for this source before re-compiling fresh truth
         self.store.invalidate_source(bundle.source_path)
 
-        if bundle.source_path.lower().endswith(".py"):
+        low = bundle.source_path.lower()
+        if low.endswith(".py"):
             facts, edges, macros, vb_added = self._compile_python_source(bundle, topic)
-        else:
+        elif low.endswith((".js", ".ts", ".cu", ".cuh", ".c", ".cpp", ".h", ".hpp")):
+            facts, edges, macros, vb_added = self._compile_code_source(bundle, topic)
+        elif low.endswith((".md", ".txt", ".rst")) or low.startswith(("http://", "https://")):
             facts, edges, macros, vb_added = self._compile_markdown_or_text(bundle, topic)
+        else:
+            facts, edges, macros, vb_added = [], [], [], 0
 
         # Optional Tiny-Core neural compilation pass (adds semantic multi-path edges/macros)
         n_facts, n_edges, n_macros = self._compile_with_tiny_core(bundle, topic)

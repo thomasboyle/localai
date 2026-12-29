@@ -134,6 +134,13 @@ class _NexusHandler(BaseHTTPRequestHandler):
             self._send_json(200, res)
             return
 
+        if path == "/v1/nexus/reset":
+            with self.server.engine_lock:
+                self.server.engine.store.reset_all()
+                st = self.server.engine.store.storage_stats()
+            self._send_json(200, {"ok": True, "status": st})
+            return
+
         if path in ("/v1/chat/completions", "/api/v1/chat/completions"):
             query = _extract_last_user_message(body.get("messages") or [])
             if not query:

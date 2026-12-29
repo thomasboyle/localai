@@ -127,9 +127,9 @@ class PathSolver:
             mc: CompiledMacro = sm.item
             exact_name = mc.name.lower() in q_low
             if exact_name or intent == "execute" or sm.score >= 0.48:
-                acc = min(0.99, sm.score * 0.65 + mc.empirical_accuracy * 0.40 + (0.20 if exact_name else 0.0))
+                acc = min(0.99, sm.score * (0.55 + 0.50 * mc.empirical_accuracy) + (0.25 if exact_name else 0.0))
                 if intent == "execute":
-                    acc = min(0.99, acc + 0.08)
+                    acc = min(0.99, acc + 0.08 * sm.score)
                 cost = self._voc_cost(acc, mc.avg_latency_ms, 0)
                 candidates.append(PathDecision(
                     route="EXECUTE_MACRO",
@@ -156,8 +156,9 @@ class PathSolver:
             chain_emp = 1.0
             for e in chain:
                 chain_emp *= e.empirical_accuracy
-            match_boost = 0.10 if ed.intent_type == intent else 0.0
-            acc = min(0.98, se.score * 0.60 + chain_emp * 0.42 + match_boost)
+            match_boost = 0.12 * se.score if ed.intent_type == intent else 0.0
+            # Multiplicatively gated by retrieval relevance so weak scores cannot pass the Epistemic Gate
+            acc = min(0.98, se.score * (0.50 + 0.55 * chain_emp) + match_boost)
 
             if terminal.target_kind == "macro":
                 mc = store.get_macro(str(terminal.payload.get("macro_id") or terminal.payload.get("macro_name") or ""))

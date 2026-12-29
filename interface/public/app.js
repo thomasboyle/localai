@@ -3477,6 +3477,23 @@ async function runNexusExportGp104() {
   }
 }
 
+async function runNexusResetMemory() {
+  if (!confirm('Clear all NEXUS compiled facts, action paths, macros, and fast weights?')) return;
+  $('btn-nexus-reset').disabled = true;
+  try {
+    const res = await api('/api/v1/nexus/reset', { method: 'POST', body: '{}' });
+    if (res.status) nexusUi.status = { ...(nexusUi.status || {}), ...res.status };
+    nexusUi.compiled = { facts: [], edges: [], macros: [] };
+    renderNexusCards();
+    renderNexusInspector();
+    setNexusActionMsg('Compiled memory cleared.');
+  } catch (err) {
+    setNexusActionMsg(err.message || 'Reset failed', true);
+  } finally {
+    $('btn-nexus-reset').disabled = false;
+  }
+}
+
 async function loadModels(preloadedData = null) {
   const folder = state.settings?.models_folder;
   const data = preloadedData || await api('/api/models' + (folder ? `?folder=${encodeURIComponent(folder)}` : ''));
@@ -3998,6 +4015,7 @@ function wire() {
   };
   $('btn-nexus-consolidate').onclick = () => runNexusConsolidate();
   $('btn-nexus-export').onclick = () => runNexusExportGp104();
+  $('btn-nexus-reset').onclick = () => runNexusResetMemory();
   $('btn-nexus-send').onclick = () => sendNexusQuery();
   $('nexus-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {

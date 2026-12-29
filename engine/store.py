@@ -27,10 +27,22 @@ from .fast_memory import DeltaRuleFastMemory, VerbatimStore
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_IDENT_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_]*(?:_[a-zA-Z0-9]+)+|[a-zA-Z][a-zA-Z0-9_-]*\.(?:py|md|js|ts|cu|cuh|json|cmd)|[A-Z]\d{3,4})\b")
 _STOP = frozenset(
     "the and for with from that this into when what which where how why can does are was were "
     "not but all any compute calculate evaluate explain error fix run use call implement".split()
 )
+
+
+def _explicit_identifiers(text: str) -> set[str]:
+    """Extract explicit filenames, snake_case symbols, or error codes (e.g. path_solver.py, E409)."""
+    out: set[str] = set()
+    for m in _IDENT_RE.finditer(text or ""):
+        tok = m.group(1).lower()
+        out.add(tok)
+        if "." in tok:
+            out.add(tok.rsplit(".", 1)[0])
+    return out
 
 
 def _lex_tokens(text: str) -> set[str]:
@@ -423,6 +435,16 @@ class CompiledStore:
         self._reload_caches()
         return len(macros)
 
+    def reset_all(self) -> None:
+        """Clear all compiled facts, edges, macros, sources, fast weights, and verbatim entries."""
+        for tbl in ("facts", "action_edges", "macros", "sources"):
+            self.db.execute(f"DELETE FROM {tbl}")
+        self.db.commit()
+        self.fast_memory = DeltaRuleFastMemory(dim_k=self.encoder.dim, dim_v=self.encoder.dim)
+        self.verbatim = VerbatimStore()
+        self.save_memory()
+        self._reload_caches()
+
     def invalidate_source(self, source_path: str) -> int:
         """Delete all compiled facts, edges, macros, and verbatim entries tied to a stale source."""
         rows = self.db.execute("SELECT source_hash FROM sources WHERE source_path = ?", (source_path,)).fetchall()
@@ -475,6 +497,7 @@ class CompiledStore:
         self,
         q_vec: np.ndarray,
         q_toks: set[str],
+        q_idents: set[str],
         items: list[Any],
         item_toks: list[set[str]],
         q_mat: np.ndarray,
@@ -494,8 +517,23 @@ class CompiledStore:
             it_toks = item_toks[idx]
             inter = len(q_toks & it_toks)
             lex = inter / min(q_denom, max(1, len(it_toks))) if inter else 0.0
-            intent_bonus = 0.12 if (intent_filter and getattr(item, "intent_type", None) == intent_filter) else 0.0
-            combined = 0.62 * max(0.0, s_val) + 0.38 * lex + intent_bonus
+            # Prevent noisy false positives when query has no meaningful lexical overlap
+            if not q_toks and self.encoder.backend == "hashed":
+                continue
+            if inter == 0 and s_val < 0.72:
+                continue
+            # Entity/identifier grounding: if query explicitly names a file/symbol/code (e.g. path_solver.py),
+            # do not allow an unrelated compiled item lacking that identifier to hijack the warm cache!
+            if q_idents:
+                item_blob = (
+                    f"{getattr(item, 'topic', '')} {getattr(item, 'source_path', '')} "
+                    f"{getattr(item, 'name', '')} {getattr(item, 'subject', '')} "
+                    f"{getattr(item, 'trigger_pattern', '')}"
+                ).lower()
+                if not any(ident in item_blob for ident in q_idents):
+                    continue
+            intent_bonus = 0.08 if (intent_filter and getattr(item, "intent_type", None) == intent_filter) else 0.0
+            combined = 0.58 * max(0.0, s_val) + 0.42 * lex + intent_bonus
             if combined >= min_score:
                 scored.append(ScoredItem(item=item, score=round(combined, 4), semantic_sim=round(s_val, 4), lexical_overlap=round(lex, 4)))
         scored.sort(key=lambda x: (-x.score, -x.semantic_sim))
@@ -509,17 +547,18 @@ class CompiledStore:
         top_k_facts: int = 6,
         top_k_edges: int = 5,
         top_k_macros: int = 3,
-        min_score: float = 0.28,
+        min_score: float = 0.30,
     ) -> RecallResult:
         t0 = time.perf_counter()
         q_vec = self.encoder.embed_one(query)
         q_toks = _lex_tokens(query)
+        q_idents = _explicit_identifiers(query)
         fm_vec = self.fast_memory.read(q_vec)
         vb_hits = self.verbatim.match_in_text(query, limit=6)
 
-        facts = self._hybrid_rank(q_vec, q_toks, self._facts, self._fact_toks, self._fact_q, self._fact_s, top_k=top_k_facts, min_score=min_score)
-        edges = self._hybrid_rank(q_vec, q_toks, self._edges, self._edge_toks, self._edge_q, self._edge_s, top_k=top_k_edges, min_score=min_score, intent_filter=intent)
-        macros = self._hybrid_rank(q_vec, q_toks, self._macros, self._macro_toks, self._macro_q, self._macro_s, top_k=top_k_macros, min_score=min_score)
+        facts = self._hybrid_rank(q_vec, q_toks, q_idents, self._facts, self._fact_toks, self._fact_q, self._fact_s, top_k=top_k_facts, min_score=min_score)
+        edges = self._hybrid_rank(q_vec, q_toks, q_idents, self._edges, self._edge_toks, self._edge_q, self._edge_s, top_k=top_k_edges, min_score=min_score, intent_filter=intent)
+        macros = self._hybrid_rank(q_vec, q_toks, q_idents, self._macros, self._macro_toks, self._macro_q, self._macro_s, top_k=top_k_macros, min_score=min_score)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return RecallResult(
             facts=facts,

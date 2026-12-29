@@ -7,8 +7,11 @@ runtime contract for the GP104 CUDA port.
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import asdict, dataclass, field
 import json
+import math
+import operator
 import os
 from pathlib import Path
 import re
@@ -24,12 +27,113 @@ from .path_solver import PathDecision, PathSolver, classify_intent
 from .store import CompiledMacro, CompiledStore
 
 
-_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".agent", "dist", "build"})
-_READABLE_EXTS = frozenset({".py", ".md", ".txt", ".json", ".js", ".ts", ".yaml", ".yml", ".toml", ".cfg", ".ini"})
+_SKIP_DIRS = frozenset({
+    ".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".agent",
+    ".vscode", ".system-analysis", "dist", "build", "llama.cpp", "vendor",
+    "third_party", "models", "artifacts", "profiles", "data", "chats", "_deps",
+    "CMakeFiles", "build-vulkan", "build-cuda-gp104", "build-inkling-bnl", "build-nexus-gp104",
+})
+_READABLE_EXTS = frozenset({".py", ".md", ".txt", ".js", ".ts", ".cu", ".cuh", ".cmd", ".yaml", ".yml", ".toml"})
+_RESEARCH_STOP = frozenset(
+    "the and for with from that this into onto than then when what which where why how "
+    "who are was were been being have has had not but all any can could should would will "
+    "you your our their they them she her him his its does did doing please help tell "
+    "show give access hello hey hi thanks thank".split()
+)
 _WORD_RE = re.compile(r"[a-z0-9_]{2,}")
 _NUM_RE = re.compile(r"(?<![a-zA-Z0-9_])-?\d+(?:\.\d+)?(?![a-zA-Z0-9_])")
 _LIST_RE = re.compile(r"\[[^\]]+\]")
 _QUOTED_RE = re.compile(r"""['"]([^'"]{1,120})['"]""")
+
+_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening)|howdy|greetings|thanks|thank\s+you)\b[\s!.,:)\-]*$",
+    re.I,
+)
+_IDENTITY_RE = re.compile(
+    r"^\s*(?:what|who)\s+are\s+you\??\s*$|^\s*(?:introduce\s+yourself|tell\s+me\s+about\s+yourself|what\s+is\s+nexus)\??\s*$",
+    re.I,
+)
+_TOOLS_INVENTORY_RE = re.compile(
+    r"\b(?:what|which|list)\s+(?:tools|capabilities|actions)\s+(?:do\s+you\s+have|can\s+you\s+use|are\s+available)",
+    re.I,
+)
+_PCT_OF_RE = re.compile(r"^\s*(?:what\s+is\s+)?(-?\d+(?:\.\d+)?)\s*%\s*of\s*(-?\d+(?:\.\d+)?)\s*[=?]*\s*$", re.I)
+
+_SAFE_BINOPS: dict[type, Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARY: dict[type, Any] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_SAFE_MATH_FUNCS: dict[str, Any] = {
+    "abs": abs, "round": round, "min": min, "max": max,
+    "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+    "log": math.log, "log10": math.log10, "log2": math.log2, "exp": math.exp,
+    "floor": math.floor, "ceil": math.ceil, "gcd": math.gcd, "factorial": math.factorial,
+}
+_SAFE_MATH_CONSTS: dict[str, float] = {"pi": math.pi, "e": math.e, "tau": math.tau}
+
+
+def _eval_math_ast(node: ast.AST) -> float | int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.Name) and node.id.lower() in _SAFE_MATH_CONSTS:
+        return _SAFE_MATH_CONSTS[node.id.lower()]
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARY:
+        return _SAFE_UNARY[type(node.op)](_eval_math_ast(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+        left = _eval_math_ast(node.left)
+        right = _eval_math_ast(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("exponent too large")
+        return _SAFE_BINOPS[type(node.op)](left, right)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = _SAFE_MATH_FUNCS.get(node.func.id.lower())
+        if fn is not None and not node.keywords and len(node.args) <= 4:
+            vals = [_eval_math_ast(a) for a in node.args]
+            if node.func.id.lower() == "factorial" and vals and (vals[0] > 1000 or vals[0] < 0):
+                raise ValueError("factorial out of range")
+            return fn(*vals)
+    raise ValueError("not a pure math expression")
+
+
+def try_eval_innate_math(query: str) -> str | None:
+    """Evaluate standalone arithmetic/math expressions directly in <0.5 ms."""
+    q = (query or "").strip()
+    if not q or len(q) > 140:
+        return None
+    mp = _PCT_OF_RE.match(q)
+    if mp:
+        pct, base = float(mp.group(1)), float(mp.group(2))
+        val = (pct / 100.0) * base
+        out = int(val) if val == int(val) else round(val, 6)
+        return f"`{mp.group(1)}% of {mp.group(2)}` = `{out}`"
+
+    expr = re.sub(r"(?i)^(?:what\s+is|calculate|compute|evaluate|solve)\s+", "", q).strip()
+    expr = expr.rstrip("=? ").strip()
+    if not expr or not re.search(r"\d", expr):
+        return None
+    # Require at least one operator or math function call (don't treat plain numbers as math)
+    if not re.search(r"[+\-*/%^()]|\b(?:sqrt|sin|cos|tan|log|log2|log10|exp|floor|ceil|gcd|factorial)\s*\(", expr, re.I):
+        return None
+    expr_py = expr.replace("^", "**")
+    try:
+        tree = ast.parse(expr_py, mode="eval")
+        res = _eval_math_ast(tree.body)
+    except Exception:
+        return None
+    if isinstance(res, float) and res.is_integer():
+        res = int(res)
+    elif isinstance(res, float):
+        res = round(res, 10)
+    return f"`{expr}` = `{res}`"
 
 
 class OpenAITinyCore:
@@ -72,6 +176,70 @@ class OpenAITinyCore:
         return self._post(system, user, temperature=0.2, max_tokens=max_tokens)
 
 
+class WebResearcher:
+    """Lightweight grounded web researcher (Wikipedia OpenSearch + REST summary, zero API key).
+
+    Triggered only when workspace files do not cover a general-knowledge question, then compiled
+    into Fact Atoms + Action Edges so every follow-up query runs in ~1 ms offline!
+    """
+
+    def __init__(self, *, timeout_s: float = 4.0) -> None:
+        self.timeout_s = float(timeout_s)
+
+    def research(self, query: str) -> list[ResearchBundle]:
+        import urllib.parse
+        import urllib.request
+
+        q = (query or "").strip()
+        if not q or len(q) > 200:
+            return []
+        # Strip question framing so Wikipedia searches the actual subject ("capital France", not "Closed-ended question")
+        search_q = re.sub(
+            r"(?i)^(?:what\s+(?:is|are|was|were)\s+(?:the\s+)?|who\s+(?:is|was)\s+|where\s+(?:is|are)\s+|when\s+(?:was|did)\s+|tell\s+me\s+about\s+|explain\s+)",
+            "",
+            q,
+        ).strip(" ?!.")
+        search_q = search_q or q
+        headers = {"User-Agent": "LocalAI-NEXUS/1.0 (local research engine)"}
+        try:
+            search_url = (
+                "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=2&srsearch="
+                + urllib.parse.quote(search_q)
+            )
+            req = urllib.request.Request(search_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            hits = ((data.get("query") or {}).get("search") or [])[:2]
+            if not hits:
+                return []
+            bundles: list[ResearchBundle] = []
+            for h in hits[:1]:
+                title = str(h.get("title") or "").strip()
+                if not title:
+                    continue
+                sum_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title.replace(" ", "_"))
+                sreq = urllib.request.Request(sum_url, headers=headers)
+                with urllib.request.urlopen(sreq, timeout=self.timeout_s) as sresp:
+                    sdata = json.loads(sresp.read().decode("utf-8", errors="replace"))
+                extract = str(sdata.get("extract") or "").strip()
+                if not extract:
+                    continue
+                md = f"# {title}\n\n{extract}\n"
+                src_uri = str((sdata.get("content_urls") or {}).get("desktop", {}).get("page") or sum_url)
+                from .store import sha256_text
+                bundles.append(ResearchBundle(
+                    source_path=src_uri,
+                    content=md,
+                    source_hash=sha256_text(md),
+                    source_mtime_ns=0,
+                    raw_bytes=len(md.encode("utf-8")),
+                    topic_hint=f"{title} {search_q}",
+                ))
+            return bundles
+        except Exception:
+            return []
+
+
 class WorkspaceResearcher:
     """Finds and loads the highest-relevance workspace sources when the Epistemic Gate misses."""
 
@@ -79,13 +247,19 @@ class WorkspaceResearcher:
         ws = Path(workspace)
         if not ws.is_dir():
             return []
-        q_terms = {w for w in _WORD_RE.findall((query or "").lower()) if len(w) >= 3}
+        q_terms = {
+            w for w in _WORD_RE.findall((query or "").lower())
+            if len(w) >= 3 and w not in _RESEARCH_STOP
+        }
         if not q_terms:
             return []
 
         scored: list[tuple[float, Path, str]] = []
         for root, dirs, files in os.walk(ws):
-            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+            dirs[:] = [
+                d for d in dirs
+                if d not in _SKIP_DIRS and not d.startswith("build-") and not d.startswith(".")
+            ]
             for fn in files:
                 p = Path(root) / fn
                 if p.suffix.lower() not in _READABLE_EXTS:
@@ -103,7 +277,7 @@ class WorkspaceResearcher:
                 except OSError:
                     continue
                 score += sum(1.0 for t in q_terms if t in head)
-                if score > 0:
+                if score >= 2.0:
                     scored.append((score, p, rel))
 
         scored.sort(key=lambda x: (-x[0], x[2]))
@@ -186,6 +360,8 @@ class CoreEngine:
         encoder: LocalEncoder | None = None,
         tiny_core: TinyCoreProtocol | None = None,
         researcher: WorkspaceResearcher | None = None,
+        web_researcher: WebResearcher | None = None,
+        allow_web: bool = False,
         solver: PathSolver | None = None,
     ) -> None:
         self.workspace = Path(workspace)
@@ -194,6 +370,8 @@ class CoreEngine:
         self.verifier = _RSL.SandboxedVerifier(timeout_s=5.0)
         self.compiler = MultiPathCompiler(self.store, tiny_core=tiny_core, verifier=self.verifier)
         self.researcher = researcher or WorkspaceResearcher()
+        self.allow_web = bool(allow_web)
+        self.web_researcher = web_researcher or (WebResearcher() if self.allow_web else None)
         self.solver = solver or PathSolver()
         self.epistemic_net_path = self.store.root / "epistemic_net.npz"
         self.epistemic_net = EpistemicValueNet.load(self.epistemic_net_path)
@@ -291,10 +469,125 @@ class CoreEngine:
             entry = f"- {v['key']}: {v['value']}"
             if entry not in lines:
                 lines.append(entry)
-        return ("\n".join(lines) if lines else "No verified knowledge found for this request."), 0
+        if lines:
+            return "\n".join(lines), 0
+
+        # No compiled workspace match -> route cleanly to Tiny Core if linked, else explain clearly
+        if self.tiny_core is not None:
+            ans, toks = self.tiny_core.synthesize(
+                "You are NEXUS, a concise, accurate local neural assistant. Answer directly and clearly.",
+                query,
+                max_tokens=384,
+            )
+            if ans:
+                return ans, toks
+
+        return (
+            "No compiled workspace knowledge matched this request, and NEXUS is currently in **Standalone mode** "
+            "(no local GPU model loaded). Select a model in the sidebar to link the Tiny Core for general Q&A, "
+            "or ask about files/code in this workspace or math expressions."
+        ), 0
+
+    def _try_innate_skill(self, query: str, t0: float) -> EngineResponse | None:
+        """Handle foundational core abilities (greetings, identity, tool inventory, math) in <1 ms."""
+        q = (query or "").strip()
+        if not q:
+            return None
+
+        # 1. Built-in exact arithmetic / math evaluator (0 LLM tokens, <0.5 ms)
+        math_ans = try_eval_innate_math(q)
+        if math_ans is not None:
+            ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return EngineResponse(
+                answer=math_ans,
+                route="INNATE_MATH",
+                intent="execute",
+                was_cold=False,
+                recall_ms=0.0,
+                total_ms=ms,
+                tokens_used=0,
+                decision_reason="innate deterministic math evaluator",
+                predicted_accuracy=1.0,
+            )
+
+        # 2. Greetings / small talk
+        if _GREETING_RE.match(q):
+            mode = "Tiny Core linked" if self.tiny_core is not None else "Standalone mode (load a model in the sidebar to link the Tiny Core for general conversation)"
+            ans = f"Hello! I'm **NEXUS** ({mode}). Ask me math, inspect your workspace files, or ask me about something new and I'll research and compile it for ~1 ms warm recall."
+            ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return EngineResponse(
+                answer=ans,
+                route="INNATE_CORE",
+                intent="explain",
+                was_cold=False,
+                recall_ms=0.0,
+                total_ms=ms,
+                tokens_used=0,
+                decision_reason="innate greeting handler",
+                predicted_accuracy=1.0,
+            )
+
+        # 3. Self-identity
+        if _IDENTITY_RE.match(q):
+            st = self.store.storage_stats()
+            loras = self.micro_loras.stats()
+            core_desc = "linked to your active local model" if self.tiny_core is not None else "running in Standalone mode (no local GPU model loaded yet)"
+            ans = (
+                f"I am **NEXUS**, a tiny-core research-and-compile neural engine ({core_desc}).\n\n"
+                f"- **How I work:** When I don't know a workspace topic yet, I research the relevant files, verify code in an AST-safe sandbox, and compile canonical Fact Atoms, multi-path Action Edges, Delta-Rule fast weights ($M_t$), and executable Macros so future queries resolve in ~1 ms.\n"
+                f"- **Current compiled memory:** `{st['facts']}` facts, `{st['action_edges']}` action paths, `{st['macros']}` verified macros, `{loras['clusters']}` Micro-LoRA clusters (`{st['encoder_backend']}` {st['encoder_dim']}d)."
+            )
+            ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return EngineResponse(
+                answer=ans,
+                route="INNATE_CORE",
+                intent="explain",
+                was_cold=False,
+                recall_ms=0.0,
+                total_ms=ms,
+                tokens_used=0,
+                decision_reason="innate self-identity handler",
+                predicted_accuracy=1.0,
+            )
+
+        # 4. Live tool & compiled-macro inventory
+        if _TOOLS_INVENTORY_RE.search(q):
+            macros = [f"`{m.name}({', '.join(m.arg_names)})`" for m in self.store._macros]
+            macro_line = ", ".join(macros) if macros else "(none compiled yet)"
+            ans = (
+                "Here are the tools and capabilities I currently have access to:\n\n"
+                "- **Workspace Researcher:** Scans and reads project source/docs (skipping vendor/build trees and chat logs) on epistemic cache misses.\n"
+                "- **Multi-Path Knowledge Compiler:** Compiles Python ASTs, Markdown specs, and code into Fact Atoms, Action Edges (`explain`/`diagnose`/`execute`/`compose`/`tool`), and Verbatim symbols.\n"
+                "- **AST-Gated Python Sandbox:** Deterministically verifies and executes compiled Micro-Tools (0 LLM tokens).\n"
+                "- **Innate Math Evaluator:** Exact arithmetic & `math` functions in `<1 ms`.\n"
+                "- **Delta-Rule Fast Memory ($M_t$) & Micro-LoRA Consolidator:** One-shot associative writes and rank-8 domain adapters.\n"
+                "- **GP104 Binary Exporter:** Exports 32-byte sector-aligned `NXGP` packs for Pascal `sm_61` CUDA kernels.\n"
+                f"- **Compiled Verified Macros:** {macro_line}\n"
+                f"- **Tiny Core LLM:** {'Linked (`OpenAITinyCore`)' if self.tiny_core is not None else 'Not linked (load a model in the LocalAI sidebar to enable neural synthesis & general Q&A).'}"
+            )
+            ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return EngineResponse(
+                answer=ans,
+                route="INNATE_CORE",
+                intent="explain",
+                was_cold=False,
+                recall_ms=0.0,
+                total_ms=ms,
+                tokens_used=0,
+                decision_reason="innate live tool inventory",
+                predicted_accuracy=1.0,
+            )
+
+        return None
 
     def ask(self, query: str) -> EngineResponse:
         t0 = time.perf_counter()
+
+        # Step 0: Innate foundational skills (exact math, greetings, self-identity, live tool inventory)
+        innate = self._try_innate_skill(query, t0)
+        if innate is not None:
+            return innate
+
         intent = classify_intent(query)
 
         # Step 1: Freshness check (auto-invalidates changed workspace files)
@@ -326,6 +619,17 @@ class CoreEngine:
             if bundles:
                 recall = self.store.recall(query, intent=intent)
                 decision = self.solver.select(query, recall, self.store, epistemic_net=self.epistemic_net)
+
+            # If workspace files still did not answer the question, fall back to grounded WebResearcher
+            if decision.route in ("FULL_RESEARCH_AND_COMPILE", "MICRO_RESEARCH") and self.allow_web and self.web_researcher is not None:
+                web_bundles = self.web_researcher.research(query)
+                for b in web_bundles:
+                    research_files.append(b.source_path)
+                    cr = self.compiler.compile_bundle(b)
+                    compile_reports.append(asdict(cr))
+                if web_bundles:
+                    recall = self.store.recall(query, intent=intent)
+                    decision = self.solver.select(query, recall, self.store, epistemic_net=self.epistemic_net)
 
         # Step 4: Execute the winning path & calibrate empirical (wins, latency_ms)
         answer = ""
@@ -463,7 +767,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
         return 0
 
     tiny = OpenAITinyCore(base_url=args.url) if getattr(args, "url", "") else None
-    eng = CoreEngine(args.workspace, tiny_core=tiny)
+    eng = CoreEngine(args.workspace, tiny_core=tiny, allow_web=(args.cmd in ("ask", "serve")))
     try:
         if args.cmd == "status":
             st = eng.store.storage_stats()

@@ -389,3 +389,39 @@ def test_nexus_openai_http_server_json_sse_consolidate_and_export(tmp_path):
         eng.close()
 
 
+def test_innate_skills_and_vendor_exclusion_prevent_junk_crawls(tmp_path):
+    # Plant junk vendor/chat directories that MUST be skipped
+    (tmp_path / "llama.cpp" / "build-vulkan" / "_deps").mkdir(parents=True)
+    (tmp_path / "llama.cpp" / "build-vulkan" / "_deps" / "CONTRIBUTING.md").write_text(
+        "# Contributing\nYou must sign the CLA.\n", encoding="utf-8"
+    )
+    (tmp_path / "interface" / "data" / "chats").mkdir(parents=True)
+    (tmp_path / "interface" / "data" / "chats" / "chat1.json").write_text(
+        '{"title": "Hello world", "messages": []}', encoding="utf-8"
+    )
+
+    eng = CoreEngine(tmp_path, encoder=LocalEncoder(force_hashed=True))
+    try:
+        r_hi = eng.ask("Hello :)")
+        assert r_hi.route == "INNATE_CORE" and r_hi.was_cold is False and "NEXUS" in r_hi.answer
+
+        r_who = eng.ask("What are you?")
+        assert r_who.route == "INNATE_CORE" and "NEXUS" in r_who.answer and "CLA" not in r_who.answer
+
+        r_tools = eng.ask("What tools do you have access to?")
+        assert r_tools.route == "INNATE_CORE" and "AST-Gated Python Sandbox" in r_tools.answer
+
+        r_math = eng.ask("2+2 =")
+        assert r_math.route == "INNATE_MATH" and "`4`" in r_math.answer
+
+        r_pct = eng.ask("15% of 240")
+        assert r_pct.route == "INNATE_MATH" and "`36`" in r_pct.answer
+
+        # Researcher must completely ignore llama.cpp/ and interface/data/chats/
+        assert eng.researcher.research("Khronos CLA Contributing", tmp_path) == []
+        assert eng.researcher.research("Hello world chat1", tmp_path) == []
+    finally:
+        eng.close()
+
+
+

@@ -383,6 +383,17 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (req.method === 'POST' && p === '/api/v1/nexus/reset') {
+    try {
+      await ensureNexus(settings);
+      const out = await nexus.request('POST', '/v1/nexus/reset', {});
+      const status = await nexus.request('GET', '/v1/nexus/status');
+      return sendJson(res, 200, { ok: true, ...out, status });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
   if (req.method === 'GET' && p === '/api/v1/rsl/status') {
     if (!settings.mcp_enabled) return sendJson(res, 400, { error: 'MCP disabled in settings' });
     try {
