@@ -798,6 +798,47 @@ def test_openai_payload_sets_llama_cpp_reasoning_budget_and_proposer_disables_th
     assert "empty content" in msg and "reasoning chars" in msg
 
 
+def test_sandbox_self_check_batched_induction_and_curriculum_rotation(monkeypatch):
+    v = rsl.SandboxedVerifier(timeout_s=5.0)
+    ok, ms, msg = v.self_check()
+    assert ok is True and msg == "ok" and ms >= 0
+
+    # Induction task must batch all 4 inputs into ONE single run_python invocation
+    calls = 0
+    orig_run = v.run_python
+
+    def _counted_run(*a, **kw):
+        nonlocal calls
+        calls += 1
+        return orig_run(*a, **kw)
+
+    monkeypatch.setattr(v, "run_python", _counted_run)
+    ind_task, ind_msg = v.build_induction_task(
+        description="Double each integer.",
+        spec_code="def solve(nums):\n    return [x * 2 for x in nums]",
+        public_inputs=["[1, 2]", "[3]"],
+        hidden_inputs=["[0, -1]", "[10, 20]"],
+        domain="algorithms",
+        difficulty=5,
+        generation=1,
+    )
+    assert ind_task is not None and ind_msg == "ok"
+    assert calls == 1
+
+    # Legacy untouched difficulty=2 cell upgrades to difficulty=5 on load
+    upgraded = rsl.CellState.from_dict({"domain": "math", "task_type": "deduction", "difficulty": 2, "total_tasks": 0})
+    assert upgraded.difficulty == 5
+
+    # Curriculum rotates away from cells whose proposals were rejected (proposal_attempts > 0)
+    cur = rsl.CurriculumController()
+    first_batch = [f"{c.domain}:{c.task_type}" for c in cur.select_slots(3)]
+    for k in first_batch:
+        cur.cells[k].proposal_attempts += 1
+    second_batch = [f"{c.domain}:{c.task_type}" for c in cur.select_slots(3)]
+    assert set(first_batch).isdisjoint(set(second_batch))
+
+
+
 
 
 

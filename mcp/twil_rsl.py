@@ -611,12 +611,34 @@ def _posix_limit_preexec(cpu_s: int) -> Callable[[], None] | None:
     return _apply
 
 
+def _sandbox_env() -> dict[str, str]:
+    """Build a reliable cross-platform environment for the Python sandbox (matching mcp.py)."""
+    env = dict(os.environ)
+    env["PYTHONHASHSEED"] = "0"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    path_key = next((k for k in env if k.lower() == "path"), "PATH")
+    py_dir = os.path.dirname(sys.executable)
+    if py_dir:
+        cur_parts = [p for p in env.get(path_key, "").split(os.pathsep) if p]
+        if not cur_parts or cur_parts[0].lower() != py_dir.lower():
+            env[path_key] = os.pathsep.join([py_dir] + [p for p in cur_parts if p.lower() != py_dir.lower()])
+    return env
+
+
 class SandboxedVerifier:
     """Runs pure-Python code and deterministic task verifiers in an isolated subprocess."""
 
-    def __init__(self, timeout_s: float = 3.0, max_output_bytes: int = 32_768) -> None:
+    def __init__(self, timeout_s: float = 8.0, max_output_bytes: int = 32_768) -> None:
         self.timeout_s = float(timeout_s)
         self.max_output_bytes = int(max_output_bytes)
+
+    def self_check(self) -> tuple[bool, int, str]:
+        """Fast health check verifying the Python subprocess sandbox works on this host."""
+        res = self.run_python("print('__RSL_SANDBOX_OK__')", timeout_s=max(5.0, self.timeout_s), skip_ast=True)
+        if res.ok and "__RSL_SANDBOX_OK__" in res.stdout:
+            return True, res.elapsed_ms, "ok"
+        return False, res.elapsed_ms, res.error or "sandbox produced no output"
 
     def run_python(self, code: str, *, timeout_s: float | None = None, skip_ast: bool = False) -> ExecResult:
         if not skip_ast:
@@ -627,42 +649,72 @@ class SandboxedVerifier:
         t0 = time.monotonic()
         lim = float(timeout_s if timeout_s is not None else self.timeout_s)
         tmp_path: str | None = None
+        proc: subprocess.Popen[str] | None = None
         try:
-            with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8", newline="\n") as tf:
                 tf.write(code)
                 tmp_path = tf.name
-            env = {
-                "PYTHONHASHSEED": "0",
-                "PYTHONIOENCODING": "utf-8",
-                "PATH": os.environ.get("PATH", ""),
-            }
-            if os.name == "nt":
-                # Windows CPython requires SYSTEMROOT/WINDIR/TEMP to initialize Win32 DLLs & RNG
-                for win_key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "COMSPEC", "PATHEXT", "USERPROFILE", "LOCALAPPDATA"):
-                    val = os.environ.get(win_key)
-                    if val:
-                        env[win_key] = val
-            run_kw: dict[str, Any] = {
-                "capture_output": True,
+            # stdin=DEVNULL prevents Windows child processes from inheriting live.py's bridge pipe and hanging!
+            popen_kw: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
                 "text": True,
-                "timeout": lim,
-                "env": env,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": _sandbox_env(),
             }
             if os.name == "nt":
-                run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             else:
-                run_kw["preexec_fn"] = _posix_limit_preexec(max(2, int(math.ceil(lim)) + 1))
-            proc = subprocess.run([sys.executable, "-I", tmp_path], **run_kw)
+                popen_kw["start_new_session"] = True
+                popen_kw["preexec_fn"] = _posix_limit_preexec(max(2, int(math.ceil(lim)) + 1))
+
+            proc = subprocess.Popen([sys.executable, tmp_path], **popen_kw)
+            try:
+                raw_out, raw_err = proc.communicate(timeout=lim)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            timeout=3,
+                        )
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        import signal as _sig
+                        os.killpg(proc.pid, _sig.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                try:
+                    proc.communicate(timeout=1)
+                except Exception:
+                    for h in (proc.stdout, proc.stderr):
+                        if h is not None:
+                            try:
+                                h.close()
+                            except Exception:
+                                pass
+                elapsed = int((time.monotonic() - t0) * 1000)
+                return ExecResult(ok=False, stdout="", stderr="", error=f"timeout after {lim:.1f}s", elapsed_ms=elapsed)
+
             elapsed = int((time.monotonic() - t0) * 1000)
-            stdout = (proc.stdout or "")[:self.max_output_bytes]
-            stderr = (proc.stderr or "")[:self.max_output_bytes]
+            stdout = (raw_out or "")[:self.max_output_bytes]
+            stderr = (raw_err or "")[:self.max_output_bytes]
             if proc.returncode != 0:
                 msg = stderr.strip().splitlines()[-1] if stderr.strip() else f"exit code {proc.returncode}"
                 return ExecResult(ok=False, stdout=stdout, stderr=stderr, error=msg, elapsed_ms=elapsed)
             return ExecResult(ok=True, stdout=stdout, stderr=stderr, elapsed_ms=elapsed)
-        except subprocess.TimeoutExpired:
-            elapsed = int((time.monotonic() - t0) * 1000)
-            return ExecResult(ok=False, stdout="", stderr="", error=f"timeout after {lim:.1f}s", elapsed_ms=elapsed)
         except OSError as exc:
             elapsed = int((time.monotonic() - t0) * 1000)
             return ExecResult(ok=False, stdout="", stderr="", error=str(exc), elapsed_ms=elapsed)
@@ -673,36 +725,63 @@ class SandboxedVerifier:
                 except OSError:
                     pass
 
-    def _eval_program_on_input(self, program_code: str, input_expr: str) -> ExecResult:
+    def _eval_program_batch(
+        self,
+        program_code: str,
+        input_exprs: list[str],
+        *,
+        check_determinism: bool = False,
+    ) -> tuple[list[str] | None, str]:
+        """Evaluate `program_code` across all `input_exprs` in ONE single sandboxed subprocess."""
         err = check_safe_ast(program_code)
         if err:
-            return ExecResult(ok=False, stdout="", stderr="", error=f"program {err}")
-        err = check_safe_ast(f"__x = ({input_expr})")
-        if err:
-            return ExecResult(ok=False, stdout="", stderr="", error=f"input {err}")
+            return None, f"program {err}"
+        for expr in input_exprs:
+            err = check_safe_ast(f"__x = ({expr})")
+            if err:
+                return None, f"input {expr!r} {err}"
+
+        cases_code = ",\n    ".join(f"({idx}, {expr!r}, ({expr}))" for idx, expr in enumerate(input_exprs))
+        det_flag = "True" if check_determinism else "False"
         driver = (
-            "import json\n"
+            "import copy, json\n"
             f"{program_code}\n\n"
             "__fn = globals().get('f') or globals().get('solve')\n"
             "if not callable(__fn):\n"
             "    raise ValueError('program must define callable f(...) or solve(...)')\n"
-            f"__inp = ({input_expr})\n"
-            "__out = __fn(*__inp) if isinstance(__inp, tuple) and getattr(__fn, '__code__', None) and __fn.__code__.co_argcount > 1 else __fn(__inp)\n"
-            "print('__RSL_JSON__' + json.dumps({'repr': repr(__out)}))\n"
+            "def __call_one(val):\n"
+            "    if isinstance(val, tuple) and getattr(__fn, '__code__', None) and __fn.__code__.co_argcount > 1:\n"
+            "        return __fn(*val)\n"
+            "    return __fn(val)\n"
+            f"__INPUTS = [\n    {cases_code}\n]\n"
+            "__OUTS = []\n"
+            "for __idx, __label, __val in __INPUTS:\n"
+            "    try:\n"
+            "        __r1 = repr(__call_one(copy.deepcopy(__val)))\n"
+            f"        if {det_flag}:\n"
+            "            __r2 = repr(__call_one(copy.deepcopy(__val)))\n"
+            "            if __r1 != __r2:\n"
+            "                print('__RSL_BATCH__' + json.dumps({'ok': False, 'err': 'non-deterministic program'}))\n"
+            "                raise SystemExit(0)\n"
+            "        __OUTS.append(__r1)\n"
+            "    except Exception as __exc:\n"
+            "        print('__RSL_BATCH__' + json.dumps({'ok': False, 'err': f'failed on {__label}: {__exc}'}))\n"
+            "        raise SystemExit(0)\n"
+            "print('__RSL_BATCH__' + json.dumps({'ok': True, 'outputs': __OUTS}))\n"
         )
         res = self.run_python(driver, skip_ast=True)
         if not res.ok:
-            return res
+            return None, res.error
         for line in reversed(res.stdout.splitlines()):
-            if line.startswith("__RSL_JSON__"):
+            if line.startswith("__RSL_BATCH__"):
                 try:
-                    res.payload = json.loads(line[len("__RSL_JSON__"):])
-                    return res
+                    obj = json.loads(line[len("__RSL_BATCH__"):])
+                    if obj.get("ok"):
+                        return [str(x) for x in (obj.get("outputs") or [])], "ok"
+                    return None, str(obj.get("err") or "evaluation failed")
                 except json.JSONDecodeError:
                     break
-        res.ok = False
-        res.error = "missing structured output"
-        return res
+        return None, "missing structured output"
 
     # ---- Deterministic Zero-Data Task Constructors ----
 
@@ -715,14 +794,11 @@ class SandboxedVerifier:
         difficulty: int,
         generation: int,
     ) -> tuple[Task | None, str]:
-        """Deduction: execute f(x) twice to get exact deterministic y; ask solver for y."""
-        r1 = self._eval_program_on_input(program_code, input_expr)
-        if not r1.ok or not isinstance(r1.payload, dict):
-            return None, f"deduction oracle failed: {r1.error}"
-        r2 = self._eval_program_on_input(program_code, input_expr)
-        if not r2.ok or r2.payload != r1.payload:
-            return None, "non-deterministic program"
-        expected_repr = str(r1.payload["repr"])
+        """Deduction: execute f(x) twice in one sandbox run to get exact deterministic y."""
+        outs, msg = self._eval_program_batch(program_code, [input_expr], check_determinism=True)
+        if outs is None or len(outs) != 1:
+            return None, f"deduction oracle failed: {msg}"
+        expected_repr = outs[0]
         if len(expected_repr) > 2000:
             return None, "expected output too large"
         if check_safe_ast(f"__expected = ({expected_repr})") is not None:
@@ -767,14 +843,11 @@ class SandboxedVerifier:
         difficulty: int,
         generation: int,
     ) -> tuple[Task | None, str]:
-        """Abduction: execute f(x0) -> y, hide x0, ask solver to invert f and find any valid x."""
-        r1 = self._eval_program_on_input(program_code, witness_input_expr)
-        if not r1.ok or not isinstance(r1.payload, dict):
-            return None, f"abduction oracle failed: {r1.error}"
-        r2 = self._eval_program_on_input(program_code, witness_input_expr)
-        if not r2.ok or r2.payload != r1.payload:
-            return None, "non-deterministic program"
-        target_repr = str(r1.payload["repr"])
+        """Abduction: execute f(x0) -> y in one sandbox run, hide x0, ask solver to invert f."""
+        outs, msg = self._eval_program_batch(program_code, [witness_input_expr], check_determinism=True)
+        if outs is None or len(outs) != 1:
+            return None, f"abduction oracle failed: {msg}"
+        target_repr = outs[0]
         if len(target_repr) > 2000:
             return None, "target output too large"
         if check_safe_ast(f"__target = ({target_repr})") is not None:
@@ -834,15 +907,12 @@ class SandboxedVerifier:
         if len(public_inputs) < 2 or len(hidden_inputs) < 2:
             return None, "induction requires >=2 public and >=2 hidden test inputs"
         all_inputs = list(public_inputs) + list(hidden_inputs)
-        outputs: list[str] = []
-        for expr in all_inputs:
-            r1 = self._eval_program_on_input(spec_code, expr)
-            if not r1.ok or not isinstance(r1.payload, dict):
-                return None, f"spec failed on {expr}: {r1.error}"
-            out_repr = str(r1.payload["repr"])
+        outputs, msg = self._eval_program_batch(spec_code, all_inputs, check_determinism=False)
+        if outputs is None or len(outputs) != len(all_inputs):
+            return None, f"spec {msg}"
+        for expr, out_repr in zip(all_inputs, outputs):
             if check_safe_ast(f"__v = ({out_repr})") is not None:
                 return None, f"unsafe output repr on {expr}"
-            outputs.append(out_repr)
         if len(set(outputs)) < 2:
             return None, "trivial constant spec (fewer than 2 distinct outputs)"
 
@@ -1034,6 +1104,7 @@ class CellState:
     difficulty: int = 5
     recent_pass_rates: list[float] = field(default_factory=list)
     total_tasks: int = 0
+    proposal_attempts: int = 0
 
     def record(self, pass_rate: float) -> None:
         pr = float(pass_rate)
@@ -1064,12 +1135,18 @@ class CellState:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CellState:
+        total = int(d.get("total_tasks") or 0)
+        raw_diff = int(d.get("difficulty") or 5)
+        # Upgrade untouched legacy cells saved at old default difficulty=2 up to difficulty=5
+        if total == 0 and raw_diff <= 2:
+            raw_diff = 5
         return cls(
             domain=str(d["domain"]),
             task_type=str(d["task_type"]),
-            difficulty=max(1, min(10, int(d.get("difficulty") or 5))),
+            difficulty=max(1, min(10, raw_diff)),
             recent_pass_rates=[float(x) for x in (d.get("recent_pass_rates") or [])][-6:],
-            total_tasks=int(d.get("total_tasks") or 0),
+            total_tasks=total,
+            proposal_attempts=int(d.get("proposal_attempts") or 0),
         )
 
 
@@ -1085,14 +1162,14 @@ class CurriculumController:
             self.cells.update(cells)
 
     def select_slots(self, count: int) -> list[CellState]:
-        """Select `count` cells balancing under-explored cells and ZPD sweet-spot cells."""
+        """Select `count` cells balancing under-explored cells, rotation on rejections, and ZPD sweet-spot cells."""
         def _priority(cell: CellState) -> tuple[float, int, str]:
             if cell.total_tasks == 0:
-                return (0.0, 0, f"{cell.domain}:{cell.task_type}")
+                return (0.15 * cell.proposal_attempts, cell.proposal_attempts, f"{cell.domain}:{cell.task_type}")
             avg = sum(cell.recent_pass_rates) / max(1, len(cell.recent_pass_rates))
             # Distance from ideal ZPD pass rate (~0.45); smaller is higher priority
             zpd_dist = abs(avg - 0.45)
-            return (zpd_dist + 0.08 * cell.total_tasks, cell.total_tasks, f"{cell.domain}:{cell.task_type}")
+            return (zpd_dist + 0.08 * cell.total_tasks + 0.04 * cell.proposal_attempts, cell.total_tasks, f"{cell.domain}:{cell.task_type}")
 
         ordered = sorted(self.cells.values(), key=_priority)
         out: list[CellState] = []
@@ -2388,6 +2465,7 @@ class RecursiveSelfLearner:
         self._gen_stats = {"proposed": 0, "verified": 0, "rejected": 0, "last_rejection_reason": ""}
         for idx, cell in enumerate(slots, 1):
             tasks_proposed += 1
+            cell.proposal_attempts += 1
             self._gen_stats["proposed"] = tasks_proposed
             self._emit(
                 "proposing_task",
@@ -2657,6 +2735,11 @@ class RecursiveSelfLearner:
             start_generation=start_gen,
             principles_before=principles_before,
         )
+
+        # Fail fast if the local Python sandbox itself cannot execute on this host
+        sb_ok, sb_ms, sb_msg = self.verifier.self_check()
+        if not sb_ok:
+            raise RuntimeError(f"RSL Python sandbox self-check failed ({sb_ms}ms): {sb_msg}")
 
         raw_llm = self.llm
         interrupted_llm = _InterruptibleLLM(raw_llm, stop, deadline)
