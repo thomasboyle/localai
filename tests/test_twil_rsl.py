@@ -838,6 +838,128 @@ def test_sandbox_self_check_batched_induction_and_curriculum_rotation(monkeypatc
     assert set(first_batch).isdisjoint(set(second_batch))
 
 
+def test_expr_sanitization_abduction_decoy_gate_and_atomic_mutation_isolation(tmp_path):
+    # 1. Sanitizer cleans inline comments & assignments, rejects f(...) and comparisons
+    cleaned, err = rsl.sanitize_proposed_expr("x = [6, 10, 15]  # gcd=1, total=31")
+    assert err is None and cleaned == "[6, 10, 15]"
+    assert rsl.sanitize_proposed_expr("f(7)")[1] is not None
+    assert rsl.sanitize_proposed_expr("f(30) == (10, 42)")[1] is not None
+
+    # 2. Abduction rejects trivial targets satisfied by multiple standard decoys
+    v = rsl.SandboxedVerifier(timeout_s=5.0)
+    triv_abd, msg = v.build_abduction_task(
+        program_code="def f(x):\n    if x <= 1:\n        return (0, 0)\n    return (x, x + 1)",
+        witness_input_expr="0",
+        domain="math",
+        difficulty=5,
+        generation=1,
+    )
+    assert triv_abd is None and "trivial abduction target" in msg
+
+    # 3. Scaled budgets cap legacy think_budget=4096 at 2048 for diff 9
+    legacy_pol = rsl.PolicyParams(think_budget=4096, max_tokens=8192)
+    t9, m9 = rsl.scaled_solve_budgets(legacy_pol, 9)
+    assert t9 == 2048 and m9 == 2816
+
+    # 4. Atomic mutation fallback rescues a good mutation bundled with a noisy one
+    t_anchor, _ = v.build_deduction_task(
+        program_code="def f(x):\n    return x + 1", input_expr="9", domain="math", difficulty=5, generation=1
+    )
+    t_new, _ = v.build_deduction_task(
+        program_code="def f(x):\n    return x * 2", input_expr="7", domain="math", difficulty=5, generation=1
+    )
+    assert t_anchor is not None and t_new is not None
+
+    bank = rsl.CognitiveBank(tmp_path / "rsl_iso")
+    t_anchor.status = "anchor"
+    bank.add_validation_task(t_anchor)
+
+    class _MixedBundleLLM:
+        async def generate(self, messages: list[dict[str, str]], **kwargs: Any):
+            sys_m = messages[0]["content"]
+            usr_m = messages[-1]["content"]
+            if "Curriculum Proposer" in sys_m:
+                assert kwargs.get("enable_thinking") is True and kwargs.get("think_budget") == 384
+                return rsl.LLMResponse(content='{"program_code": "def f(x): return x * 2", "input_expr": "7"}', completion_tokens=30)
+            if "Contrastive Self-Distillation Engine" in sys_m:
+                return rsl.LLMResponse(content=json.dumps({
+                    "mutations": [
+                        {"op": "add_principle", "domain": "math", "title": "Good double rule", "rule": "Multiply carefully by 2 on doubling tasks.", "tags": ["double"]},
+                        {"op": "add_principle", "domain": "math", "title": "Bad noisy rule", "rule": "Always subtract one on addit tasks.", "tags": ["addit", "noisy"]},
+                    ]
+                }), completion_tokens=40)
+            # Solver: anchor breaks if noisy rule is present; new task passes if good rule is present (or on repair)
+            all_t = "\n".join(m["content"] for m in messages)
+            if "return x + 1" in all_t:
+                return rsl.LLMResponse(content='{"answer": 9}' if "Bad noisy rule" in sys_m else '{"answer": 10}', completion_tokens=20)
+            if "return x * 2" in all_t:
+                if "Good double rule" in sys_m or "Deterministic verification FAILED" in usr_m:
+                    return rsl.LLMResponse(content='{"answer": 14}', completion_tokens=20)
+                return rsl.LLMResponse(content='{"answer": 12}', completion_tokens=20)
+            return rsl.LLMResponse(content='{"answer": 0}', completion_tokens=10)
+
+    # Set math:deduction to difficulty 7 so proposer uses enable_thinking=True
+    for k, c in bank.curriculum.cells.items():
+        if k == "math:deduction":
+            c.difficulty = 7
+            c.total_tasks = 0
+        else:
+            c.total_tasks = 5
+
+    learner = rsl.RecursiveSelfLearner(_MixedBundleLLM(), bank, v)
+    rec = asyncio.run(learner.run_generation(rsl.RSLConfig(tasks_per_gen=1, k_rollouts=1, refine_depth=1)))
+    assert rec.promoted is True
+    assert "isolated" in rec.reason
+    assert rec.after_pass_rate == 1.0 and rec.regressions == 0
+    assert [p.title for p in bank.active_principles()] == ["Good double rule"]
+
+
+def test_relevance_threshold_blocks_unrelated_rules_and_helpers(tmp_path):
+    bank = rsl.CognitiveBank(tmp_path / "rsl_rel")
+    bank._reranker = None  # deterministic lexical + structural test
+    bank.apply_mutations([
+        {
+            "op": "add_principle",
+            "domain": "general",
+            "title": "Monotonic stack discipline",
+            "rule": "Pop while current >= stack top to maintain strictly decreasing stack for next greater element.",
+            "tags": ["algorithm", "stack"],
+        },
+        {
+            "op": "add_principle",
+            "domain": "math",
+            "title": "Modular congruence stepping",
+            "rule": "Step by the larger modulus when solving simultaneous modular congruences.",
+            "tags": ["modular", "remainder", "crt"],
+        },
+        {
+            "op": "add_primitive",
+            "domain": "algorithms",
+            "name": "next_warmer_days",
+            "signature": "def next_warmer_days(temps) -> list[int]",
+            "code": "def next_warmer_days(temps):\n    return [0] * len(temps)",
+            "self_test": "assert next_warmer_days([1, 2]) == [0, 0]",
+            "tags": ["stack", "temperatures"],
+        },
+    ], generation=1)
+
+    # 1. Modular arithmetic prompt -> gets modular rule ONLY (blocks stack rule & helper)
+    ps, fns = bank.retrieve("Find smallest positive integer x such that x % 5 == 3 and x % 7 == 4.", domain="math")
+    assert [p.title for p in ps] == ["Modular congruence stepping"]
+    assert fns == []
+
+    # 2. Monotonic stack / temperatures prompt -> gets stack rule & next_warmer_days helper ONLY
+    ps2, fns2 = bank.retrieve("Given daily temperatures, use a stack to find the next greater warmer day.", domain="algorithms")
+    assert [p.title for p in ps2] == ["Monotonic stack discipline"]
+    assert [fn.name for fn in fns2] == ["next_warmer_days"]
+
+    # 3. Completely unrelated prompt -> injects ZERO rules or helpers (no prompt pollution)
+    ps3, fns3 = bank.retrieve("Compute the determinant of a 3x3 orthogonal matrix.", domain="math")
+    assert ps3 == [] and fns3 == []
+
+
+
+
 
 
 

@@ -15,8 +15,10 @@ const { applyThinkingParams, budgetFor } = require('./reasoning');
 const compaction = require('./compaction');
 const { buildDatetimeBlock } = require('./datetime');
 const { AgentBridge } = require('./agentBridge');
+const { NexusManager } = require('./nexus');
 const prhVision = require('./prhVision');
 const agentBridge = new AgentBridge();
+const nexus = new NexusManager();
 
 ensureDirs();
 
@@ -76,6 +78,23 @@ function samplingFromSettings(s) {
 
 function activeModelId(s) {
   return (llama.status && llama.status().model) || (s && s.selected_model) || '';
+}
+
+function resolvePythonPath(s) {
+  const localPython = path.join(REPO_ROOT, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  return (!s.mcp_python_path || s.mcp_python_path === 'python') && fs.existsSync(localPython)
+    ? localPython : s.mcp_python_path || 'python';
+}
+
+async function ensureNexus(s) {
+  const pythonPath = resolvePythonPath(s);
+  const workdir = process.env.AI_WORKSPACE || REPO_ROOT;
+  const port = Number(process.env.NEXUS_PORT || s.nexus_port || 8091);
+  const llamaSt = llama.status ? llama.status() : {};
+  const tinyCoreUrl = llamaSt.ready
+    ? `http://127.0.0.1:${llamaSt.port || s.llama_port || 8081}/v1`
+    : '';
+  return nexus.ensureRunning({ pythonPath, workdir, repoRoot: REPO_ROOT, port, tinyCoreUrl });
 }
 
 async function ensureAgentBridge(s, { simulate = false } = {}) {
@@ -278,6 +297,89 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true, live: true });
     } catch (e) {
       return sendJson(res, 409, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'GET' && p === '/api/v1/nexus/status') {
+    try {
+      const info = await ensureNexus(settings);
+      const st = await nexus.request('GET', '/v1/nexus/status');
+      return sendJson(res, 200, {
+        ok: true,
+        ...st,
+        port: info.port,
+        tiny_core_linked: Boolean(info.tinyCoreUrl),
+        tiny_core_model: info.tinyCoreUrl ? activeModelId(settings) : null,
+      });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'GET' && p === '/api/v1/nexus/compiled') {
+    try {
+      await ensureNexus(settings);
+      const data = await nexus.request('GET', '/v1/nexus/compiled');
+      return sendJson(res, 200, { ok: true, ...data });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/nexus/ask') {
+    const raw = await readBody(req);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'bad json' }); }
+    const query = String(payload.query || '').trim();
+    const messages = Array.isArray(payload.messages) && payload.messages.length
+      ? payload.messages
+      : (query ? [{ role: 'user', content: query }] : []);
+    if (!messages.length) return sendJson(res, 400, { error: 'empty query' });
+    try {
+      await ensureNexus(settings);
+      const comp = await nexus.request('POST', '/v1/chat/completions', {
+        model: 'nexus-core',
+        messages,
+        stream: false,
+      });
+      const answer = comp?.choices?.[0]?.message?.content || '';
+      const status = await nexus.request('GET', '/v1/nexus/status');
+      return sendJson(res, 200, {
+        ok: true,
+        answer,
+        nexus_meta: comp.nexus_meta || {},
+        usage: comp.usage || {},
+        status,
+      });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/nexus/consolidate') {
+    const raw = await readBody(req);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'bad json' }); }
+    try {
+      await ensureNexus(settings);
+      const out = await nexus.request('POST', '/v1/nexus/consolidate', {
+        rank: payload.rank || 8,
+        min_facts: payload.min_facts || 1,
+      });
+      const status = await nexus.request('GET', '/v1/nexus/status');
+      return sendJson(res, 200, { ok: true, ...out, status });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/v1/nexus/export-gp104') {
+    try {
+      await ensureNexus(settings);
+      const out = await nexus.request('POST', '/v1/nexus/export-gp104', {});
+      return sendJson(res, 200, { ok: true, ...out });
+    } catch (e) {
+      return sendJson(res, 500, { error: String(e.message || e) });
     }
   }
 
@@ -1067,8 +1169,8 @@ server.listen(UI_PORT, '127.0.0.1', async () => {
 function shutdown() {
   console.log('shutting down UI');
   server.close();
-  // Do not kill adopted llama-server; only owned child
-  llama.stopOwned().finally(() => process.exit(0));
+  // Do not kill adopted llama-server; only owned children
+  Promise.allSettled([llama.stopOwned(), nexus.stop()]).finally(() => process.exit(0));
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

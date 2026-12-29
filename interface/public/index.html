@@ -23,6 +23,7 @@
         <button type="button" class="nav-row" id="btn-search"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></span><span>Search</span></button>
         <button type="button" class="nav-row" id="btn-select-chats"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 6h11M9 12h11M9 18h11"/><rect x="3" y="4" width="4" height="4" rx="1"/><rect x="3" y="10" width="4" height="4" rx="1"/><rect x="3" y="16" width="4" height="4" rx="1"/></svg></span><span>Select</span></button>
         <button type="button" class="nav-row" id="btn-enhance"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg></span><span>Neural Enhance</span><span id="enhance-live-dot" class="enhance-live-dot" hidden aria-label="Enhancement running"></span></button>
+        <button type="button" class="nav-row" id="btn-nexus"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.8 7.2L6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9"/></svg></span><span>NEXUS Engine</span><span id="nexus-live-dot" class="enhance-live-dot" hidden aria-label="NEXUS running"></span></button>
         <button type="button" class="nav-row" id="btn-settings"><span class="nav-ico" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg></span><span>Customize</span></button>
       </nav>
 
@@ -134,6 +135,48 @@
         <button type="button" data-prompt="Explain this like I am new to the topic"><svg viewBox="0 0 20 20"><path d="M8 17h4M8 14c0-3-4-3-4-7a6 6 0 0 1 12 0c0 4-4 4-4 7Z"/></svg>Explain simply</button>
         <button type="button" data-prompt="Draft a short reply"><svg viewBox="0 0 20 20"><path d="m3 17 1-5L14 2l4 4L8 16Zm9-13 4 4"/></svg>Draft a reply</button>
       </div>
+      <section id="nexus-view" class="nexus-view hidden" aria-label="NEXUS Neural Engine">
+        <div class="nexus-shell">
+          <div class="nexus-head">
+            <div>
+              <h2 class="nexus-heading">NEXUS Neural Engine</h2>
+              <p class="nexus-sub">Tiny-core epistemic gate, autonomous research, multi-path knowledge compiler, Delta-Rule fast weights, and Micro-LoRA muscle memory.</p>
+            </div>
+            <div class="nexus-toolbar">
+              <button type="button" id="btn-nexus-consolidate" class="nexus-btn">Consolidate LoRAs</button>
+              <button type="button" id="btn-nexus-export" class="nexus-btn">Export GP104 Pack</button>
+              <button type="button" id="btn-nexus-refresh" class="nexus-btn">Refresh</button>
+              <button type="button" id="btn-nexus-clear" class="nexus-btn">Clear</button>
+              <button type="button" id="btn-nexus-back" class="nexus-btn ghost">Back to Chat</button>
+            </div>
+          </div>
+
+          <div id="nexus-cards" class="nexus-cards"></div>
+          <div id="nexus-action-msg" class="nexus-action-msg" aria-live="polite"></div>
+
+          <div id="nexus-feed" class="nexus-feed" tabindex="0"></div>
+
+          <details id="nexus-inspector" class="nexus-inspector">
+            <summary class="nexus-inspector-summary">
+              <span>Compiled Knowledge Inspector</span>
+              <span id="nexus-inspector-counts" class="nexus-inspector-counts"></span>
+            </summary>
+            <div class="nexus-inspector-tabs" role="tablist">
+              <button type="button" class="nexus-tab" data-tab="facts" aria-selected="true">Fact Atoms</button>
+              <button type="button" class="nexus-tab" data-tab="edges" aria-selected="false">Action Paths</button>
+              <button type="button" class="nexus-tab" data-tab="macros" aria-selected="false">Verified Macros</button>
+            </div>
+            <div id="nexus-inspector-body" class="nexus-inspector-body"></div>
+          </details>
+
+          <div class="nexus-composer">
+            <div class="nexus-composer-card">
+              <textarea id="nexus-input" rows="1" placeholder="Ask NEXUS anything — cold topics are researched & compiled automatically, warm topics run in ~1 ms…" aria-label="Ask NEXUS"></textarea>
+              <button type="button" id="btn-nexus-send" class="primary nexus-send-btn">Ask NEXUS</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
     <dialog id="settings" class="settings" aria-labelledby="settings-title">
       <div class="settings-panel">

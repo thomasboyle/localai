@@ -1749,3 +1749,53 @@ describe('inkling2_bnl (Track2_BNL_MicroLoop_Full) GP104 planner & env', () => {
   });
 });
 
+describe('NexusManager UI backend subprocess', () => {
+  it('starts engine.runtime serve, answers cold/warm queries, exposes compiled items, and stops cleanly', async () => {
+    const { NexusManager } = require('../interface/server/nexus');
+    const repoRoot = path.resolve(__dirname, '..');
+    const py = path.join(repoRoot, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+    const pythonPath = fs.existsSync(py) ? py : 'python3';
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'localai-nexus-mgr-'));
+    fs.writeFileSync(
+      path.join(tmp, 'demo_spec.md'),
+      '# DemoSpec\n\nDemoSpec describes the test bus.\n\n- **Magic Port**: 4321\n- Error E901: Bus stalled — reset the bus.\n',
+      'utf8'
+    );
+    const freePort = await new Promise((resolve, reject) => {
+      const s = http.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+      s.on('error', reject);
+    });
+    const mgr = new NexusManager();
+    try {
+      const info = await mgr.ensureRunning({ pythonPath, workdir: tmp, repoRoot, port: freePort, tinyCoreUrl: '' });
+      assert.equal(info.running, true);
+      assert.equal(info.port, freePort);
+
+      const cold = await mgr.request('POST', '/v1/chat/completions', {
+        model: 'nexus-core',
+        messages: [{ role: 'user', content: 'How do I fix DemoSpec error E901?' }],
+      });
+      assert.ok(cold.choices[0].message.content.includes('E901'));
+      assert.equal(cold.nexus_meta.was_cold, true);
+
+      const warm = await mgr.request('POST', '/v1/chat/completions', {
+        model: 'nexus-core',
+        messages: [{ role: 'user', content: 'What is the DemoSpec Magic Port?' }],
+      });
+      assert.ok(warm.choices[0].message.content.includes('4321'));
+      assert.equal(warm.nexus_meta.was_cold, false);
+
+      const comp = await mgr.request('GET', '/v1/nexus/compiled');
+      assert.ok(comp.facts.length >= 1 && comp.edges.length >= 1);
+    } finally {
+      await mgr.stop();
+      assert.equal(mgr.running, false);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+

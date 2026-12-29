@@ -149,6 +149,42 @@ def _stem(word: str) -> str:
     return w
 
 
+_RETRIEVAL_STOPWORDS = frozenset(
+    "the and for with from that this into onto than then when what which where while "
+    "are was were been being have has had not but all any can could should would will "
+    "only exact value literal python json answer task type domain difficulty input output "
+    "return def function code following given find write clean general pure block object "
+    "key containing end final mentally trace without running calling below such valid "
+    "use tuple takes multiple arguments public examples unseen edge cases handle inside "
+    "derive satisfying constraints always avoid check before".split()
+)
+
+
+def _structural_tokens(text: str) -> set[str]:
+    """Extract mathematical & algorithmic symbol cues that regex word tokenizers drop."""
+    s = text or ""
+    out: set[str] = set()
+    if "%" in s:
+        out.update({"modular", "remainder", "mod"})
+    if "<<" in s or ">>" in s or "^" in s or "bit_length" in s or "0b" in s:
+        out.update({"bitwise", "bits"})
+    if ".pop(" in s or "stack" in s.lower():
+        out.add("stack")
+    if "heapq" in s or "heappush" in s:
+        out.add("heap")
+    if "//" in s:
+        out.add("divis")
+    if "* 2" in s or "*2" in s:
+        out.add("double")
+    if "+ 1" in s or "+1" in s:
+        out.add("addit")
+    return out
+
+
+def _retrieval_tokens(text: str) -> set[str]:
+    return {t for t in _tokenize(text) if t not in _RETRIEVAL_STOPWORDS and len(t) >= 3} | _structural_tokens(text)
+
+
 def _tokenize(text: str) -> list[str]:
     return [_stem(w) for w in _WORD_RE.findall((text or "").lower())]
 
@@ -439,10 +475,56 @@ def scaled_solve_budgets(pol: PolicyParams, difficulty: int) -> tuple[int, int]:
     elif d <= 6:
         cap = 1536
     else:
-        cap = pol.think_budget
+        cap = 2048
     think = min(pol.think_budget, cap)
     max_tok = min(pol.max_tokens, think + 768)
     return think, max(max_tok, think + 256)
+
+
+def sanitize_proposed_expr(raw: str) -> tuple[str, str | None]:
+    """Clean a proposed input/witness expression: strip inline # comments and `x = ` assignments,
+    and reject self-referential calls like `f(7)` or boolean comparisons like `f(30) == (10, 42)`."""
+    s = str(raw or "").strip()
+    if not s:
+        return "", "empty expression"
+    # Strip trailing # comment outside quoted strings
+    out: list[str] = []
+    quote: str | None = None
+    esc = False
+    for ch in s:
+        if quote is not None:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                out.append(ch)
+            elif ch == "#":
+                break
+            else:
+                out.append(ch)
+    cleaned = "".join(out).strip()
+    # Strip leading `x = ...` or `input = ...` assignment prefix
+    m = re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*(.+)$", cleaned, re.DOTALL)
+    if m:
+        cleaned = m.group(1).strip()
+    if not cleaned:
+        return "", "empty expression after comment strip"
+    try:
+        node = ast.parse(cleaned, mode="eval").body
+    except SyntaxError as exc:
+        return cleaned, f"syntax error: {exc}"
+    if isinstance(node, ast.Compare):
+        return cleaned, "expression must be a value, not a comparison (e.g. avoid `f(x) == y`)"
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("f", "solve", "verify"):
+            return cleaned, f"expression must be a raw input value, not a call to `{sub.func.id}(...)`"
+    return cleaned, None
 
 
 @dataclass
@@ -795,6 +877,9 @@ class SandboxedVerifier:
         generation: int,
     ) -> tuple[Task | None, str]:
         """Deduction: execute f(x) twice in one sandbox run to get exact deterministic y."""
+        input_expr, clean_err = sanitize_proposed_expr(input_expr)
+        if clean_err:
+            return None, f"deduction input invalid: {clean_err}"
         outs, msg = self._eval_program_batch(program_code, [input_expr], check_determinism=True)
         if outs is None or len(outs) != 1:
             return None, f"deduction oracle failed: {msg}"
@@ -843,7 +928,10 @@ class SandboxedVerifier:
         difficulty: int,
         generation: int,
     ) -> tuple[Task | None, str]:
-        """Abduction: execute f(x0) -> y in one sandbox run, hide x0, ask solver to invert f."""
+        """Abduction: execute f(x0) -> y in one sandbox run, reject trivial decoy preimages, hide x0."""
+        witness_input_expr, clean_err = sanitize_proposed_expr(witness_input_expr)
+        if clean_err:
+            return None, f"abduction witness invalid: {clean_err}"
         outs, msg = self._eval_program_batch(program_code, [witness_input_expr], check_determinism=True)
         if outs is None or len(outs) != 1:
             return None, f"abduction oracle failed: {msg}"
@@ -852,6 +940,35 @@ class SandboxedVerifier:
             return None, "target output too large"
         if check_safe_ast(f"__target = ({target_repr})") is not None:
             return None, "target repr is not a safe Python expression"
+
+        # Anti-triviality check: reject abduction targets trivially hit by >=2 standard decoys
+        decoy_script = (
+            f"{program_code.strip()}\n\n"
+            "__fn = globals().get('f') or globals().get('solve')\n"
+            f"__w = ({witness_input_expr})\n"
+            f"__t = ({target_repr})\n"
+            "__hits = 0\n"
+            "for __d in [0, 1, -1, [], [0], '', None]:\n"
+            "    if __d == __w:\n"
+            "        continue\n"
+            "    try:\n"
+            "        __o = (__fn(*__d) if isinstance(__d, tuple) and getattr(__fn, '__code__', None) and __fn.__code__.co_argcount > 1 else __fn(__d))\n"
+            "        if __o == __t:\n"
+            "            __hits += 1\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "print(f'__RSL_DECOY_HITS__{__hits}')\n"
+        )
+        dres = self.run_python(decoy_script, skip_ast=True)
+        if dres.ok:
+            for ln in reversed(dres.stdout.splitlines()):
+                if ln.startswith("__RSL_DECOY_HITS__"):
+                    try:
+                        if int(ln[len("__RSL_DECOY_HITS__"):]) >= 2:
+                            return None, f"trivial abduction target {target_repr} (satisfied by multiple decoys)"
+                    except ValueError:
+                        pass
+                    break
 
         verifier_code = (
             f"{program_code.strip()}\n\n"
@@ -906,6 +1023,20 @@ class SandboxedVerifier:
             return None, f"spec {err}"
         if len(public_inputs) < 2 or len(hidden_inputs) < 2:
             return None, "induction requires >=2 public and >=2 hidden test inputs"
+        clean_pub: list[str] = []
+        clean_hid: list[str] = []
+        for expr in public_inputs:
+            ce, cerr = sanitize_proposed_expr(expr)
+            if cerr:
+                return None, f"public input {expr!r} invalid: {cerr}"
+            clean_pub.append(ce)
+        for expr in hidden_inputs:
+            ce, cerr = sanitize_proposed_expr(expr)
+            if cerr:
+                return None, f"hidden input {expr!r} invalid: {cerr}"
+            clean_hid.append(ce)
+        public_inputs = clean_pub
+        hidden_inputs = clean_hid
         all_inputs = list(public_inputs) + list(hidden_inputs)
         outputs, msg = self._eval_program_batch(spec_code, all_inputs, check_determinism=False)
         if outputs is None or len(outputs) != len(all_inputs):
@@ -968,6 +1099,9 @@ class SandboxedVerifier:
         err = check_safe_ast(verifier_code)
         if err:
             return None, f"verifier {err}"
+        witness_answer_expr, clean_err = sanitize_proposed_expr(witness_answer_expr)
+        if clean_err:
+            return None, f"witness invalid: {clean_err}"
         err = check_safe_ast(f"__w = ({witness_answer_expr})")
         if err:
             return None, f"witness {err}"
@@ -1479,8 +1613,11 @@ class CognitiveBank:
         domain: str | None = None,
         top_k_principles: int = 5,
         top_k_primitives: int = 2,
+        min_relevance: float = 0.65,
+        min_primitive_relevance: float = 0.90,
     ) -> tuple[list[Principle], list[VerifiedPrimitive]]:
-        q_toks = set(_tokenize(query))
+        """Relevance-gated hybrid retrieval: injects only principles/helpers clearing `min_relevance`."""
+        q_toks = _retrieval_tokens(query)
         act_p = self.active_principles()
         act_fn = self.active_primitives()
 
@@ -1488,12 +1625,12 @@ class CognitiveBank:
         df: Counter[str] = Counter()
         item_toks: dict[str, set[str]] = {}
         for p in act_p:
-            toks = set(_tokenize(f"{p.title} {p.rule} {p.failure_mode} {' '.join(p.tags)}"))
+            toks = _retrieval_tokens(f"{p.title} {p.rule} {p.failure_mode} {' '.join(p.tags)}")
             item_toks[p.id] = toks
             for t in toks:
                 df[t] += 1
         for fn in act_fn:
-            toks = set(_tokenize(f"{fn.name} {fn.signature} {' '.join(fn.tags)}"))
+            toks = _retrieval_tokens(f"{fn.name} {fn.signature} {' '.join(fn.tags)}")
             item_toks[fn.id] = toks
             for t in toks:
                 df[t] += 1
@@ -1516,16 +1653,35 @@ class CognitiveBank:
             except Exception:
                 sem_scores = {}
 
-        def _score(item_id: str, item_domain: str, utility: float) -> float:
+        def _content_rel(item_id: str) -> float:
             toks = item_toks.get(item_id, set())
-            overlap = sum(math.log(1.0 + total_docs / (1.0 + df[t])) for t in (q_toks & toks))
-            dom_bonus = 1.5 if (domain and item_domain == domain) else (0.5 if item_domain == "general" else 0.0)
-            sem_bonus = 2.0 * max(0.0, sem_scores.get(item_id, 0.0))
-            return (overlap + dom_bonus + sem_bonus) * (0.5 + 0.5 * utility)
+            overlap = sum(math.log(1.0 + (total_docs + 1.0) / (df[t] + 0.5)) for t in (q_toks & toks))
+            # Only reward semantic cosine above a noise floor (~0.25) so unrelated embeddings stay near 0
+            raw_sem = sem_scores.get(item_id, 0.0)
+            sem_bonus = 2.2 * max(0.0, raw_sem - 0.25)
+            return overlap + sem_bonus
 
-        ranked_p = sorted(act_p, key=lambda p: (-_score(p.id, p.domain, p.utility), -p.utility, p.id))
-        ranked_fn = sorted(act_fn, key=lambda fn: (-_score(fn.id, fn.domain, fn.utility), -fn.utility, fn.id))
-        return ranked_p[:top_k_principles], ranked_fn[:top_k_primitives]
+        def _rank_score(content_rel: float, item_domain: str, utility: float) -> float:
+            dom_bonus = 0.8 if (domain and item_domain == domain) else (0.2 if item_domain == "general" else 0.0)
+            return (content_rel + dom_bonus) * (0.5 + 0.5 * utility)
+
+        kept_p: list[tuple[float, Principle]] = []
+        for p in act_p:
+            rel = _content_rel(p.id)
+            req = min_relevance if (not domain or p.domain == domain or p.domain == "general") else (min_relevance * 1.5)
+            if rel >= req:
+                kept_p.append((_rank_score(rel, p.domain, p.utility), p))
+        kept_p.sort(key=lambda pair: (-pair[0], -pair[1].utility, pair[1].id))
+
+        kept_fn: list[tuple[float, VerifiedPrimitive]] = []
+        for fn in act_fn:
+            rel = _content_rel(fn.id)
+            req = min_primitive_relevance if (not domain or fn.domain == domain) else (min_primitive_relevance * 1.5)
+            if rel >= req:
+                kept_fn.append((_rank_score(rel, fn.domain, fn.utility), fn))
+        kept_fn.sort(key=lambda pair: (-pair[0], -pair[1].utility, pair[1].id))
+
+        return [p for _, p in kept_p[:top_k_principles]], [fn for _, fn in kept_fn[:top_k_primitives]]
 
     def render_core_playbook(self, *, max_chars: int = 1200) -> str:
         """Render a deterministic, byte-stable Core Playbook for system prompts (KV-cache friendly).
@@ -2170,6 +2326,7 @@ class RecursiveSelfLearner:
         self._gen_verified_tasks: list[Task] = []
         self._gen_baseline_results: dict[str, tuple[bool, int]] = {}
         self._gen_stats: dict[str, Any] = {}
+        self._incumbent_eval_cache: dict[tuple[int, str], tuple[bool, int, list[str]]] = {}
 
     def _emit(self, kind: str, **fields: Any) -> None:
         try:
@@ -2243,15 +2400,19 @@ class RecursiveSelfLearner:
         last_msg = "proposer did not emit valid JSON"
         gen = self.bank.generation + 1
 
+        use_think = (cell.task_type == "proof_check") or (cell.difficulty >= 7)
+        prop_think = 384 if use_think else 256
+        prop_max = 1280 if use_think else 1024
+
         for attempt in range(2):
             resp = await self.llm.generate(
                 msgs,
                 temperature=min(0.85, max(0.6, pol.temperature)),
                 top_p=pol.top_p,
                 presence_penalty=0.0,
-                max_tokens=min(pol.max_tokens, 1024),
-                think_budget=256,
-                enable_thinking=False,
+                max_tokens=min(pol.max_tokens, prop_max),
+                think_budget=prop_think,
+                enable_thinking=use_think,
             )
             obj = extract_json_object(resp.content) or (extract_json_object(resp.reasoning) if resp.reasoning else None)
             if not obj:
@@ -2344,6 +2505,7 @@ class RecursiveSelfLearner:
         tasks: list[Task],
         *,
         eval_temperature: float = 0.0,
+        use_incumbent_cache: bool = False,
     ) -> EvalSummary:
         if not tasks:
             return EvalSummary(0.0, 0, 0, 0.0, {}, {}, {})
@@ -2352,16 +2514,25 @@ class RecursiveSelfLearner:
         per_pids: dict[str, list[str]] = {}
         passed = 0
         total_tok = 0
+        allow_cache = use_incumbent_cache and eval_temperature == 0.0
         for task in tasks:
-            ro = await solve_task_once(
-                self.llm, self.verifier, bank, task, temperature=eval_temperature
-            )
-            per_task[task.id] = ro.passed
-            per_tok[task.id] = ro.tokens
-            per_pids[task.id] = list(ro.used_principle_ids)
-            if ro.passed:
+            ckey = (bank.generation, task.id)
+            hit = self._incumbent_eval_cache.get(ckey) if allow_cache else None
+            if hit is not None:
+                ok, tok, pids = hit
+            else:
+                ro = await solve_task_once(
+                    self.llm, self.verifier, bank, task, temperature=eval_temperature
+                )
+                ok, tok, pids = ro.passed, ro.tokens, list(ro.used_principle_ids)
+                if allow_cache:
+                    self._incumbent_eval_cache[ckey] = (ok, tok, pids)
+            per_task[task.id] = ok
+            per_tok[task.id] = tok
+            per_pids[task.id] = list(pids)
+            if ok:
                 passed += 1
-            total_tok += ro.tokens
+            total_tok += tok
         n = len(tasks)
         return EvalSummary(
             pass_rate=passed / n,
@@ -2579,7 +2750,9 @@ class RecursiveSelfLearner:
             return rec
 
         self._emit("evaluating_gate", eval_tasks=len(eval_tasks))
-        before = await self.evaluate_bank(self.bank, eval_tasks, eval_temperature=cfg.eval_temperature)
+        before = await self.evaluate_bank(
+            self.bank, eval_tasks, eval_temperature=cfg.eval_temperature, use_incumbent_cache=True
+        )
         after = await self.evaluate_bank(candidate, eval_tasks, eval_temperature=cfg.eval_temperature)
         self._last_gen_eval = (before, after)
 
@@ -2590,6 +2763,34 @@ class RecursiveSelfLearner:
             after_principle_count=len(candidate.active_principles()),
             cfg=cfg,
         )
+
+        # Atomic mutation fallback: if a multi-mutation bundle had mixed signal (improvements + regressions),
+        # isolate individual mutations so one noisy rule does not block a genuine improvement.
+        if not promoted and applied >= 2 and improvements > 0 and regressions > 0:
+            for single_mut in mutations:
+                solo = self.bank.clone()
+                solo_applied, _ = solo.apply_mutations(
+                    [single_mut],
+                    generation=self.bank.generation + 1,
+                    verifier=self.verifier,
+                )
+                if solo_applied == 0:
+                    continue
+                solo_after = await self.evaluate_bank(solo, eval_tasks, eval_temperature=cfg.eval_temperature)
+                s_ok, s_reason, s_reg, s_imp = self.decide_promotion(
+                    before,
+                    solo_after,
+                    before_principle_count=len(self.bank.active_principles()),
+                    after_principle_count=len(solo.active_principles()),
+                    cfg=cfg,
+                )
+                if s_ok:
+                    candidate = solo
+                    after = solo_after
+                    applied = solo_applied
+                    promoted, reason, regressions, improvements = True, f"{s_reason} (isolated)", s_reg, s_imp
+                    self._last_gen_eval = (before, after)
+                    break
 
         # Update empirical Bayesian utility on principles that participated in evaluation
         target_bank = candidate if promoted else self.bank

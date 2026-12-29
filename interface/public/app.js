@@ -1468,6 +1468,9 @@ const composerDrafts = new Map();
 let chatRequest = 0;
 
 function markActiveChat(id) {
+  if (typeof nexusUi !== 'undefined' && nexusUi.active) {
+    setNexusMode(false);
+  }
   const input = $('input');
   if (state.activeId && state.messages.length && (input.value || state.attachments.length)) {
     composerDrafts.set(state.activeId, { text: input.value, attachments: state.attachments });
@@ -3156,6 +3159,324 @@ async function stopEnhancePass() {
   }
 }
 
+// ===== Dedicated NEXUS Neural Engine Workspace =====
+const nexusUi = {
+  active: false,
+  busy: false,
+  status: null,
+  compiled: { facts: [], edges: [], macros: [] },
+  tab: 'facts',
+  turns: [],
+  prevTitle: 'LocalAI',
+};
+
+function setNexusActionMsg(text, isError = false) {
+  const el = $('nexus-action-msg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('is-error', Boolean(isError));
+}
+
+function renderNexusCards() {
+  const host = $('nexus-cards');
+  if (!host) return;
+  host.replaceChildren();
+  const st = nexusUi.status;
+  const plan = st?.gp104_vram_plan || {};
+  const loras = st?.micro_loras || {};
+  const coreModel = st?.tiny_core_linked
+    ? ((st.tiny_core_model || 'Loaded').split(/[\\/]/).pop() || 'Loaded')
+    : 'Standalone core';
+
+  const cards = [
+    [
+      'Engine Core',
+      st ? `Online · :${st.port || 8091}` : 'Starting…',
+      st ? `${coreModel} · ${st.encoder_backend || 'onnx'} (${st.encoder_dim || 384}d)` : 'Connecting to NEXUS…',
+    ],
+    [
+      'Compiled Memory',
+      st ? `${st.facts || 0} facts · ${st.action_edges || 0} paths` : '—',
+      st ? `${st.macros || 0} macros · ${st.verbatim_entries || 0} exact · ${Math.round(st.bytes_per_item || 0)} B/item` : '',
+    ],
+    [
+      'Muscle Memory',
+      st ? `${loras.clusters || 0} LoRA cluster${(loras.clusters || 0) === 1 ? '' : 's'}` : '—',
+      st ? `${((loras.total_adapter_bytes || 0) / 1024).toFixed(1)} KB · M_t ${st.fast_memory_writes || 0}w · Ep ${st.epistemic_net_updates || 0}u` : '',
+    ],
+    [
+      'GP104 8 GiB Plan',
+      plan.engine_total_mib ? `${Math.round(plan.engine_total_mib)} MiB` : '—',
+      plan.headroom_mib ? `${Math.round(plan.headroom_mib)} MiB free · ~${Math.round(plan.est_parallel_tok_per_s || 0)} tok/s eff` : '',
+    ],
+  ];
+
+  for (const [k, v, sub] of cards) {
+    const card = document.createElement('div');
+    card.className = 'nexus-card';
+    const ke = document.createElement('div');
+    ke.className = 'nexus-card-k';
+    ke.textContent = k;
+    const ve = document.createElement('div');
+    ve.className = 'nexus-card-v';
+    ve.textContent = v;
+    ve.title = v;
+    const se = document.createElement('div');
+    se.className = 'nexus-card-sub';
+    se.textContent = sub;
+    se.title = sub;
+    card.append(ke, ve, se);
+    host.appendChild(card);
+  }
+}
+
+function renderNexusInspector() {
+  const counts = $('nexus-inspector-counts');
+  const body = $('nexus-inspector-body');
+  if (!body) return;
+  const { facts = [], edges = [], macros = [] } = nexusUi.compiled || {};
+  if (counts) counts.textContent = `${facts.length} facts · ${edges.length} paths · ${macros.length} macros`;
+
+  for (const btn of document.querySelectorAll('.nexus-tab')) {
+    btn.setAttribute('aria-selected', String(btn.dataset.tab === nexusUi.tab));
+  }
+
+  body.replaceChildren();
+  const rows = nexusUi.tab === 'facts' ? facts : (nexusUi.tab === 'edges' ? edges : macros);
+  if (!rows.length) {
+    const empty = document.createElement('div');
+    empty.className = 'nexus-item-row';
+    empty.textContent = 'No compiled items yet — ask NEXUS a question to trigger cold research & compilation.';
+    body.appendChild(empty);
+    return;
+  }
+
+  for (const item of [...rows].reverse()) {
+    const row = document.createElement('div');
+    row.className = 'nexus-item-row';
+    if (nexusUi.tab === 'facts') {
+      const code = document.createElement('code');
+      code.textContent = `[${item.topic}] `;
+      row.append(code, document.createTextNode(`${item.subject} ${item.relation} ${item.object}`));
+    } else if (nexusUi.tab === 'edges') {
+      const code = document.createElement('code');
+      code.textContent = `[${item.intent_type} → ${item.target_kind}] `;
+      row.append(code, document.createTextNode(`${item.topic}: ${item.trigger_pattern} (${Math.round(item.est_latency_ms || 0)} ms · ${item.wins || 0}/${item.uses || 0} wins)`));
+    } else {
+      const code = document.createElement('code');
+      code.textContent = `def ${item.name}(${(item.arg_names || []).join(', ')}) `;
+      row.append(code, document.createTextNode(`— ${item.description} (${item.wins || 0}/${item.uses || 0} wins)`));
+    }
+    body.appendChild(row);
+  }
+}
+
+function renderNexusFeed() {
+  const feed = $('nexus-feed');
+  if (!feed) return;
+  feed.replaceChildren();
+
+  if (!nexusUi.turns.length) {
+    const box = document.createElement('div');
+    box.className = 'nexus-empty';
+    const t = document.createElement('div');
+    t.className = 'nexus-empty-title';
+    t.textContent = 'Ask NEXUS about anything in your workspace';
+    const s = document.createElement('div');
+    s.className = 'nexus-empty-sub';
+    s.textContent = 'First-time topics trigger autonomous research + multi-path compilation. Follow-up questions & different angles execute directly from compiled memory in ~1 ms.';
+    const chips = document.createElement('div');
+    chips.className = 'nexus-sample-chips';
+    for (const sample of [
+      'What does path_solver do?',
+      'Explain twil_rsl',
+      'What does fast_memory do?',
+      'Explain gp104',
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'nexus-sample-chip';
+      b.textContent = sample;
+      b.onclick = () => {
+        $('nexus-input').value = sample;
+        sendNexusQuery();
+      };
+      chips.appendChild(b);
+    }
+    box.append(t, s, chips);
+    feed.appendChild(box);
+    return;
+  }
+
+  for (const turn of nexusUi.turns) {
+    const u = document.createElement('div');
+    u.className = 'nexus-msg-user';
+    u.textContent = turn.query;
+    feed.appendChild(u);
+
+    const card = document.createElement('div');
+    card.className = 'nexus-msg-engine';
+
+    const meta = turn.meta || {};
+    const bar = document.createElement('div');
+    bar.className = 'nexus-meta-bar';
+
+    const addPill = (txt, cls = '') => {
+      const sp = document.createElement('span');
+      sp.className = 'nexus-pill' + (cls ? ' ' + cls : '');
+      sp.textContent = txt;
+      bar.appendChild(sp);
+    };
+
+    if (turn.pending) {
+      addPill('Thinking / researching…');
+    } else if (turn.error) {
+      addPill('Error', 'is-cold');
+    } else {
+      addPill(meta.was_cold ? 'COLD RESEARCH + COMPILED' : 'WARM COMPILED', meta.was_cold ? 'is-cold' : 'is-warm');
+      if (meta.route) addPill(meta.route);
+      if (meta.recall_ms != null) addPill(`${Number(meta.recall_ms).toFixed(2)} ms recall`);
+      if (meta.total_ms != null) addPill(`${Number(meta.total_ms).toFixed(1)} ms total`);
+      if (meta.macro_used) addPill(`macro: ${meta.macro_used} (0 tok)`, 'is-warm');
+      if (meta.micro_lora_cluster) addPill(`LoRA: ${meta.micro_lora_cluster}`, 'is-warm');
+      if (meta.parallel_decode?.speedup_vs_ar) addPill(`FSM ${meta.parallel_decode.speedup_vs_ar}x`, 'is-warm');
+      if (Array.isArray(meta.research_files) && meta.research_files.length) {
+        addPill(`researched: ${meta.research_files.join(', ')}`);
+      }
+    }
+
+    const body = document.createElement('div');
+    body.className = 'nexus-msg-body';
+    if (turn.pending) {
+      body.textContent = 'Checking compiled memory and optimal execution path…';
+    } else if (turn.error) {
+      body.textContent = turn.error;
+    } else if (typeof Markdown !== 'undefined' && typeof Markdown.render === 'function') {
+      Markdown.render(body, turn.answer || '');
+    } else {
+      body.textContent = turn.answer || '';
+    }
+
+    card.append(bar, body);
+    feed.appendChild(card);
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+async function refreshNexusState() {
+  try {
+    const [st, comp] = await Promise.all([
+      api('/api/v1/nexus/status'),
+      api('/api/v1/nexus/compiled'),
+    ]);
+    nexusUi.status = st;
+    nexusUi.compiled = {
+      facts: comp.facts || [],
+      edges: comp.edges || [],
+      macros: comp.macros || [],
+    };
+    const dot = $('nexus-live-dot');
+    if (dot) dot.hidden = false;
+    setNexusActionMsg('');
+  } catch (err) {
+    setNexusActionMsg(err.message || 'Could not reach NEXUS Engine', true);
+  }
+  renderNexusCards();
+  renderNexusInspector();
+}
+
+function setNexusMode(active) {
+  const on = Boolean(active);
+  if (on && !nexusUi.active) {
+    nexusUi.prevTitle = $('chat-title')?.textContent || 'LocalAI';
+  }
+  nexusUi.active = on;
+  document.body.classList.toggle('mode-nexus', on);
+  $('nexus-view')?.classList.toggle('hidden', !on);
+  $('btn-nexus')?.classList.toggle('is-active', on);
+  if (on) {
+    $('chat-title').textContent = 'NEXUS Neural Engine';
+    renderNexusCards();
+    renderNexusFeed();
+    renderNexusInspector();
+    refreshNexusState();
+    requestAnimationFrame(() => $('nexus-input')?.focus());
+  } else {
+    $('chat-title').textContent = nexusUi.prevTitle || 'LocalAI';
+  }
+}
+
+async function sendNexusQuery() {
+  const input = $('nexus-input');
+  const query = (input?.value || '').trim();
+  if (!query || nexusUi.busy) return;
+  input.value = '';
+  nexusUi.busy = true;
+  $('btn-nexus-send').disabled = true;
+  setNexusActionMsg('');
+
+  const turn = { query, pending: true, answer: '', meta: {}, error: null };
+  nexusUi.turns.push(turn);
+  renderNexusFeed();
+
+  try {
+    const res = await api('/api/v1/nexus/ask', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    });
+    turn.pending = false;
+    turn.answer = res.answer || '';
+    turn.meta = res.nexus_meta || {};
+    if (res.status) {
+      nexusUi.status = { ...(nexusUi.status || {}), ...res.status };
+    }
+    renderNexusFeed();
+    renderNexusCards();
+    const comp = await api('/api/v1/nexus/compiled');
+    nexusUi.compiled = { facts: comp.facts || [], edges: comp.edges || [], macros: comp.macros || [] };
+    renderNexusInspector();
+  } catch (err) {
+    turn.pending = false;
+    turn.error = err.message || 'NEXUS query failed';
+    renderNexusFeed();
+  } finally {
+    nexusUi.busy = false;
+    $('btn-nexus-send').disabled = false;
+    input?.focus();
+  }
+}
+
+async function runNexusConsolidate() {
+  $('btn-nexus-consolidate').disabled = true;
+  setNexusActionMsg('Consolidating hot clusters into rank-8 Micro-LoRA adapters…');
+  try {
+    const res = await api('/api/v1/nexus/consolidate', { method: 'POST', body: JSON.stringify({ rank: 8 }) });
+    if (res.status) nexusUi.status = { ...(nexusUi.status || {}), ...res.status };
+    const n = (res.consolidated || []).length;
+    const kb = (((res.bank_stats || {}).total_adapter_bytes || 0) / 1024).toFixed(1);
+    setNexusActionMsg(`Consolidated ${n} Micro-LoRA cluster${n === 1 ? '' : 's'} (${kb} KB total).`);
+    renderNexusCards();
+  } catch (err) {
+    setNexusActionMsg(err.message || 'Consolidation failed', true);
+  } finally {
+    $('btn-nexus-consolidate').disabled = false;
+  }
+}
+
+async function runNexusExportGp104() {
+  $('btn-nexus-export').disabled = true;
+  setNexusActionMsg('Exporting 32-byte aligned NXGP GP104 pack…');
+  try {
+    const res = await api('/api/v1/nexus/export-gp104', { method: 'POST', body: '{}' });
+    const kb = ((res.bytes || 0) / 1024).toFixed(1);
+    setNexusActionMsg(`Exported GP104 pack (${kb} KB, 32B-aligned) → ${res.path}`);
+  } catch (err) {
+    setNexusActionMsg(err.message || 'GP104 export failed', true);
+  } finally {
+    $('btn-nexus-export').disabled = false;
+  }
+}
+
 async function loadModels(preloadedData = null) {
   const folder = state.settings?.models_folder;
   const data = preloadedData || await api('/api/models' + (folder ? `?folder=${encodeURIComponent(folder)}` : ''));
@@ -3665,6 +3986,31 @@ function wire() {
     closeMobileSidebar();
     openEnhanceDialog();
   };
+  $('btn-nexus').onclick = () => {
+    closeMobileSidebar();
+    setNexusMode(true);
+  };
+  $('btn-nexus-back').onclick = () => setNexusMode(false);
+  $('btn-nexus-refresh').onclick = () => refreshNexusState();
+  $('btn-nexus-clear').onclick = () => {
+    nexusUi.turns = [];
+    renderNexusFeed();
+  };
+  $('btn-nexus-consolidate').onclick = () => runNexusConsolidate();
+  $('btn-nexus-export').onclick = () => runNexusExportGp104();
+  $('btn-nexus-send').onclick = () => sendNexusQuery();
+  $('nexus-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendNexusQuery();
+    }
+  });
+  for (const tabBtn of document.querySelectorAll('.nexus-tab')) {
+    tabBtn.onclick = () => {
+      nexusUi.tab = tabBtn.dataset.tab || 'facts';
+      renderNexusInspector();
+    };
+  }
   $('btn-enhance-close').onclick = () => closeEnhanceDialog();
   $('btn-enhance-start').onclick = () => startEnhancePass();
   $('btn-enhance-stop').onclick = () => stopEnhancePass();
